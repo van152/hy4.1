@@ -1,0 +1,31 @@
+{
+  "lane": "L12-cold-mixedbit-and-10core-avx2",
+  "branch": "exp/L12-cold-mixedbit-and-10core-avx2",
+  "code_commit": "fe5546cd0c3c23a7ef04d71c89b5b617cc6ef6af",
+  "status": "PASS Windows synthetic CPU and Linux cross-compile; oak-direct SSH timed out. No GPU, real weights, PPL or RAID0 load measurement.",
+  "build": "Windows x64 Zig 0.14.1 C++17 -O3 -mavx2 -mfma -ffp-contract=off, Intel OpenMP 2025.3.3; Python 3.14 NumPy 2.5.5. x86_64-linux-gnu objects with HIP 7.1.1 headers, not oak ROCm 10.2. Changed units pass -Werror; unchanged safetensors/measure compile with existing warnings.",
+  "cold": {
+    "abi": "HYCB v1 GU2/3/4 + D2/3/4; fixed example only, NOT quality-calibrated",
+    "rows": [922,461,153,921,460,155],
+    "bytes": {"raw":3649536,"example":2379008,"identity":3655936,"w3":2826496},
+    "ratio": 1.534057893,
+    "checks": "1/9/10 OpenMP threads, m=1..8 full-size mixed vs scalar FP32, W4 vs cpu_moe F32/QDQ bit exact, guarded tails, invalid panels, two-slot partial routing. Six Python tests incl. DLL grid, calibrated rollback, mock L0 and timeout.",
+    "placement": "L5 real rank.py 30+100 frozen: 15662 RAM, 1230 GPU0, 4100 GPU1. cold::Layer is opt-in, refuses GPU panels; target still uses stock W4. No lossless promotion from W2/W3.",
+    "bench": "Windows synthetic 10 threads, alternating median5, no Zen 2 or idle-host inference. Columns K,U,W4_ms,HYCB_ms; large unions regressed.",
+    "samples": [[1,16,237.05,198.075],[8,16,448.685,301.879],[8,72,374.777,318.444],[8,115,351.776,414.505],[8,128,821.258,984.291]],
+    "quality": "cold_mixedbit.py --help: pack, identity, screen on L0 full teacher. Reject-only 60s including imports, 604160 logits/4 labels, no greedy flips and mean delta NLL <= ln(1.01). Unrun on checkpoint."
+  },
+  "affinity": {
+    "oak": "Verify SMT/L3 first. Under safe outer cpuset run cpu_affinity.launch.cc executable before libgomp. HY4_SAFE_CORES=10 (0-8,10) or 9 (0-8). Never permit 9,11,21,23.",
+    "windows": "OpenMP singleton readback 10/9/3 workers; scalar vs AVX2/FMA 8192 steps and injected lane errors passed. Not proof of hardware health."
+  },
+  "loader": {
+    "policy": "57 GiB incl. reserve, arenas, page tables, staging, stacks and estimated overhead. Live available/cgroup checks. 16 slots, 2 RAM workers, GPU owners with per-slot events. HY4_LOAD_SYNC=1 A/B; HY4_LOAD_TRACE=1 counters.",
+    "cap_B": 61203283968,
+    "L3_128Ki_dry": {"synthetic_hot_boundaries":true,"host_payload_B":59253866496,"charge_B":61176210368,"slack_B":27073600},
+    "tests": "Mock delayed HIP + synthetic Shard: 13 reads/4101 ranked spans, byte-verified sync/async slots 2,3,8. Short read, enqueue, record, event, pin, RAM, VRAM failures rejected; drain and reuse passed. L1 SIZE_MAX reserve rejection preserved.",
+    "completed_B_gpu0_gpu1_ram": [3637793,4645888,10308064],
+    "load_s": null
+  },
+  "next": "After safe startup and GPU preflight/lock, alternate identical-layout sync/async on oak and verify physical reads, peak RAM and parity. Screen real cold weights before enabling. 12-13s is a target only."
+}
