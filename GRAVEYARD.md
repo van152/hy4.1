@@ -77,3 +77,7 @@ Record disproven hypotheses and dead ends here with exact measurements so nobody
 ## L20 — placement caps are not admission (offline)
 
 - The B25 32K W4 slot calculation passes a lower bound for both BF16 and Q8_0. The full loader rejects both at 57 GiB once the padded arena, runtime, page tables, metadata and workers are included. Even A0 4K FP32 service has only 8,738,592 B of budget slack with two empty simulated 16 GiB cards, 8 pinned credits and the 192 MiB runtime charge. Keep the live checks; do not infer a hardware fit from slot counts. See the [L20 ledger](control/ledger/L20-grand-unification-v2.json).
+
+## L24 — payload savings are not service headroom (offline)
+
+- Do not carry a B25 CLI admission over to the worker. With audited boundaries, DFly and the HTTP/CPU ViT reserve, even B25 4K BF16/Q8_0 W4 failed the 57 GiB cap. B25 128K BF16 HYCB saves 19.38 GiB of expert payload but leaves **15.78 GiB** after all charges. Neither number is peak RSS. See the [L24 ledger](control/ledger/L24-cold-mixedbit-e2e.json).
