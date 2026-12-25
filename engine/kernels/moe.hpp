@@ -1,0 +1,68 @@
+#pragma once
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <stdexcept>
+#include <vector>
+
+namespace hy4 {
+constexpr int dim = 1536, routes = 16, max_batch = 8, experts = 512;
+
+// No nibble or scale reordering. One copy per miss after a four-range gather at load time.
+struct alignas(64) Expert {
+    uint32_t gu[2 * dim][dim / 8];
+    uint16_t gu_scale[2 * dim][dim / 128];
+    uint32_t down[dim][dim / 8];
+    uint16_t down_scale[dim][dim / 128];
+};
+static_assert(sizeof(Expert) == 3649536);
+
+// route index = token * 16 + rank. Scratch arrays use [batch,16,1536].
+struct Job {
+    int expert, count, route[max_batch];
+};
+
+struct Plan {
+    int batch;
+    std::vector<Job> jobs;
+    std::array<int, 5> offsets{}; // buckets with tile widths 1,2,4,8
+
+    bool partial = false;
+    // Optional global ID -> local slot table (512 entries); -1 belongs to a peer.
+    Plan(int k, const int* ids, const int* slots = nullptr) : batch(k) {
+        if (k < 1 || k > max_batch) throw std::invalid_argument("batch");
+        std::array<Job, experts> groups{};
+        for (int i = 0; i < k * routes; ++i) {
+            int e = ids[i];
+            if (e < 0 || e >= experts) throw std::invalid_argument("expert");
+            if (slots) {
+                e = slots[e];
+                if (e == -1) { partial = true; continue; }
+                if (e < 0 || e >= experts) throw std::invalid_argument("local slot");
+            }
+            auto& g = groups[e];
+            if (g.count && g.route[g.count - 1] / routes == i / routes)
+                throw std::invalid_argument("repeated expert within token");
+            g.expert = e;
+            g.route[g.count++] = i;
+        }
+        for (int b = 0; b < 4; ++b) {
+            int tile = 1 << b;
+            for (const auto& g : groups)
+                if (g.count > tile / 2 && g.count <= tile) jobs.push_back(g);
+            offsets[b+1] = int(jobs.size());
+        }
+    }
+};
+
+struct MoE {
+    const Expert* weights;
+    const Job* jobs;     // same memory space as weights, in Plan order
+    const float* x;      // [batch,1536] after routed_expert_down_proj
+    const float* gains;  // [batch,16] already normalized and scaled
+    float *mid, *part, *out; // out [batch,1536] before routed_expert_up_proj
+    float* rounded = nullptr; // optional [batch,1536]: enables per-token E4M3 QDQ on x and mid
+};
+
+void cpu_moe(const Plan&, MoE);
+} // namespace hy4
