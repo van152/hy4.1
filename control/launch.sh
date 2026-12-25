@@ -16,6 +16,11 @@ select_profile() {
 }
 
 validate_profile() {
+    if [[ ${HY4_COLD_FORMAT:-w4} == mixedbit ]]; then
+        [[ -n ${HY4_COLD_CACHE:-} ]] || usage_error 'mixedbit requires HY4_COLD_CACHE'
+        [[ ${HY4_COLD:-cpu} == cpu ]] || usage_error 'mixedbit requires CPU cold'
+        [[ $HY4_COLD_CACHE == /* ]] || export HY4_COLD_CACHE="$PWD/$HY4_COLD_CACHE"
+    fi
     if (( ! ${#profile_args[@]} )) && [[ -v HY4_EXPERT_PROFILE ]]; then
         select_profile "$HY4_EXPERT_PROFILE"
     fi
@@ -45,6 +50,6 @@ launch() {
     unset KMP_AFFINITY GOMP_CPU_AFFINITY OMP_NUM_THREADS OMP_PLACES OMP_PROC_BIND
     idle || exit 75
     export -f idle
-    pinned python3 "$q/cache/gpu_lock.py" --owner L26-unify-l21-domain-profiles -- timeout 30s \
+    pinned python3 "$q/cache/gpu_lock.py" --owner L28-final-unification-v3 -- timeout 30s \
         bash -euc 'idle || exit 75; exec "$@"' _ "$root/engine/target/build/safe" "$@"
 }

@@ -1,4 +1,5 @@
 #include "expert_morph.hpp"
+#include "mixedbit_cache.hpp"
 #include "cpu_affinity.hpp"
 #ifndef HY4_LOADER_TEST
 #include "hip_util.hpp"
@@ -140,6 +141,15 @@ Shape shape(const Catalog& catalog, const Budget& b, const Placement& p,
     Shape s;
     arena = 0;
     std::array<size_t,3> payload{}; // host, GPU0, GPU1
+    const bool mixed = p.cold_format == ColdFormat::mixedbit;
+    if (mixed) {
+        // Dense host arena in (layer, logical ID) order, no W4 shadow.
+        for (int l = std::max(1,b.first_layer); l < b.end_layer; ++l) {
+            const auto& row = p.owner[l-1];
+            s.jobs += std::count(row.begin(),row.end(),host);
+        }
+        arena = payload[0] = times(s.jobs,cold::example_bytes);
+    }
     std::vector<Run> runs;
     runs.reserve(experts);
     for (const auto& [name,t] : catalog.tensors()) {
@@ -147,7 +157,8 @@ Shape shape(const Catalog& catalog, const Budget& b, const Placement& p,
         if (!t.file || !t.bytes || plus(t.offset,t.bytes) > t.file->size())
             throw std::invalid_argument("invalid resident range");
         s.tensors = plus(s.tensors,1);
-        s.jobs = plus(s.jobs,1+(t.bytes-1)/chunk);
+        const bool sparse = mixed && t.kind == Kind::expert;
+        if (!sparse) s.jobs = plus(s.jobs,1+(t.bytes-1)/chunk);
         runs.clear();
         if (t.kind == Kind::hot) {
             runs.push_back({hot_device(p.topology,name),0,t.bytes});
@@ -157,7 +168,10 @@ Shape shape(const Catalog& catalog, const Budget& b, const Placement& p,
             for (int first = 0; first < experts;) {
                 int last = first+1;
                 while (last < experts && row[last] == row[first]) ++last;
-                runs.push_back({row[first],first*stride,(last-first)*stride});
+                if (!sparse || row[first] != host) {
+                    runs.push_back({row[first],first*stride,(last-first)*stride});
+                    if (sparse) s.jobs = plus(s.jobs,1+(runs.back().bytes-1)/chunk);
+                }
                 first = last;
             }
         }
@@ -239,6 +253,13 @@ struct ReadJob {
     size_t offset, bytes, first, end;
     unsigned mask;
 };
+// Sidecar index and identities plus independent decode and bulk view tables.
+size_t mixed_metadata(const Budget& b) {
+    return b.cold_format == ColdFormat::mixedbit ?
+        mixedbit::records*(sizeof(const uint8_t*)+2*sizeof(cold::View))+
+        moe_layers*sizeof(mixedbit::Stamp) : 0;
+}
+
 void preflight(const Budget& b, Placement& p, const Shape& s, bool entries_built = false) {
     // One contiguous allocation; page-align the interior for O_DIRECT.
     p.staging = align_up(plus(times(b.ring_slots,scratch_bytes),page-1),page);
@@ -249,6 +270,7 @@ void preflight(const Budget& b, Placement& p, const Shape& s, bool entries_built
     // actual pin size in staging, and charge the larger phase, not both.
     size_t workspace = loader_workspace(b,p.staging);
     size_t charge = plus(p.host_arena,workspace);
+    charge = plus(charge,mixed_metadata(b));
     charge = plus(charge,page_tables(charge));
     charge = plus(charge,times(workers,stack_budget()));
     const size_t entry_bytes = plus(times(s.tensors,4096),times(s.slices,sizeof(Slice)));
@@ -291,6 +313,10 @@ Placement plan_placement(const Catalog& catalog, const Budget& budget) {
     std::array<size_t,moe_layers> widths{};
     Placement p;
     p.topology = budget.topology;
+    p.cold_format = budget.cold_format;
+    const bool mixed = p.cold_format == ColdFormat::mixedbit;
+    if (!mixed && p.cold_format != ColdFormat::w4)
+        throw std::invalid_argument("invalid cold format");
     for (auto& row : p.owner) row.fill(host);
     for (const auto& [name,t] : catalog.tensors()) {
         if (excluded(name,budget)) continue;
@@ -315,7 +341,7 @@ Placement plan_placement(const Catalog& catalog, const Budget& budget) {
     const size_t slot = active ? widths[first-1] : expert_bytes;
     for (int l = first; l < end; ++l)
         if (!slot || widths[l-1] != slot) throw std::runtime_error("unexpected expert payload");
-    if (split && slot != expert_bytes) throw std::runtime_error("unexpected B25 expert stride");
+    if ((mixed || split) && slot != expert_bytes) throw std::runtime_error("unexpected expert stride");
     const bool ordered = !budget.expert_order.empty();
     check_policy(budget);
     std::array<size_t,2> room{};
@@ -363,7 +389,7 @@ Placement plan_placement(const Catalog& catalog, const Budget& budget) {
     if (split) check_split(p);
     check_slots(p,room,count,slot);
     for (int d : {0,1}) p.gpu_bytes[d] = plus(hot[d],times(p.gpu_slots[d],slot));
-    p.host_bytes = times(count-p.gpu_slots[0]-p.gpu_slots[1],slot);
+    p.host_bytes = times(count-p.gpu_slots[0]-p.gpu_slots[1],mixed ? cold::example_bytes : slot);
     auto s = shape(catalog,budget,p,p.host_arena,[](const auto&...) {});
     preflight(budget,p,s);
     return p;
@@ -380,7 +406,53 @@ struct Work {
     std::vector<ReadJob> jobs;
     std::vector<CopySpan> spans;
 
-    void add(const Entry& e) {
+    std::unique_ptr<Shard> cache;
+    std::vector<mixedbit::Stamp> stamps;
+
+    void open_cache(const Budget& b) {
+        static_assert(mixedbit::stride <= chunk);
+        if (b.cold_cache.empty()) throw std::invalid_argument("mixedbit requires HY4_COLD_CACHE");
+        cache = std::make_unique<Shard>(b.cold_cache);
+        if (cache->size() != mixedbit::file_bytes)
+            throw std::runtime_error("wrong mixedbit cache length");
+    }
+
+    void panels(const Catalog& catalog, const Budget& b, const Placement& p,
+                std::byte* dst, std::vector<const uint8_t*>& index) {
+        stamps.resize(moe_layers);
+        index.resize(mixedbit::records);
+        size_t used = 0;
+        for (int l = std::max(1,b.first_layer); l < b.end_layer; ++l) {
+            stamps[l-1] = mixedbit::stamp(mixedbit::sources(catalog,l));
+            for (int id = 0; id < experts; ++id) {
+                if (p.owner[l-1][id] != host) continue;
+                const auto i = mixedbit::index(l,id);
+                index[i] = reinterpret_cast<const uint8_t*>(dst+used);
+                jobs.push_back({cache.get(),i*mixedbit::stride,mixedbit::stride,
+                                spans.size(),spans.size()+1,1u<<2});
+                spans.push_back({dst+used,0,cold::example_bytes,2});
+                used += cold::example_bytes;
+            }
+        }
+        if (used != p.host_bytes) throw std::logic_error("incomplete mixedbit arena");
+    }
+
+    void add(const Entry& e, bool mixed) {
+        if (mixed && e.tensor.kind == Kind::expert) {
+            // Only hot runs survive shape(). Never bridge a hole with a raw read.
+            for (const auto& s : e.slices) {
+                const int d = s.arena->device;
+                if (d == host || plus(s.start,s.bytes) > s.arena->size)
+                    throw std::logic_error("invalid hot slice");
+                for (size_t i = 0; i < s.bytes; i += chunk) {
+                    const size_t n = std::min(chunk,s.bytes-i);
+                    jobs.push_back({e.tensor.file.get(),e.tensor.offset+s.offset+i,n,
+                                    spans.size(),spans.size()+1,1u<<d});
+                    spans.push_back({s.arena->ptr+s.start+i,0,n,d});
+                }
+            }
+            return;
+        }
         // Arena bumps are disjoint by construction; validated permutations
         // preserve that partition. Split each source only at slice/chunk edges.
         size_t pos = 0;
@@ -524,12 +596,16 @@ class Pipeline {
         while (reserve(id,job,remaining)) {
             if (job%64 == 0)
                 check_ram(plus(remaining,page_tables(remaining)),
-                          plus(budget.host_reserve,budget.extra_host_bytes));
+                          plus(plus(budget.host_reserve,budget.extra_host_bytes),mixed_metadata(budget)));
             auto& s = ring[id];
             const auto& j = *s.job;
             auto start = Clock::now();
             s.data = j.file->read(j.offset,j.bytes,pool.data()+id*scratch_bytes,scratch_bytes);
             auto elapsed = nanos(start);
+            if (j.file == work.cache.get()) {
+                const size_t i = j.offset/mixedbit::stride;
+                mixedbit::verify(s.data,work.stamps.at(i/experts),1+i/experts,i%experts);
+            }
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 if (error) return;
@@ -687,6 +763,7 @@ struct Model::Impl {
     Placement layout;
     std::map<std::pair<int, std::string>, Arena> arenas;
     std::map<std::string, Entry> entries;
+    std::vector<const uint8_t*> cold_panels;
 
     Budget profile_budget;
     PartBytes part_bytes{};
@@ -730,6 +807,9 @@ struct Model::Impl {
                     arena.size = plus(arena.size,r.bytes);
                 }
             });
+        const bool mixed = layout.cold_format == ColdFormat::mixedbit;
+        if (mixed && layout.host_bytes)
+            arenas[{host,""}].size = layout.host_bytes;
         for (auto& [key,arena] : arenas) {
             if (arena.device == host) {
                 arena.size = align_up(arena.size,page);
@@ -740,23 +820,26 @@ struct Model::Impl {
             throw std::logic_error("host layout changed after planning");
         // Check actual padded allocations before any mmap, hipMalloc or pin.
         preflight(budget,layout,sizes,true);
-        for (auto& [key,arena] : arenas) arena.allocate();
         Work work;
+        if (mixed && layout.host_bytes) work.open_cache(budget);
+        for (auto& [key,arena] : arenas) arena.allocate();
         work.jobs.reserve(sizes.jobs);
         work.spans.reserve(sizes.spans());
-        for (const auto& entry : entries) work.add(entry.second);
+        if (work.cache)
+            work.panels(catalog,budget,layout,arenas.at({host,""}).ptr,cold_panels);
+        for (const auto& entry : entries) work.add(entry.second,mixed);
         if (work.jobs.size()!=sizes.jobs || work.spans.size()>sizes.spans())
             throw std::logic_error("loader metadata bound");
         std::sort(work.jobs.begin(),work.jobs.end(),[](const ReadJob& a,const ReadJob& b) {
             if (a.file != b.file) return a.file->path < b.file->path;
             return a.offset < b.offset;
         });
-        check_ram(plus(layout.host_arena,layout.staging),
-                  plus(budget.host_reserve,budget.extra_host_bytes));
+        const auto runtime = plus(budget.extra_host_bytes,mixed_metadata(budget));
+        check_ram(plus(layout.host_arena,layout.staging),plus(budget.host_reserve,runtime));
         HY4_HIP(hipSetDevice(0));
         Pipeline(work,budget,layout,cores).run();
-        if (!layout.expert_profile.empty()) index_panels(budget);
-        check_ram(budget.extra_host_bytes,budget.host_reserve);
+        if (!mixed && !layout.expert_profile.empty()) index_panels(budget);
+        check_ram(runtime,budget.host_reserve);
         for (int d : {0,1}) {
             auto g = gpu_info(d);
             if (std::min(g.total-g.used,g.hip_free) < budget.gpu_reserve[d])
@@ -803,6 +886,9 @@ MorphResult Model::morph(const std::string& name, const std::function<void()>& r
     auto& live = m.layout;
     if (m.poisoned) throw ProfileFatal();
     if (live.expert_profile.empty()) throw std::invalid_argument("start with --profile first");
+    // Profile swaps require a lossless W4 source for every promoted expert.
+    if (live.cold_format != ColdFormat::w4)
+        throw std::invalid_argument("mixedbit requires a static profile");
     if (name == live.expert_profile) return {live.profile_epoch,{}};
     auto b = m.profile_budget;
     b.expert_profile = name;
@@ -855,10 +941,21 @@ MorphResult Model::morph(const std::string& name, const std::function<void()>& r
     }
 }
 
+cold::Panel Model::cold_panel(int layer, int id) const {
+    if (layer < 1 || layer > moe_layers || id < 0 || id >= experts)
+        throw std::out_of_range("mixedbit layer or ID");
+    const auto* data = impl_->cold_panels.at(mixedbit::index(layer,id));
+    if (!data) throw std::invalid_argument("not a resident mixedbit expert");
+    return {data,cold::example_bytes};
+}
+
 View Model::view(const std::string& name, int id) const {
     const auto& e = impl_->entries.at(name);
     const bool moe = e.tensor.kind == Kind::expert;
     if (moe ? id < 0 || id >= int(experts) : id != -1) throw std::out_of_range("expert ID");
+    if (moe && placement().cold_format == ColdFormat::mixedbit &&
+        placement().owner[e.tensor.expert_layer-1][id] == host)
+        throw std::invalid_argument("mixedbit expert has no raw W4 view");
     const size_t bytes = moe ? e.tensor.bytes/experts : e.tensor.bytes;
     if (impl_->poisoned) throw ProfileFatal();
     if (moe && !impl_->panels.empty()) {

@@ -30,6 +30,7 @@ struct Generation {
     std::vector<Round> rounds;
     double prefill_us = 0, decode_us = 0;
     int bulk_rows = 0, bulk_chunks = 0;
+    size_t panel_bytes = sizeof(Expert);
     bool cancelled = false;
 };
 
@@ -67,11 +68,11 @@ struct Forecast {
         if (rows == 1) one = .75*one + .25*jobs;
         else extra = .75*extra + .25*std::clamp((jobs-one)/(rows-1),0.,double(routes*41));
     }
-    runtime::VerifyCost cost() const {
+    runtime::VerifyCost cost(size_t panel_bytes) const {
         runtime::VerifyCost c(price,1);
         c.draft_ms = draft_ms;
         for (int i = 0; i < max_batch; ++i) {
-            c.cold_bytes[i] = (one+i*extra)*sizeof(Expert);
+            c.cold_bytes[i] = (one+i*extra)*panel_bytes;
             c.other_ms[i] = 6*i; // marginal non-panel work, shared fixed cost cancels
         }
         return c;
@@ -97,6 +98,7 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         return std::chrono::duration<double,std::micro>(Clock::now()-start).count();
     };
     Generation result{};
+    result.panel_bytes = target.cold_panel_bytes();
     auto& output = result.tokens;
     output.reserve(count);
     result.rounds.reserve(count-1);
@@ -152,7 +154,7 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         r.position = target.length();
         r.anchor = output.back();
         int cap = std::min(max_batch,count-int(output.size()));
-        auto cost = forecast.cost();
+        auto cost = forecast.cost(result.panel_bytes);
         runtime::Proposal proposal{};
         auto propose = [&](int anchor) {
             auto t = Clock::now();

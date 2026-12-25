@@ -2,6 +2,7 @@
 // Standalone CPU tests only. Events defer copies until synchronized.
 #define HY4_LOADER_TEST
 #include "tier_loader.hpp"
+#include "mixedbit_cache.hpp"
 #include "cpu_affinity.hpp"
 
 #include <atomic>
@@ -26,6 +27,12 @@ std::atomic<int> live{}, allocated{}, dma{}, drained{}, issued{}, streams{}, rea
 std::atomic<int> writes{}, copies{}, syncs{};
 int fail_write = 0, fail_sync = 0;
 std::atomic<size_t> ram{64*GiB};
+#ifdef HY4_TEST_MIXEDBIT
+std::map<size_t,std::unique_ptr<mixedbit::Buffer>> records;
+std::map<size_t,std::vector<std::byte>> teacher;
+std::atomic<size_t> raw_bytes{}, panel_reads{};
+bool encoding = false;
+#endif
 std::mutex mutex;
 std::set<size_t> seen;
 std::set<std::thread::id> readers, owners;
@@ -53,6 +60,14 @@ int release(void* p) {
     delete[] static_cast<std::byte*>(p);
     return 0;
 }
+void copy(void* dst, const void* src, size_t n) {
+#ifdef HY4_TEST_MIXEDBIT
+    // Avoid committing the 1.87 GB fixture's mock GPU interiors. The
+    // isolated hot endpoint experts each fit in one smaller job per tensor.
+    if (!records.empty() && n==4*MiB) return;
+#endif
+    std::memcpy(dst,src,n);
+}
 struct Copy { void* dst; const void* src; size_t n; };
 struct Stream {
     int device;
@@ -62,7 +77,7 @@ struct Stream {
         while (done < end) {
             auto c = copies.front();
             copies.pop_front();
-            std::memcpy(c.dst,c.src,c.n);
+            copy(c.dst,c.src,c.n);
             --dma;
             ++done;
         }
@@ -99,7 +114,7 @@ int hipDeviceSynchronize() { return ++mock::syncs == mock::fail_sync; }
 int hipMemcpy(void* dst,const void* src,size_t n,int kind) {
     ++mock::copies;
     bool fail = kind == hipMemcpyHostToDevice && ++mock::writes == mock::fail_write;
-    std::memcpy(dst,src,fail ? n/2 : n);
+    mock::copy(dst,src,fail ? n/2 : n);
     return fail;
 }
 int hipStreamCreateWithFlags(hipStream_t* s,int) {
@@ -149,8 +164,10 @@ size_t available_ram() {
     return mock::ram;
 }
 
-Shard::Shard(std::string p) : path(std::move(p)), fd_(-1), size_(128*GiB) {}
+Shard::Shard(std::string p) : path(std::move(p)), fd_(-1),
+    size_(path=="cache" ? mixedbit::file_bytes : 128*GiB) {}
 Shard::~Shard() = default;
+std::array<uint64_t,4> Shard::identity() const { return {1,2,size_,3}; }
 const std::byte* Shard::read(size_t off,size_t n,void* buf,size_t cap) const {
     using namespace mock;
     {
@@ -162,6 +179,31 @@ const std::byte* Shard::read(size_t off,size_t n,void* buf,size_t cap) const {
     check(uintptr_t(buf)%page==0 && n+off%page<=cap && n<=4*MiB,"DIO range");
     if (++reads==3 && fault==short_read) throw std::runtime_error("short read");
     auto p = static_cast<std::byte*>(buf)+off%page;
+#ifdef HY4_TEST_MIXEDBIT
+    if (path=="cache") {
+        check(n==mixedbit::stride && off%n==0,"cache DIO");
+        ++panel_reads;
+        std::memcpy(p,records.at(off/n)->data,n);
+        return p;
+    }
+    if (path=="raw") {
+        raw_bytes += n;
+        if (n==4*MiB) return p; // see mock::copy
+        if (encoding && !teacher.empty()) {
+            const auto& source = teacher.at(off);
+            check(n==source.size(),"teacher span");
+            std::memcpy(p,source.data(),n);
+            return p;
+        }
+        if (encoding && (n==sizeof(Expert::gu_scale) || n==sizeof(Expert::down_scale))) {
+            for (size_t i = 0; i < n; i += 2) {
+                p[i] = std::byte{0};
+                p[i+1] = std::byte{0x3c};
+            }
+            return p;
+        }
+    }
+#endif
     for (size_t i = 0; i < n; ++i) p[i] = pattern(off+i);
     return p;
 }

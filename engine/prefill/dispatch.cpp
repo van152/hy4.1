@@ -1,4 +1,5 @@
 #include "dispatch.hpp"
+#include "../target/cold.hpp"
 #include <future>
 #include <iostream>
 #include <numeric>
@@ -80,6 +81,7 @@ struct Dispatch::Impl {
     Stats& stats;
     const Placement& placement;
     vector<ExpertView> table;
+    target::ColdDispatch cold[layers];
     float bias[layers][experts];
     vector<float> mid, part, out;
     vector<int> ids;
@@ -94,6 +96,10 @@ struct Dispatch::Impl {
           part(mid.size()), out(k*dim), ids(k*routes),
           host_data(k*(experts+2*dim+routes)*sizeof(float)),
           local(0,k), vii(1,k) {
+        if (placement.cold_format == ColdFormat::mixedbit) {
+            if (policy == Policy::stream) throw std::invalid_argument("cannot stream HYCB as W4");
+            policy = Policy::cpu;
+        }
         router = reinterpret_cast<float*>(host_data.data());
         input = router+k*experts;
         gains = input+k*dim;
@@ -107,9 +113,11 @@ struct Dispatch::Impl {
     }
 
     void bind(const Model& model, int first, int end) {
-        for (int l = std::max(first,1); l < end; ++l)
+        for (int l = std::max(first,1); l < end; ++l) {
+            cold[l].bind(model,l);
             for (int e = 0; e < experts; ++e)
-                table[l*experts+e] = from_model(model,l,e).view;
+                if (!cold[l].owns(e)) table[l*experts+e] = from_model(model,l,e).view;
+        }
         for (Gpu* g : {&vii,&local}) {
             HY4_HIP(hipSetDevice(g->queue.device));
             upload(g->views.p,table.data(),table.size()*sizeof(ExpertView));
@@ -143,7 +151,7 @@ struct Dispatch::Impl {
     void residual(const Schedule& a, int l, int k) {
         MoE m{nullptr,a.cpu.jobs.data(),input,gains,mid.data(),part.data(),out.data(),
               nullptr,table.data()+l*experts};
-        cpu_grouped(m,a.offsets,a.mask.data(),k);
+        cold[l].grouped(a.cpu.jobs,k,m,a.offsets,a.mask.data());
     }
 
     void crossover(int l) {
@@ -190,6 +198,8 @@ struct Dispatch::Impl {
         for (int t = 0; t < k; ++t)
             choose(router+t*experts,bias[l],ids.data()+t*routes,gains+t*routes);
         if (sweep) {
+            if (placement.cold_format == ColdFormat::mixedbit)
+                throw std::invalid_argument("stream crossover requires W4");
             if (k != 1024) throw std::invalid_argument("sweep needs 1024 rows");
             crossover(l);
             start = Clock::now();

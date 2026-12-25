@@ -1,6 +1,7 @@
 // Exercise production routing, staging and AIO callbacks with delayed DMA,
 // distinct stream timelines and small synthetic weights. No ROCm required.
 #include "readback.hpp"
+#include "../cold.hpp"
 #include <atomic>
 #include <iostream>
 
@@ -59,6 +60,7 @@ Catalog::Catalog(const std::string&) {
                 add(p+key+std::to_string(j)+(key[0]=='n' ? ".weight" : ""),target::width*2,DType::BF16);
     }
 }
+cold::Panel Model::cold_panel(int,int) const { throw std::logic_error("unexpected HYCB read"); }
 struct Model::Impl {};
 Model::Model(const Catalog&,Budget) : profiled_(false) {}
 Model::~Model() = default;

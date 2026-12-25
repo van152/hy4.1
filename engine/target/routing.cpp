@@ -1,4 +1,5 @@
 #include "runtime.hpp"
+#include "cold.hpp"
 #include <cmath>
 #include <numeric>
 
@@ -100,6 +101,7 @@ struct Routing::Impl {
     Topology topology;
     RouteFn observe;
     Layer map[layers];
+    ColdDispatch cold[layers];
     vector<ExpertView> table;
     vector<float> mid, part;
     float out[n];
@@ -113,6 +115,8 @@ struct Routing::Impl {
 
     Impl(Weights w, PlacementFn place, RouteFn trace)
         : weights(w), topology(w.m.placement().topology), observe(std::move(trace)), table(layers*experts), mid(n*routes), part(n*routes) {
+        if (place && w.m.placement().cold_format == ColdFormat::mixedbit)
+            throw std::invalid_argument("mixedbit requires frozen model placement");
         HY4_HIP(hipSetDevice(0));
         for (int l = 1; l < layers; ++l) {
             auto name = "model.layers."+to_string(l)+".mlp.gate.e_score_correction_bias";
@@ -130,11 +134,13 @@ struct Routing::Impl {
         std::array<size_t,2> resident{};
         for (int l = 1; l < layers; ++l) {
             int d = layer_device(topology,l);
+            cold[l].bind(weights.m,l);
             for (int id = 0; id < experts; ++id) {
-                auto a = place ? place(l,id) : from_model(weights.m,l,id);
+                auto a = cold[l].owns(id) ? Resident{host,{}} :
+                         place ? place(l,id) : from_model(weights.m,l,id);
                 int owner = a.device == host ? cpu : a.device;
-                if (a.device < host || a.device > 1 || !a.view.gu || !a.view.down ||
-                    !a.view.gu_scale || !a.view.down_scale)
+                if (a.device < host || a.device > 1 || (!cold[l].owns(id) &&
+                    (!a.view.gu || !a.view.down || !a.view.gu_scale || !a.view.down_scale)))
                     throw std::invalid_argument("invalid expert placement");
                 if (topology == Topology::B25 && owner != cpu && owner != d)
                     throw std::invalid_argument("nonlocal B25 placement hook");
@@ -233,10 +239,8 @@ struct Routing::Impl {
             if (r.overlap) peer_done.record(remote.s);
         }
         auto before = Clock::now();
-        if (!c.jobs.empty()) {
-            cpu_moe(c,{nullptr,c.jobs.data(),x,gains,mid.data(),part.data(),out,nullptr,
-                       table.data()+layer*experts});
-        } else std::fill_n(out,r.k*dim,0.f);
+        cold[layer].run(c,{nullptr,c.jobs.data(),x,gains,mid.data(),part.data(),out,nullptr,
+                           table.data()+layer*experts});
         double us = elapsed(before);
         if (r.stats) r.stats->cpu_us += us;
         if (r.profile) {

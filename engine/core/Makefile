@@ -8,6 +8,27 @@ objects = build/safetensors.o build/engram.o build/tier_loader.o
 .PHONY: all cpu-check check-engram check-engram-real
 all: build/libhy4_tier.a build/measure
 
+# CPU-only. No HIP context or weight arena when building the sidecar.
+build/pack_mixedbit: pack_mixedbit.cc mixedbit_cache.hpp cpu_affinity.hpp build/safetensors.o \
+                     tier_loader.hpp ../kernels/moe.hpp ../geometry.hpp \
+                     ../kernels/cold_mixedbit.cpp ../kernels/cold_mixedbit.pack.cc ../kernels/cold_mixedbit.hpp
+	$(CXX) $(filter-out -MMD -MP,$(CXXFLAGS)) -mavx2 -mfma -ffp-contract=off -Wno-unknown-pragmas \
+	    $(filter %.cc %.cpp %.o,$^) -l:libjansson.so.4 -o $@
+
+.PHONY: check-mixedbit
+check-mixedbit: build/test-mixedbit
+	$(MAKE) -C ../target build/safe
+	HY4_COLD_FORMAT=mixedbit HY4_COLD_CACHE=cache ../target/build/safe ./$<
+
+build/test-mixedbit: tier_loader.test.cc loader_mock.hpp expert_morph.hpp tier_loader.cpp tier_loader.hpp mixedbit_cache.hpp \
+                     expert_plan.hpp cpu_affinity.hpp ../geometry.hpp ../kv.hpp ../runtime/cache.hpp \
+                     ../target/layout.hpp ../target/cold.hpp \
+                     ../prefill/plan.hpp ../kernels/cold_mixedbit.hpp ../kernels/moe.hpp \
+                     ../kernels/cold_mixedbit.cpp ../kernels/cold_mixedbit.pack.cc ../kernels/moe_avx2.cpp
+	@mkdir -p build
+	$(CXX) $(filter-out -MMD -MP,$(CXXFLAGS)) -DHY4_TEST_MIXEDBIT -mavx2 -mfma -ffp-contract=off \
+	    -fopenmp $< $(filter ../kernels/%.cpp ../kernels/%.cc,$^) -o $@
+
 check-engram: build/test-engram
 	./$<
 
@@ -28,7 +49,7 @@ cpu-check: build/test-loader build/test-morph check-engram
 
 build/test-loader: tier_loader.test.cc
 build/test-morph: morph.test.cc
-build/test-loader build/test-morph: loader_mock.hpp tier_loader.cpp tier_loader.hpp expert_plan.hpp expert_morph.hpp ../geometry.hpp
+build/test-loader build/test-morph: loader_mock.hpp mixedbit_cache.hpp tier_loader.cpp tier_loader.hpp expert_plan.hpp expert_morph.hpp ../geometry.hpp
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) $(filter %.cc,$^) -o $@
 

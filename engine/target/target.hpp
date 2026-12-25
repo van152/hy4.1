@@ -61,6 +61,7 @@ public:
     // mode compare both return paths on the very same device logits.
     std::vector<int> greedy(const std::vector<int>& ids, StepStats* = nullptr);
     int chunk_size() const;
+    size_t cold_panel_bytes() const;
     void set_image(Image image);
     // A final chunk returns one logits row and installs the matching capture.
     std::vector<float> prefill(const std::vector<int>& ids, bool final);

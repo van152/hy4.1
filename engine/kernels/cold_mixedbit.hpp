@@ -27,6 +27,9 @@ void expand(const View& view, bool down, float* out); // checkpoint row order
 // Pass ONLY a CPU Plan (peer slots = -1). No uncompressed weights used; views
 // are indexed by local CPU slot. Scratch and QDQ convention as in cpu_moe.
 void moe(const Plan& plan, const View* views, MoE p);
+// Bulk prefill jobs are already grouped into <=8-row tiles. Route indices
+// remain relative to the entire chunk, with holes for both GPU owners.
+void grouped(const std::vector<Job>& jobs, int batch, const View* views, MoE p);
 
 // Bind once per layer, indexed by logical checkpoint ID. owners are the
 // frozen placement (-1 RAM, 0/1 GPU). Never accept even a W4 wrapper for

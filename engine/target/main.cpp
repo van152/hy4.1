@@ -27,7 +27,9 @@ void ready(const Budget& budget, const Placement& placement) {
 }
 struct Measurement {
     bool profile, replay;
-    Measurement(bool profile, bool replay) : profile(profile), replay(replay) {}
+    size_t panel_bytes;
+    Measurement(bool profile, bool replay, const Target& t)
+        : profile(profile), replay(replay), panel_bytes(t.cold_panel_bytes()) {}
     Profile p;
     StepStats stats;
     vector<double> calls;
@@ -64,7 +66,7 @@ struct Measurement {
         print(predictions);
         cout << R"(,"host_wait_us":)" << stats.wait_us << R"(,"waits":)" << stats.waits
              << R"(,"aio_wait_us":)" << stats.aio_wait_us << R"(,"cpu_us":)" << stats.cpu_us
-             << R"(,"cold_bytes":)" << stats.cold_jobs*sizeof(Expert)
+             << R"(,"cold_bytes":)" << stats.cold_jobs*panel_bytes
              << R"(,"copy_bytes":)" << stats.bytes
              << R"(,"data_legs":)" << stats.data_legs << R"(,"copies":)" << stats.copies
              << R"(,"head_bytes":)" << stats.head_bytes
@@ -96,7 +98,7 @@ struct Measurement {
 
 void exercise(Target& target, const vector<int>& prompt, int blocks, const Trace& trace, bool profile, bool compact) {
     const bool replay = trace || profile || !compact;
-    Measurement prefill(profile,replay), decode(profile,replay), verify(profile,replay);
+    Measurement prefill(profile,replay,target), decode(profile,replay,target), verify(profile,replay,target);
     prefill.run(target,prompt,trace);
     int next = prefill.predictions.back();
     if (!trace) prefill.report("prefill");
@@ -156,7 +158,7 @@ void report(const Generation& g, const string& mode) {
     double screen_us = 0;
     double cpu = 0, sync = 0;
     for (const auto& r : g.rounds) {
-        cold += r.stats.cold_jobs*sizeof(Expert);
+        cold += r.stats.cold_jobs*g.panel_bytes;
         copies += r.stats.bytes;
         waits += r.stats.waits;
         legs += r.stats.data_legs;
@@ -179,7 +181,7 @@ void report(const Generation& g, const string& mode) {
              << R"(,"forecast_bytes":)" << r.forecast_bytes << R"(,"draft_us":)" << r.draft_us
              << R"(,"draft_readback_us":)" << r.readback_us
              << R"(,"verify_us":)" << r.verify_us << R"(,"round_us":)" << r.wall_us
-             << R"(,"cold_bytes":)" << r.stats.cold_jobs*sizeof(Expert)
+             << R"(,"cold_bytes":)" << r.stats.cold_jobs*g.panel_bytes
              << R"(,"copy_bytes":)" << r.stats.bytes << R"(,"head_bytes":)" << r.stats.head_bytes
              << R"(,"cpu_us":)" << r.stats.cpu_us
              << R"(,"waits":)" << r.stats.waits << R"(,"sync_us":)" << r.stats.wait_us
@@ -270,8 +272,11 @@ int main(int argc, char** argv) try {
     int cap = worker ? count : std::max(512,int(prompt.size())+count);
     auto topo = topology(std::getenv("HY4_TOPOLOGY"));
     bool screening = cascade(std::getenv("HY4_VRAM_CASCADE")) && speculative && mode != "audit";
+    Budget budget;
+    expert_policy(budget,selected);
+    const bool mixed = budget.cold_format == ColdFormat::mixedbit;
     Config cfg;
-    if (topo == Topology::B25) cfg.policy = prefill::Policy::cpu;
+    if (mixed || topo == Topology::B25) cfg.policy = prefill::Policy::cpu;
     if (auto arg = std::getenv("HY4_GREEDY")) {
         string mode(arg);
         if (mode == "host") cfg.greedy = GreedyMode::host;
@@ -289,6 +294,8 @@ int main(int argc, char** argv) try {
     if (auto arg = std::getenv("HY4_CHUNK")) cfg.chunk = number(arg);
     if (auto arg = std::getenv("HY4_COLD")) {
         string policy(arg);
+        if (mixed && policy != "cpu")
+            throw std::invalid_argument("mixedbit requires CPU cold (unset HY4_COLD or use cpu)");
         if (topo == Topology::B25 && policy != "cpu")
             throw std::invalid_argument("B25 only supports owner-local + CPU cold");
         if (policy == "cpu") cfg.policy = prefill::Policy::cpu;
@@ -309,7 +316,6 @@ int main(int argc, char** argv) try {
     Catalog catalog(argv[1]);
     Monitor monitor;
     auto start = Clock::now();
-    Budget budget;
     budget.topology = topo;
     static_assert(host_ceiling == 57*GiB);
     budget.host_limit = 57*GiB;
@@ -327,7 +333,6 @@ int main(int argc, char** argv) try {
                 if (!(file >> rank)) throw std::runtime_error("missing expert ranks");
         if (!(file >> std::ws).eof()) throw std::runtime_error("extra expert ranks");
     }
-    expert_policy(budget,selected);
     budget.ring_slots = target_ring(budget);
     Layout layout{cap,cfg.chunk,cfg.format};
     layout.reserve(budget,worker);
@@ -335,6 +340,7 @@ int main(int argc, char** argv) try {
     auto& p = model.placement();
     cout << R"({"load_s":)" << elapsed(start)/1e6 << R"(,"ranked":)" << !budget.expert_rank.empty();
     cout << R"(,"topology":")" << (topo == Topology::B25 ? "B25" : "A0")
+         << R"(","cold_format":")" << (mixed ? "mixedbit" : "w4")
          << R"(","vram_cascade":)" << screening;
     if (topo == Topology::B25)
         cout << R"(,"slot_cap":[)" << budget.slot_cap[0] << ',' << budget.slot_cap[1] << ']';
@@ -352,6 +358,7 @@ int main(int argc, char** argv) try {
          << R"(,"greedy":")" << (cfg.greedy == GreedyMode::host ? "host" :
                                   cfg.greedy == GreedyMode::device ? "device" : "check")
          << R"(","overlap":)" << cfg.overlap
+         << R"(,"host_arena":)" << p.host_arena
          << R"(,"async_load":)" << budget.async_load << R"(,"ring_slots":)" << budget.ring_slots
          << R"(,"load_jobs":)" << p.load.jobs << R"(,"load_spans":)" << p.load.spans
          << R"(,"cores":)" << cores.count << R"(,"lc_beam":)" << beam

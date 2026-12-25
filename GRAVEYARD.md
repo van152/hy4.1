@@ -87,3 +87,7 @@ Record disproven hypotheses and dead ends here with exact measurements so nobody
 
 - A0 4K FP32 on the ten-core fixture left just 8,738,592 B under uniform columns. Filling partial stripes lifts this to 261,048,096 B, but taking 160 MiB away on **each** GPU still spills too many W4 experts into RAM at both core counts. The idle check alone cannot prove fit. Keep the independent loader and READY checks.
 - Low-`m` HYCB is not a blanket speedup: K8/U16 (all experts shared across the batch) had median paired new/old time **1.011**, 23/54 wins, versus **0.899** for K8/U115. Windows synthetic, not oak decode. See the [L23 ledger](control/ledger/L23-l18-merge-and-packaging.json).
+
+## L24 — payload savings are not service headroom (offline)
+
+- Do not carry a B25 CLI admission over to the worker. With audited boundaries, DFly and the HTTP/CPU ViT reserve, even B25 4K BF16/Q8_0 W4 failed the 57 GiB cap. B25 128K BF16 HYCB saves 19.38 GiB of expert payload but leaves **15.78 GiB** after all charges. Neither number is peak RSS. See the [L24 ledger](control/ledger/L24-cold-mixedbit-e2e.json).
