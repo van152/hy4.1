@@ -14,10 +14,10 @@ from control.verify_recovery import GIB, check, matrix
 
 def telemetry(topology="A0", cascade=0, chunk=0):
     return [
-        dict(load_s=12.0, topology=topology, cores=9, host_limit=57*GIB, host_charge=57*GIB,
+        dict(load_s=12.0, topology=topology, cores=9, host_limit=57*GIB, host_charge=57*GIB, host_slack=0,
              lc_beam=1, leaf_swap=0, vram_cascade=cascade, chunk=chunk,
              full_prefill=True, vision=True, kv="fp32", async_load=1, ring_slots=8,
-             load_jobs=13, load_spans=29),
+             load_jobs=13, load_spans=29, greedy="check", overlap=1),
         dict(vram_peak_bytes=[13*GIB, 14*GIB], min_available_bytes=2*GIB, samples=8),
     ]
 
@@ -60,6 +60,7 @@ class Recovery(unittest.TestCase):
                                (0, dict(load_s=float("nan"))), (0, dict(kv="q8_0")),
                                (0, dict(lc_beam=2)), (0, dict(leaf_swap=1)),
                                (0, dict(async_load=0)), (0, dict(load_spans=12)),
+                               (0, dict(greedy="host")), (0, dict(overlap=0)), (0, dict(host_slack=1)),
                                (0, dict(full_prefill=False)), (0, dict(vision=False)),
                                (-1, dict(samples=0)), (-1, dict(vram_peak_bytes=[1])),
                                (-1, dict(min_available_bytes=2*GIB-1))]:
@@ -100,8 +101,13 @@ class Recovery(unittest.TestCase):
         for key, n in (("logits", 5), ("incremental", 5), ("verify_vs_greedy", 8)):
             events.append({key: dict(top1=n, top5_ordered=n, top5_set=n, n=n*120832,
                                      max_abs=0.001, rel_l2=1e-5)})
+        events.insert(2, dict(mode="verify_k8", head_bytes=3866688))
         self.verify(events, "parity", "B25")
-        for i in range(3, 6):
+        events[2]["head_bytes"] -= 64
+        with self.assertRaisesRegex(ValueError, "greedy packet"):
+            self.verify(events, "speed", "B25")
+        events[2]["head_bytes"] += 64
+        for i in range(4, 7):
             m = next(iter(events[i].values()))
             m["top5_ordered"] -= 1
             with self.assertRaisesRegex(ValueError, "ordered"):
@@ -109,6 +115,62 @@ class Recovery(unittest.TestCase):
             m["top5_ordered"] += 1
         with self.assertRaises(ValueError):
             self.verify(events[:-1], "parity", "B25")
+
+    def test_wrappers(self):
+        # Copy the entry points verbatim, redirect only the fixed oak prefix.
+        # Fake scope, telemetry, lock and safe exec: never touch a real device.
+        repo = Path(__file__).resolve().parents[1]
+        root = self.root / "test checkout"
+        def put(path, text):
+            f = root / path
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(text, encoding="utf-8", newline="\n")
+            f.chmod(0o755)
+        for name in ("bin/hy4-engine", "bin/hy4-server", "control/launch.sh", "control/oak_scope.sh"):
+            src = (repo / name).read_text(encoding="utf-8")
+            put(name, src.replace("/mnt/z/aiproject/qwen4-infra2", '"$root/mock"'))
+        put("model dir/config.json", "{}")
+        put("model dir/model.safetensors.index.json", "{}")
+        put("mock/cache/gpu_lock.py", "")
+        put("engine/core/gpu_idle.sh", r"""
+idle() { echo idle; [[ ! -v STOP_IDLE ]]; }
+scope_ok() { [[ $1 == 0-8,12-20 ]]; }
+export -f scope_ok
+taskset() { [[ $1 == -c && $2 == 0-8,12-20 ]] || exit 99; shift 2; "$@"; }
+""")
+        put("mock/rocm102/bin/python3", """#!/usr/bin/env bash
+set -eu
+[[ $1 == */cache/gpu_lock.py && $2 == --owner && $3 == L23-l18-merge-and-packaging ]]
+[[ $4 == -- && $5 == timeout && $6 == 30s ]]
+echo lock
+shift 6
+exec "$@"
+""")
+        bash = os.environ.get("HY4_TEST_BASH")
+        if not bash:
+            bash = Path(shutil.which("git")).parents[1] / "bin/bash.exe" if os.name == "nt" else "bash"
+        def invoke(app, *args, status=0, **extra):
+            env = dict(os.environ, PYTHON="mock-python", HY4_SAFE_CORES="9", **extra)
+            p = subprocess.run([bash, "bin/hy4-" + app, *args], cwd=root, env=env,
+                               capture_output=True, text=True, timeout=15)
+            self.assertEqual(p.returncode, status, p.stderr)
+            return p.stdout.splitlines()
+        invoke("engine", "model dir", "check", "1", "120120", status=2)
+        invoke("server", "--port", "65536", status=2)
+        invoke("server", "--model", "model dir", status=78)
+        put("engine/target/build/target", "#!/usr/bin/env bash\nexit 99\n")
+        put("engine/target/build/safe", """#!/usr/bin/env bash
+printf '%s\\n' "$@"
+""")
+        self.assertEqual(invoke("server", "--model", "model dir", status=75, STOP_IDLE="1"), ["idle"])
+        a = invoke("engine", "model dir", "check", "3", "0", "802")
+        self.assertEqual(a[:3], ["idle", "lock", "idle"])
+        self.assertTrue(a[3].endswith("/engine/target/build/target"))
+        self.assertEqual(a[4:], ["model dir", "check", "3", "0", "802"])
+        b = invoke("server", "--model", "model dir")
+        self.assertEqual(b[:7], ["idle", "lock", "idle", "mock-python", "-m", "engine.server", "--model"])
+        self.assertTrue(b[7].endswith("/model dir"))
+        self.assertEqual(b[8:], ["--target", a[3], "--port", "8080", "--capacity", "4096"])
 
     def test_smoke_launcher(self):
         # Feed the actual SSH function a fake locked command. No sysfs reads:

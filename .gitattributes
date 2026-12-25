@@ -1,0 +1,4 @@
+/bin/hy4-* text eol=lf
+/control/oak_scope.sh text eol=lf
+/control/launch.sh text eol=lf
+/deploy/*.service text eol=lf

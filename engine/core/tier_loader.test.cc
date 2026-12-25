@@ -320,6 +320,42 @@ void budgets(const Catalog& cat) {
     check(production.host_charge<=host_ceiling,"runtime staging");
     std::cout << "A0 server 4096 fp32 dry charge=" << production.host_charge
               << " slack=" << host_ceiling-production.host_charge << '\n';
+    // L20's 4K snapshot above rounds down two entire layer stripes.
+    // Use actual per-device slot room, preserving all reserves and FP32.
+    worker.partial_stripes = true;
+    for (unsigned readers : {9u,10u}) {
+        worker.readers = readers;
+        for (int capacity : {512,4096}) {
+            auto cli = worker;
+            cli.extra_host_bytes = 192*MiB;
+            target::Layout{capacity,0,KVFormat::fp32}.reserve(cli,capacity == 4096);
+            auto fit = plan_placement(service,cli);
+            std::array<size_t,2> counts{};
+            for (const auto& row : fit.owner)
+                for (auto d : row) if (d != host) ++counts.at(d);
+            for (int d : {0,1}) {
+                size_t room = expert_room(cli,d,d ? 0 : 11126001252,16*GiB,0,16*GiB);
+                check(counts[d] == room/expert_bytes && counts[d] == fit.gpu_slots[d],
+                      "incomplete or overbooked A0 stripe");
+            }
+            check(fit.host_charge+224*MiB <= host_ceiling && !mock::allocated,"CLI slack");
+            std::cout << "A0 " << capacity << " fp32 cores=" << readers << " slots="
+                      << counts[0] << '/' << counts[1] << " dry charge=" << fit.host_charge
+                      << " slack=" << host_ceiling-fit.host_charge << '\n';
+            if (capacity == 4096) {
+                // Lose real slot room on both cards, not part of the reserve.
+                mock::capacity.fill(16*GiB-64*MiB);
+                auto busy = plan_placement(service,cli);
+                check(busy.host_charge > fit.host_charge && busy.host_charge+112*MiB <= host_ceiling,
+                      "A0 background VRAM");
+                std::cout << "A0 4096 fp32 cores=" << readers << " -64MiB/card slack="
+                          << host_ceiling-busy.host_charge << '\n';
+                mock::capacity.fill(16*GiB-160*MiB);
+                rejects([&]{ plan_placement(service,cli); },"RAM cap");
+                mock::capacity.fill(16*GiB);
+            }
+        }
+    }
     mock::capacity = {16*GiB,15*GiB};
     rejects([&]{ plan_placement(service,worker); },"RAM cap");
     mock::capacity = {16*GiB,16*GiB};

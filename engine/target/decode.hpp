@@ -100,14 +100,14 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
     auto& output = result.tokens;
     output.reserve(count);
     result.rounds.reserve(count-1);
-    // Target classifies before commit. Backends exposing only raw logits
-    // still owe the same all-row finite checks, including rejected suffixes.
-    auto append = [&](const std::vector<int>& ids, StepStats& stats) {
-        stats.top1[0] = -1;
-        auto logits = target.append(ids,nullptr,{},&stats);
-        if (logits.size() != ids.size()*runtime::vocab)
-            throw std::runtime_error("missing target logits");
-        if (stats.top1[0] < 0) stats.classify(logits.data(),int(ids.size()));
+    // Every backend must classify all exact rows before commit, even
+    // rejected suffixes. Never let a short packet reach plan.accepted().
+    auto greedy = [&](const std::vector<int>& ids, StepStats& stats) {
+        auto top = target.greedy(ids,&stats);
+        if (top.size() != ids.size() || std::any_of(top.begin(),top.end(),
+                [](int id){ return unsigned(id) >= runtime::vocab; }))
+            throw std::runtime_error("invalid target predictions");
+        return top;
     };
     auto publish = [&](int n) {
         if (opt.progress && !opt.progress(output.data()+output.size()-n,n)) {
@@ -137,9 +137,9 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
     for (size_t i = target.length(); i < prompt.size(); i += max_batch) {
         auto end = std::min(prompt.size(),i+max_batch);
         StepStats stats;
-        append({prompt.begin()+i,prompt.begin()+end},stats);
+        auto ids = greedy({prompt.begin()+i,prompt.begin()+end},stats);
         forecast.panels(stats.cold_jobs,int(end-i));
-        if (end == prompt.size()) output.push_back(stats.top1[end-i-1]);
+        if (end == prompt.size()) output.push_back(ids.back());
         if (!publish(int(output.size()))) return result;
     }
     runtime::SuffixIndex history;
@@ -217,8 +217,7 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         }
         r.forecast_bytes = cost.cold_bytes[plan.rows-1];
         auto verify = Clock::now();
-        append({plan.ids,plan.ids+plan.rows},r.stats);
-        r.predictions.assign(r.stats.top1.begin(),r.stats.top1.begin()+plan.rows);
+        r.predictions = greedy({plan.ids,plan.ids+plan.rows},r.stats);
 
         // Proposals exclude EOS. The last emitted argmax (correction or
         // bonus) is the next pending anchor, not a cached input this round.
@@ -228,10 +227,10 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         // linear SWA, DSA or Engram as a descendant of the rejected branch.
         // A dead sibling costs no row. A hit uses exactly the reserved row.
         if (r.leaf_slot == r.committed-1 && r.predictions[r.leaf_slot] == r.sibling) {
-            append({r.sibling},r.stats);
+            auto sibling = greedy({r.sibling},r.stats);
             r.leaf_hit = true;
             plan.ids[r.committed] = r.sibling;
-            r.predictions.insert(r.predictions.begin()+r.committed,r.stats.top1[0]);
+            r.predictions.insert(r.predictions.begin()+r.committed,sibling.front());
             ++r.committed;
         }
         r.verify_us = us(verify);

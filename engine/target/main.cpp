@@ -26,16 +26,22 @@ void ready(const Budget& budget, const Placement& placement) {
     }
 }
 struct Measurement {
-    bool profile;
-    explicit Measurement(bool enable) : profile(enable) {}
+    bool profile, replay;
+    Measurement(bool profile, bool replay) : profile(profile), replay(replay) {}
     Profile p;
     StepStats stats;
     vector<double> calls;
     vector<int> predictions;
     vector<float> run(Target& t, const vector<int>& ids, Trace trace = {}) {
         auto start = Clock::now();
-        auto result = t.append(ids,profile && !trace ? &p : nullptr,trace,&stats);
-        predictions.insert(predictions.end(),stats.top1.begin(),stats.top1.begin()+ids.size());
+        vector<float> result;
+        if (replay) {
+            result = t.append(ids,profile && !trace ? &p : nullptr,trace,&stats);
+            predictions.insert(predictions.end(),stats.top1.begin(),stats.top1.begin()+ids.size());
+        } else {
+            auto top = t.greedy(ids,&stats);
+            predictions.insert(predictions.end(),top.begin(),top.end());
+        }
         calls.push_back(elapsed(start));
         return result;
     }
@@ -61,6 +67,7 @@ struct Measurement {
              << R"(,"cold_bytes":)" << stats.cold_jobs*sizeof(Expert)
              << R"(,"copy_bytes":)" << stats.bytes
              << R"(,"data_legs":)" << stats.data_legs << R"(,"copies":)" << stats.copies
+             << R"(,"head_bytes":)" << stats.head_bytes
              << R"(,"graph_launches":)" << stats.graph_launches
              << R"(,"graph_build_us":)" << stats.graph_build_us;
         if (!profile) {
@@ -87,8 +94,9 @@ struct Measurement {
     }
 };
 
-void exercise(Target& target, const vector<int>& prompt, int blocks, const Trace& trace, bool profile) {
-    Measurement prefill(profile), decode(profile), verify(profile);
+void exercise(Target& target, const vector<int>& prompt, int blocks, const Trace& trace, bool profile, bool compact) {
+    const bool replay = trace || profile || !compact;
+    Measurement prefill(profile,replay), decode(profile,replay), verify(profile,replay);
     prefill.run(target,prompt,trace);
     int next = prefill.predictions.back();
     if (!trace) prefill.report("prefill");
@@ -98,7 +106,7 @@ void exercise(Target& target, const vector<int>& prompt, int blocks, const Trace
         int saved = target.length();
         vector<int> candidates;
         vector<float> serial;
-        serial.reserve(8*vocab);
+        if (replay) serial.reserve(8*vocab);
         for (int j = 0; j < 8; ++j) {
             candidates.push_back(next);
             auto y = decode.run(target,{next});
@@ -126,8 +134,10 @@ void exercise(Target& target, const vector<int>& prompt, int blocks, const Trace
     }
     decode.report("decode_k1");
     verify.report("verify_k8");
-    cout << R"({"replay_max":)" << maxdiff << R"(,"replay_mean":)" << sum/(blocks*8*vocab)
-         << R"(,"top1_matches":)" << matches << "}\n";
+    cout << R"({"top1_matches":)" << matches;
+    if (replay)
+        cout << R"(,"replay_max":)" << maxdiff << R"(,"replay_mean":)" << sum/(blocks*8*vocab);
+    cout << "}\n";
     if (matches != 8*blocks || maxdiff > 0.01)
         throw std::runtime_error("K8 replay diverged from serial decode");
     if (trace) {
@@ -170,7 +180,8 @@ void report(const Generation& g, const string& mode) {
              << R"(,"draft_readback_us":)" << r.readback_us
              << R"(,"verify_us":)" << r.verify_us << R"(,"round_us":)" << r.wall_us
              << R"(,"cold_bytes":)" << r.stats.cold_jobs*sizeof(Expert)
-             << R"(,"copy_bytes":)" << r.stats.bytes << R"(,"cpu_us":)" << r.stats.cpu_us
+             << R"(,"copy_bytes":)" << r.stats.bytes << R"(,"head_bytes":)" << r.stats.head_bytes
+             << R"(,"cpu_us":)" << r.stats.cpu_us
              << R"(,"waits":)" << r.stats.waits << R"(,"sync_us":)" << r.stats.wait_us
              << R"(,"aio_us":)" << r.stats.aio_wait_us << R"(,"target":)";
         Measurement::print(r.predictions);
@@ -260,6 +271,18 @@ int main(int argc, char** argv) try {
     bool screening = cascade(std::getenv("HY4_VRAM_CASCADE")) && speculative && mode != "audit";
     Config cfg;
     if (topo == Topology::B25) cfg.policy = prefill::Policy::cpu;
+    if (auto arg = std::getenv("HY4_GREEDY")) {
+        string mode(arg);
+        if (mode == "host") cfg.greedy = GreedyMode::host;
+        else if (mode == "check") cfg.greedy = GreedyMode::check;
+        else if (mode == "device") cfg.greedy = GreedyMode::device;
+        else throw std::invalid_argument("HY4_GREEDY: device | host | check");
+    }
+    if (auto arg = std::getenv("HY4_OVERLAP")) {
+        if (string(arg) == "0") cfg.overlap = false;
+        else if (string(arg) == "1") cfg.overlap = true;
+        else throw std::invalid_argument("HY4_OVERLAP: 0 | 1");
+    }
     cfg.format = kv_format(cap);
     cfg.chunk = cap > 4096 ? 128 : 0;
     if (auto arg = std::getenv("HY4_CHUNK")) cfg.chunk = number(arg);
@@ -292,6 +315,7 @@ int main(int argc, char** argv) try {
     budget.host_reserve = 2*GiB;
     budget.extra_host_bytes = 192*MiB;
     budget.readers = cores.count;
+    budget.partial_stripes = true;
     budget.ring_slots = 8; // bound pinned staging while retaining async overlap
     budget.omit_vision = true;
     budget.omit_draft = !speculative;
@@ -313,13 +337,18 @@ int main(int argc, char** argv) try {
          << R"(","vram_cascade":)" << screening;
     if (topo == Topology::B25)
         cout << R"(,"slot_cap":[)" << budget.slot_cap[0] << ',' << budget.slot_cap[1] << ']';
-    if (topo == Topology::A0 && budget.expert_map.empty() && budget.expert_order.empty())
+    if (topo == Topology::A0 && budget.expert_map.empty() && budget.expert_order.empty() &&
+        !(p.gpu_slots[0]%moe_layers) && !(p.gpu_slots[1]%moe_layers))
         cout << R"(,"experts":[)" << p.gpu_experts[0] << ',' << p.gpu_experts[1] << ','
              << experts-p.gpu_experts[0]-p.gpu_experts[1] << ']';
     cout << R"(,"expert_slots":[)" << p.gpu_slots[0] << ',' << p.gpu_slots[1] << ','
          << moe_layers*experts-p.gpu_slots[0]-p.gpu_slots[1]
          << R"(],"payload_bytes":[)" << p.gpu_bytes[0] << ',' << p.gpu_bytes[1] << ',' << p.host_bytes
          << R"(],"host_limit":)" << budget.host_limit << R"(,"host_charge":)" << p.host_charge
+         << R"(,"host_slack":)" << budget.host_limit-p.host_charge
+         << R"(,"greedy":")" << (cfg.greedy == GreedyMode::host ? "host" :
+                                  cfg.greedy == GreedyMode::device ? "device" : "check")
+         << R"(","overlap":)" << cfg.overlap
          << R"(,"async_load":)" << budget.async_load << R"(,"ring_slots":)" << budget.ring_slots
          << R"(,"load_jobs":)" << p.load.jobs << R"(,"load_spans":)" << p.load.spans
          << R"(,"cores":)" << cores.count << R"(,"lc_beam":)" << beam
@@ -328,6 +357,8 @@ int main(int argc, char** argv) try {
          << R"(","mla_bytes":)" << layout.mla() << R"(,"kv_credit":)" << budget.kv_credit << "}\n";
     Target target(catalog,model,cap,{},{},cfg);
     if (const char* graphs = std::getenv("HY4_GRAPH")) target.enable_graphs(string(graphs) == "1");
+    // The loader is built without OpenMP and inherits this thread's mask.
+    // Verify/bind singleton OpenMP workers only after its reader pool exits.
     affinity::verify_openmp(cores);
     if (!speculative) ready(budget,p);
     if (speculative) {
@@ -373,10 +404,9 @@ int main(int argc, char** argv) try {
         for (int i = 0; i < count; ++i) {
             cout << R"({"token":)" << id << "}\n";
             if (id == eos || i+1 == count) break;
-            auto y = target.append({id});
-            id = best(y.data());
+            id = target.greedy({id}).front();
         }
-    } else exercise(target,prompt,count,trace,mode == "bench");
+    } else exercise(target,prompt,count,trace,mode == "bench",cfg.greedy == GreedyMode::device);
     monitor.report();
     return 0;
 } catch (const std::exception& e) {

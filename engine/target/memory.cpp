@@ -44,10 +44,12 @@ void feature(const Row& raw, const float* norm, float* out) {
 Memory::Memory(Weights weights, int batch, int first, int end, std::shared_ptr<runtime::Engram> shared)
     : w(weights), io(shared ? std::move(shared) : std::make_shared<runtime::Engram>(w.c)),
       capacity(batch), features(batch*dim), key(batch*width),
-      value(batch*width), delta(batch*4*width), stage(batch*dim*sizeof(float)) {
+      value(batch*width), delta(batch*4*width), stage(batch*dim*sizeof(float)*
+          (batch == max_batch ? runtime::engram_layers.size() : 1)) {
     for (const auto& [layer,table] : w.c.tables()) {
         if (layer < first || layer >= end) continue;
         auto& site = sites[layer];
+        site.offset = int(sites.size()-1)*batch*dim;
         auto prefix = "model.layers."+to_string(layer)+".engram_layer.";
         for (size_t h = 0; h < heads; ++h) {
             uint16_t norm[columns];
@@ -57,10 +59,47 @@ Memory::Memory(Weights weights, int batch, int first, int end, std::shared_ptr<r
     }
 }
 
-void Memory::prefetch(const Run& r, const vector<int>& history) {
+float* Memory::staging(bool overlap, int layer) const {
+    return reinterpret_cast<float*>(stage.data())+(overlap ? sites.at(layer).offset : 0);
+}
+
+void Memory::features_for(const runtime::Rows& rows, float* dst) const {
+    const auto& site = sites.at(rows.layer);
+    for (size_t i = 0; i < rows.n*heads; ++i)
+        feature(rows.data[i],site.norm+(i%heads)*columns,dst+i*columns);
+}
+
+void Memory::prefetch(const Run& r, const vector<int>& history, Memory* tail) {
+    if (producer.valid()) producer.get();
     if (r.image_start < r.pos+r.k && r.image_end > r.pos) return;
     auto h = runtime::before(history.data(),r.pos);
     auto s = io->prefetch(h,history.data()+r.pos,r.k);
+    if (r.overlap) {
+        // Keep L19's single submit and a single collector. Publish each
+        // prepared site independently; never wait for layer 31 at layer 1.
+        if (capacity != max_batch || (tail && tail->io != io))
+            throw std::logic_error("invalid decode Engram owner");
+        std::array<std::promise<void>,runtime::engram_layers.size()> done;
+        std::array<Memory*,runtime::engram_layers.size()> owners;
+        for (size_t i = 0; i < owners.size(); ++i) {
+            int layer = runtime::engram_layers[i];
+            owners[i] = tail && layer >= split_layer ? tail : this;
+            owners[i]->sites.at(layer).ready = done[i].get_future();
+        }
+        producer = std::async(std::launch::async,[this,owners,done=std::move(done)]() mutable {
+            for (size_t i = 0; i < owners.size(); ++i) {
+                try {
+                    int layer = runtime::engram_layers[i];
+                    auto& owner = *owners[i];
+                    owner.features_for(io->rows(layer),owner.staging(true,layer));
+                    done[i].set_value();
+                } catch (...) {
+                    for (; i < done.size(); ++i) done[i].set_exception(std::current_exception());
+                    return;
+                }
+            }
+        });
+    }
     if (r.profile) {
         auto& a = r.profile->aio;
         a.rows += s.rows;
@@ -78,7 +117,6 @@ void Memory::add(const Run& r, int layer, const vector<int>& history, float* str
         prepare(r,layer,history);
         return apply(r,layer,streams,false);
     }
-    const Site& site = it->second;
     const size_t count = r.k*heads;
     auto start = Clock::now();
     // Profile already synchronizes the last layer-0 hc_post. Sample the
@@ -89,15 +127,14 @@ void Memory::add(const Run& r, int layer, const vector<int>& history, float* str
         r.profile->aio_late_rounds += pending != 0;
         r.profile->aio_pending_after_l0 += pending;
     }
-    const auto& rows = io->rows(layer).data;
+    const runtime::Rows* rows = nullptr;
+    if (r.overlap) it->second.ready.get();
+    else rows = &io->rows(layer);
     double us = elapsed(start);
     if (r.profile) r.profile->us[Profile::engram_io] += us;
     if (r.stats) r.stats->aio_wait_us += us;
-    auto z = reinterpret_cast<float*>(stage.data());
-    r.timed(Profile::engram_compute,[&] {
-        for (size_t i = 0; i < count; ++i)
-            feature(rows[i],site.norm+(i%heads)*columns,z+i*columns);
-    },false);
+    auto z = staging(r.overlap,layer);
+    if (rows) r.timed(Profile::engram_compute,[&] { features_for(*rows,z); },false);
     if (r.trace && layer == 1) {
         int64_t indices[max_batch*heads];
         const auto& starts = w.c.tables().at(layer).starts;
@@ -112,7 +149,8 @@ void Memory::add(const Run& r, int layer, const vector<int>& history, float* str
         r.trace("L1.engram_rows",indices,count*sizeof(int64_t));
         r.trace("L1.engram_features",z,r.k*dim*sizeof(float));
     }
-    // Decode always has a router readback before the next Engram site.
+    // The append's final head sync retires all site copies before the
+    // next prefetch. The single-slot fallback also waits at each router.
     apply(r,layer,streams,false);
 }
 
@@ -166,7 +204,7 @@ size_t Memory::prepare(const Run& r, int layer, const vector<int>& history) {
         for (size_t i = 0; i < unique; i += EngramReader::max_batch)
             reader->gather(requests.data()+i,rows.data()+i,std::min(unique-i,EngramReader::max_batch));
     },false);
-    auto z = reinterpret_cast<float*>(stage.data());
+    auto z = staging(r.overlap,layer);
     r.timed(Profile::engram_compute,[&] {
         for (size_t i = 0; i < count; ++i)
             if (indices[i] < 0) std::fill_n(z+i*columns,columns,0.f);
@@ -181,7 +219,7 @@ size_t Memory::prepare(const Run& r, int layer, const vector<int>& history) {
 
 void Memory::apply(const Run& r, int layer, float* streams, bool release) {
     if (r.k < 1 || r.k > capacity || !sites.count(layer)) throw std::invalid_argument("Engram site");
-    auto z = reinterpret_cast<float*>(stage.data());
+    auto z = staging(r.overlap,layer);
     r.copy(features.p,z,r.k*dim*sizeof(float),hipMemcpyHostToDevice,r.s);
     if (release) r.wait(r.s); // Let the next chunk producer reuse stage.
     r.timed(Profile::engram_compute,[&] {

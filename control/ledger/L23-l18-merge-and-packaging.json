@@ -1,0 +1,48 @@
+{
+  "lane": "L23-l18-merge-and-packaging",
+  "branch": "exp/L23-l18-merge-and-packaging",
+  "code_commit": "836b69cd227f5eb944ed6497a7d4c8bf9699a725",
+  "parents": ["9c2eb6b67d59343cfdd00ab43827a9d31fc3828c", "7225fe40fe5094a672bd83e2aac6376703676b2c"],
+  "status": "offline verified; oak live gates pending",
+  "defaults": "9-core wrappers, A0 prefix, FP32 through 4096, W4, host greedy, overlap/cascade/swap off, beam 1; recovery explicitly uses check+overlap",
+  "head_d2h_bytes": {
+    "basis": "requested head bytes, delayed HIP mock on both tails; not total transfer volume",
+    "rows": [1, 8],
+    "host": [483328, 3866624],
+    "device": [8, 64],
+    "check": [483336, 3866688]
+  },
+  "planner": {
+    "basis": "real preflight, synthetic tensor boundaries, two empty 16 GiB cards, 11126001252 B hot incl draft, FP32, 8 ring slots, 8 MiB stacks, 192 MiB runtime plus unchanged 4 GiB A0 envelope; not measured peaks",
+    "host_ceiling_bytes": 61203283968,
+    "uniform_4096_10_slack_bytes": 8738592,
+    "partial_columns": ["capacity", "cores", "gpu0_slots", "gpu1_slots", "charge_B", "slack_B"],
+    "partial": [
+      [512, 9, 1368, 4339, 60557207776, 646076192],
+      [512, 10, 1368, 4339, 60565596384, 637687584],
+      [4096, 9, 1265, 4339, 60933847264, 269436704],
+      [4096, 10, 1265, 4339, 60942235872, 261048096]
+    ],
+    "less_64_MiB_each_4096_slack_B_9_10": [134137632, 125749024],
+    "less_160_MiB_each_4096": "both rejected before allocation",
+    "guards": "inclusive 57 GiB, +1 B and lower caller cap enforced; live 2 GiB RAM and 768 MiB/card READY checks retained"
+  },
+  "offline": {
+    "toolchain": "Windows x64 Zig 0.14.1 / Clang 19.1.7; Linux x86_64 C++17 AVX2/FMA, OpenMP declarations, ROCm 6.4.4 headers, LLVM HIP wrapper and libc++ __numeric_type declaration. Windows execution without OpenMP.",
+    "elf_objects": {"cpp": 38, "hip_host": 9},
+    "lld_r": "target and prefill: 22 objects each, main defined, no unresolved hy4 symbols",
+    "ir": "9 HIP TUs per arch, 155 kernels each (127 engine + 28 ViT); both greedy stages, gfx1201 wave32 f16/bf16 WMMA; gfx906 +sramecc -xnack wave64 fdot2, no ViT WMMA",
+    "cpp_pass": ["affinity 9/10", "loader: 5 slices x 5 policies, 7 fault drains", "coalesced Engram", "hybrid", "prefill: 162 schedules", "decode: 64 cascade, 28 rollback, 44 handoffs, B1/2/4 + swap", "KV", "greedy ties/nonfinite", "A0+B25 delayed DMA: K1..8 x 41 layers, single submit, suffix/reader/CPU faults", "HYCB m1..8 F32/QDQ exact"],
+    "python": {"unittest_pass": 68, "hycb_pass": 6, "skipped": ["engine.vision.test_hip.Native.test_full_device (requires guarded GPU)"]},
+    "vision": "441 pinned BF16 tensors, 933258720 B; FP32 CPU schedule replay max abs 0 vs Python at 5 taps, 64x96 and 256x288",
+    "entrypoints": "mocked wrapper ordering, masks, refusal and argv; real loopback server with native test_decode 4096 returned 200 and expected text on Chat + Messages; bench wire, six-case historical replay and 4096/50 needle fixture",
+    "powershell": "10/10 mocked recovery cases; -PlanOnly, no live recovery",
+    "systemd": "static gates checked only; template disabled, not installed or started"
+  },
+  "hycb_paired": {
+    "basis": "synthetic Windows single-thread, -O3 -mavx2 -mfma -ffp-contract=off, 54 balanced triples per route vs 9c2eb6b, concurrent local activity; not Zen 2 or model throughput",
+    "columns": ["K", "union", "median_new_over_old_time", "wins"],
+    "rows": [[1,16,0.91104,47], [8,16,1.01061,23], [8,64,0.90702,54], [8,72,0.90371,52], [8,115,0.89856,54], [8,128,0.91002,54]]
+  },
+  "pending": "pwsh -File control/recover_and_verify.ps1 -Cores 9 after reboot. Native ROCm 10.2 link, device parity/timings, SSD AIO, full checkpoint, cgroup peaks, 4K fit and service stability not established."
+}

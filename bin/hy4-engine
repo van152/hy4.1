@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+source "$root/control/launch.sh"
+case ${1:-} in
+    -h|--help)
+        cat <<'HELP'
+Usage: hy4-engine MODEL {decode|spec|check|check8|audit} N ID...
+       hy4-engine MODEL {speed|bench} BLOCKS
+       hy4-engine MODEL parity EXISTING_TRACE_DIR
+       hy4-engine MODEL serve CAPACITY     (private worker; HTTP uses hy4-server)
+Prebuilt oak smoke only: 9 safe cores, shared GPU lock, 30s including load.
+HY4_GREEDY=host|check|device   HY4_OVERLAP=0|1   HY4_TOPOLOGY=A0|B25
+HELP
+        exit 0 ;;
+    --version) exec git -C "$root" rev-parse HEAD ;;
+esac
+(( $# >= 3 )) || usage_error 'expected MODEL MODE COUNT ...'
+case $2 in
+    parity) [[ $# == 3 && -d $3 && -w $3 ]] || usage_error 'expected writable trace directory' ;;
+    bench|speed) [[ $# == 3 ]] && number "$3" 8 || usage_error 'expected 1..8 blocks' ;;
+    serve) [[ $# == 3 ]] && number "$3" 131072 && (( $3 >= 2 )) || usage_error 'bad capacity' ;;
+    decode|spec|check|check8|audit)
+        (( $# >= 4 )) && number "$3" 131072 && (( $3 + $# - 3 <= 131072 )) ||
+            usage_error 'expected positive count and unpadded token IDs'
+        for id in "${@:4}"; do
+            [[ $id == 0 ]] || { number "$id" 120831 && (( id != 120002 && id != 120120 && id != 120124 )); } ||
+                usage_error 'invalid text token'
+        done ;;
+    *) usage_error 'unknown mode' ;;
+esac
+launch "$1" "$root/engine/target/build/target" "$@"

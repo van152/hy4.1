@@ -37,7 +37,7 @@ inline int best(const float* row) {
 
 // Non-intrusive counters. Wait time includes queued work, not just PCIe.
 struct StepStats {
-    size_t cold_jobs = 0, bytes = 0, waits = 0, graph_launches = 0;
+    size_t cold_jobs = 0, bytes = 0, waits = 0, graph_launches = 0, head_bytes = 0;
     // Wave 3 payload legs. Control-only packets and Engram/logits are separate.
     size_t data_legs = 0, copies = 0;
     double graph_build_us = 0;

@@ -140,6 +140,8 @@ struct Budget {
     std::array<size_t,2> base_slots{SIZE_MAX,SIZE_MAX};
     size_t kv_credit = 0; // GPU0 bytes already saved in gpu_reserve[0], not a second discount
     bool reinvest = true;
+    // A0 prefix only. Library users requesting uniform columns keep them.
+    bool partial_stripes = false;
     Topology topology = Topology::A0;
     // Hard ceilings, independent of live free memory and expert policy.
     std::array<size_t,2> slot_cap{SIZE_MAX,SIZE_MAX};
