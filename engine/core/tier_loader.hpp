@@ -1,4 +1,5 @@
 #pragma once
+#include "../geometry.hpp"
 
 #include <array>
 #include <cstddef>
@@ -12,7 +13,7 @@ namespace hy4 {
 
 constexpr size_t KiB = 1024, MiB = KiB * KiB, GiB = KiB * MiB;
 constexpr size_t page = 4096;
-constexpr size_t experts = 512, heads = 16, row_bytes = 96 * 2;
+constexpr size_t heads = 16, row_bytes = 96 * 2;
 constexpr int host = -1;
 
 class Shard {

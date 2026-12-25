@@ -10,7 +10,7 @@ void gpu_moe(const Plan& host, MoE p, hipStream_t stream);
 void add_shard(const float* peer, float* out, int batch, hipStream_t stream);
 
 // [rows,cols] E4M3FN, [rows/128,cols/128] BF16. Both axes divisible
-// by 128; x and y are token-major, batch 1 or 8. Optional group activation
+// by 128; x and y are token-major, batch 1..8. Optional group activation
 // quantize/dequantize is explicit, not silently applied to the FP32 path.
 struct Linear {
     const uint8_t* weight;
@@ -30,14 +30,16 @@ struct MLA {
     const int* ids;        // DSA: [2048], -1 pads; SWA: null
     int heads, capacity, length; // SWA ring: absolute valid count incl current token
     float *absorbed, *parts, *context, *output; // [H,576], [H,S,514], [H,512], [H,256]
+    const float* cache_f32 = nullptr; // oracle precision; overrides cache
+    int window = 512; // contiguous DSA prefix can use 2048 before pruning
 };
-// One query. S = ceil(min(length,512)/64) for SWA, 32 for DSA.
+// One query. S = ceil(min(length,window)/64) for SWA, 32 for DSA.
 void mla(MLA p, hipStream_t stream);
 
 struct HC {
     const float *fn, *base, *scale; // [8,4*3072], [8], [2]
     const float* x;                // [batch,4,3072]
-    float *scratch, *post, *mixed; // [batch,9,32], [batch,4], [batch,3072]
+    float *scratch, *post, *mixed; // [batch,9,32], [batch,4], [batch,3072]; null post: 4-row head
 };
 void hc_pre(HC p, int batch, hipStream_t stream);
 void hc_post(HC p, const float* branch, float* y, int batch, hipStream_t stream);
@@ -46,6 +48,7 @@ struct Pool {
     const float *value, *gate, *ape, *norm; // [128,128] x2, [4,128], [128]
     const float *keys, *cos_sin; // normalized [N,4,128], group-start [N,2,32]
     float* pooled; // [N,128], also intermediate workspace
+    bool adjacent = false; // HF target uses adjacent RoPE pairs
 };
 void pool_keys(Pool p, int groups, hipStream_t stream);
 // Optional long-context workspace: 32 disjoint chunks x 511 local winners.

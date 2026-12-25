@@ -50,6 +50,16 @@ __global__ void normalize(Pool p) {
     float inv = rsqrtf(__shfl(sum<32>(s),0,32)/128.f+1.e-5f);
     #pragma unroll
     for (int i = 0; i < 4; ++i) y[i] *= inv*p.norm[t+i*32];
+    if (p.adjacent) {
+        const int lane = t/2;
+        float a = __shfl(y[2],2*lane,32), b = __shfl(y[2],2*lane+1,32);
+        float c = __shfl(y[3],2*lane,32), d = __shfl(y[3],2*lane+1,32);
+        out[t] = y[0];
+        out[t+32] = y[1];
+        out[t+64] = (t&1) ? b*rot[lane]+a*rot[lane+32] : a*rot[lane]-b*rot[lane+32];
+        out[t+96] = (t&1) ? d*rot[lane+16]+c*rot[lane+48] : c*rot[lane+16]-d*rot[lane+48];
+        return;
+    }
     out[t] = y[0];
     out[t+32] = y[1];
     out[t+64] = y[2]*rot[t]-y[3]*rot[t+32];
