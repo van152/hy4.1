@@ -38,7 +38,11 @@ __global__ void splits(MLA p, int count) {
         if constexpr (Sparse) {
             int id = p.ids[i];
             slot[t] = id >= 0 && id < p.length ? id : -1;
-        } else slot[t] = i < count ? (p.length-count+i)%p.capacity : -1;
+        } else {
+            int length = p.position ? *p.position+1 : p.length;
+            if (p.position) count = min(length,p.window);
+            slot[t] = i < count ? (length-count+i)%p.capacity : -1;
+        }
     }
     __syncthreads();
     auto q = reinterpret_cast<const float2*>(p.absorbed+h*576);

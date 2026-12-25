@@ -4,7 +4,8 @@
 
 namespace hy4::target {
 namespace {
-__global__ void lookup(BF table, Tokens ids, float* streams) {
+__global__ void lookup(BF table, Tokens ids, float* streams, int pos, int* position) {
+    if (!blockIdx.x && !blockIdx.y && !threadIdx.x) *position = pos;
     int b = blockIdx.y, i = blockIdx.x*256+threadIdx.x;
     float x = bf(table[ids.id[b]*width+i]);
     for (int j = 0; j < 4; ++j) streams[(b*4+j)*width+i] = x;
@@ -67,6 +68,23 @@ __global__ void rotary(float* x, int channels, const float* table) {
     pair[1] = b*rot[0]+a*rot[32];
 }
 
+// K=1 SWA: graph arguments cannot contain the original absolute row.
+__global__ void stage_swa(float* q, const float* kv, float* cache, const float* angles,
+                          const int* position) {
+    int pos = *position, h = blockIdx.x, t = threadIdx.x;
+    if (h > 64) {
+        int d = (h-65)*32+t;
+        cache[pos*576+d] = kv[d];
+        return;
+    }
+    auto in = h == 64 ? kv+512+2*t : q+h*256+192+2*t;
+    auto out = h == 64 ? cache+pos*576+512+2*t : q+h*256+192+2*t;
+    auto rot = angles+pos*64+t;
+    float a = in[0], b = in[1];
+    out[0] = a*rot[0]-b*rot[32];
+    out[1] = b*rot[0]+a*rot[32];
+}
+
 __global__ void activate(float* gate, const float* up) {
     int i = blockIdx.x*256+threadIdx.x;
     float g = gate[i];
@@ -94,8 +112,12 @@ __global__ void add_memory(float* streams, float* delta, const float* key, const
 }
 } // namespace
 
-void embed(BF table, Tokens ids, float* streams, int k, Stream s) {
-    lookup<<<dim3(width/256,k),256,0,s>>>(table,ids,streams);
+void embed(BF table, Tokens ids, float* streams, int k, Stream s, int pos, int* position) {
+    lookup<<<dim3(width/256,k),256,0,s>>>(table,ids,streams,pos,position);
+}
+void swa_rope(float* q, const float* kv, float* cache, const float* angles,
+              const int* position, Stream s) {
+    stage_swa<<<65+512/32,32,0,s>>>(q,kv,cache,angles,position);
 }
 void bf_linear(BF w, const float* x, float* y, int rows, int cols, int k, Stream s, BF bias) {
     if (rows%8 || cols%128) throw std::invalid_argument("BF16 projection shape");

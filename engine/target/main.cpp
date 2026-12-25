@@ -120,7 +120,9 @@ struct Measurement {
         cout << R"(,"host_wait_us":)" << stats.wait_us << R"(,"waits":)" << stats.waits
              << R"(,"aio_wait_us":)" << stats.aio_wait_us << R"(,"cpu_us":)" << stats.cpu_us
              << R"(,"cold_bytes":)" << stats.cold_jobs*sizeof(Expert)
-             << R"(,"copy_bytes":)" << stats.bytes;
+             << R"(,"copy_bytes":)" << stats.bytes
+             << R"(,"graph_launches":)" << stats.graph_launches
+             << R"(,"graph_build_us":)" << stats.graph_build_us;
         if (!profile) {
             cout << "}\n";
             return;
@@ -299,6 +301,7 @@ int main(int argc, char** argv) try {
          << R"(],"payload_bytes":[)" << p.gpu_bytes[0] << ',' << p.gpu_bytes[1] << ',' << p.host_bytes
          << R"(],"capacity":)" << cap << "}\n";
     Target target(catalog,model,cap);
+    if (const char* graphs = std::getenv("HY4_GRAPH")) target.enable_graphs(string(graphs) == "1");
     affinity.restore();
     if (speculative) {
         HY4_HIP(hipSetDevice(0));

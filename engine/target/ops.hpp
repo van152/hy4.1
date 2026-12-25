@@ -8,7 +8,9 @@ using Stream = hipStream_t;
 
 struct Tokens { int id[max_batch]; };
 
-void embed(BF table, Tokens ids, float* streams, int k, Stream s);
+void embed(BF table, Tokens ids, float* streams, int k, Stream s, int pos, int* position);
+void swa_rope(float* q, const float* kv, float* cache, const float* angles,
+              const int* position, Stream s);
 void bf_linear(BF weight, const float* x, float* y, int rows, int cols, int k,
                Stream s, BF bias = nullptr);
 void rms(float* data, BF weight, int cols, int stride, int k, Stream s,

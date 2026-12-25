@@ -25,7 +25,8 @@ struct Profile {
 
 // Non-intrusive counters. Wait time includes queued work, not just PCIe.
 struct StepStats {
-    size_t cold_jobs = 0, bytes = 0, waits = 0;
+    size_t cold_jobs = 0, bytes = 0, waits = 0, graph_launches = 0;
+    double graph_build_us = 0;
     double wait_us = 0, cpu_us = 0, aio_wait_us = 0;
 };
 
@@ -43,6 +44,7 @@ public:
     // Linear caches retain the prefix, including SWA history, for exact rollback.
     Target(const Catalog&, const Model&, int capacity, PlacementFn = {}, RouteFn = {});
     ~Target();
+    void enable_graphs(bool enabled); // GPU0 SWA, K1 only
     // Single unpadded sequence, 1..8 new tokens. Returns all k*vocab FP32 logits.
     // A profile, if provided, accumulates synchronized wall intervals.
     std::vector<float> append(const std::vector<int>& ids, Profile* = nullptr, Trace = {},

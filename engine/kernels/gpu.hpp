@@ -32,6 +32,8 @@ struct MLA {
     float *absorbed, *parts, *context, *output; // [H,576], [H,S,514], [H,512], [H,256]
     const float* cache_f32 = nullptr; // oracle precision; overrides cache
     int window = 512; // contiguous DSA prefix can use 2048 before pruning
+    // Optional dense replay: position changes within the captured tile count.
+    const int* position = nullptr;
 };
 // One query. S = ceil(min(length,window)/64) for SWA, 32 for DSA.
 void mla(MLA p, hipStream_t stream);
