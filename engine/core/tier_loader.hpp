@@ -108,6 +108,9 @@ struct Budget {
     size_t host_limit = SIZE_MAX;  // cap inclusive of staging and reserve
     bool omit_vision = false;
     bool omit_draft = false;
+    // Optional half-open layer slice for checkpointed, watchdog-bounded inference.
+    int first_layer = 0, end_layer = 42;
+    std::array<size_t,2> expert_limit{experts,experts};
     size_t gpu_overhead = 256 * MiB;  // planning only, above physical reserve
     // Optional logical ID -> physical slot permutation per MoE layer. Slots
     // still fill GPU0, GPU1, RAM in that order under live capacity checks.

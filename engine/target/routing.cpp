@@ -8,6 +8,8 @@ constexpr int n = max_batch*dim;
 constexpr int nr = max_batch*routes;
 constexpr int cpu = 2;
 
+} // namespace
+
 Resident from_model(const Model& m, int layer, int id) {
     auto p = "model.layers."+to_string(layer)+".mlp.experts.";
     auto a = m.weight(p+"gate_up_proj_packed",id);
@@ -22,6 +24,7 @@ Resident from_model(const Model& m, int layer, int id) {
                reinterpret_cast<const uint16_t (*)[dim/128]>(b.scales.data)}};
 }
 
+namespace {
 // GPU0 already has the latent. GPU1 needs [x | gains | jobs] together;
 // the two packets use disjoint pinned ranges until their streams retire.
 constexpr size_t packet_bytes = (n+nr)*sizeof(float)+nr*sizeof(Job);
@@ -68,6 +71,8 @@ struct Layer {
     int slot[3][experts];
 };
 
+} // namespace
+
 void choose(const float* logits, const float* bias, int* ids, float* gains) {
     float prob[experts], score[experts];
     int order[experts];
@@ -88,7 +93,6 @@ void choose(const float* logits, const float* bias, int* ids, float* gains) {
         gains[j] = (prob[ids[j]]/(total+1.e-20f))*3.998f;
     }
 }
-} // namespace
 
 struct Routing::Impl {
     RouteFn observe;

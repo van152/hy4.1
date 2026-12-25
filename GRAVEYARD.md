@@ -50,3 +50,7 @@ Record disproven hypotheses and dead ends here with exact measurements so nobody
 
 - One scalar parity pass did not establish CPU repeatability. Alternating original vs exact-m on K8/U16 produced intermittent differences. Repeating *each* kernel with fixed inputs, the first divergent gate/up output stripes were on OpenMP workers 9/11 (25/240 old, 12/240 new). Reversing places to 11..0 moved the divergence to workers 2/0 (28/240 new), still physical cores 9/11. SSH dropped during the reversed old run. This is a correlation, not a hardware diagnosis. Isolate those cores and SMT siblings 21/23 via process affinity before relying on timings; no system tuning or reboot attempted.
 - L5's 1.71× was six-layer block8 replay, not full verification or the hot profile. At L4 capacity 72.1% of held-out K8 cold panels have just one live row, and only 6.69% of padded rows disappear. Do not multiply the MoE replay speedup by a GEMM microbenchmark.
+
+## L9 — double-buffer event reuse (offline)
+
+- A DMA stream wait protects a device slot but does **not** complete its event on the host. Re-recording a still-pending HIP event is undefined. A delayed-event stub rejected the third panel of `7518463`; the corrected feeder repacks after upload and retires the same slot's compute event before its next DMA (96 panels in the stub). This is an ordering check, not a GPU timing or parity result. See the [L9 ledger](control/ledger/L9-fast-prefill-and-longctx.json).

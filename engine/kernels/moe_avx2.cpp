@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstring>
 #include <immintrin.h>
+#include <type_traits>
 
 namespace hy4 {
 namespace {
@@ -113,6 +114,48 @@ void project(MoE p, int jobs) {
     }
 }
 } // namespace
+
+void cpu_grouped(MoE p, const std::vector<int>& offsets, const uint16_t* mask, int batch) {
+    constexpr int block = 64;
+    int tasks = (int(offsets.size())-1)*(dim/block);
+    #pragma omp parallel
+    {
+        for (bool down : {false,true}) {
+            // Same thread for all m tiles of a packed stripe (~99 KiB).
+            #pragma omp for schedule(dynamic,2)
+            for (int i = 0; i < tasks; ++i) {
+                int e = i/(dim/block), row = i%(dim/block)*block;
+                for (int j = offsets[e]; j < offsets[e+1]; ++j) {
+                    const Job& job = p.jobs[j];
+                    auto run = [&](auto size) {
+                        constexpr int b = decltype(size)::value;
+                        if (down) panel<b,true>(p,job,row,row+block);
+                        else panel<b,false>(p,job,row,row+block);
+                    };
+                    switch (job.count) {
+                        case 1: run(std::integral_constant<int,1>{}); break;
+                        case 2: run(std::integral_constant<int,2>{}); break;
+                        case 3: run(std::integral_constant<int,3>{}); break;
+                        case 4: run(std::integral_constant<int,4>{}); break;
+                        case 5: run(std::integral_constant<int,5>{}); break;
+                        case 6: run(std::integral_constant<int,6>{}); break;
+                        case 7: run(std::integral_constant<int,7>{}); break;
+                        default: run(std::integral_constant<int,8>{});
+                    }
+                }
+            }
+        }
+        #pragma omp for
+        for (int t = 0; t < batch; ++t) {
+            auto y = p.out+t*dim;
+            std::fill_n(y,dim,0.f);
+            for (int j = 0; j < routes; ++j) if (mask[t] & (1u<<j)) {
+                int r = t*routes+j;
+                for (int d = 0; d < dim; ++d) y[d] += p.gains[r]*p.part[r*dim+d];
+            }
+        }
+    }
+}
 
 void cpu_moe(const Plan& plan, MoE p) {
     if (plan.jobs.empty()) {

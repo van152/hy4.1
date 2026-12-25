@@ -10,7 +10,7 @@ void gpu_moe(const Plan& host, MoE p, hipStream_t stream);
 void add_shard(const float* peer, float* out, int batch, hipStream_t stream);
 
 // [rows,cols] E4M3FN, [rows/128,cols/128] BF16. Both axes divisible
-// by 128; x and y are token-major, batch 1..8. Optional group activation
+// by 128; x and y are token-major, batch 1..32768. Optional group activation
 // quantize/dequantize is explicit, not silently applied to the FP32 path.
 struct Linear {
     const uint8_t* weight;
@@ -40,6 +40,13 @@ struct MLA {
 // count). Scratch and query/gate/output have an extra leading batch axis.
 // All rows use the final row's S; earlier rows mask any surplus tiles.
 void mla(MLA p, hipStream_t stream, int batch = 1);
+// Consecutive causal queries starting at length-1. Scratch/ids have an
+// outer query axis, with S determined by the last query in this tile.
+void mla_tile(MLA p, int queries, hipStream_t stream);
+void select_tile(const float* q, const float* heads, const float* pooled, int tokens,
+                 int queries, float* scores, int* ids, hipStream_t stream);
+void gpu_tiles(MoE, int count, hipStream_t);
+void gpu_reduce(MoE, int batch, hipStream_t);
 
 struct HC {
     const float *fn, *base, *scale; // [8,4*3072], [8], [2]

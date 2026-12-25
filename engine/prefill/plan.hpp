@@ -1,0 +1,95 @@
+#pragma once
+#include "../kernels/moe.hpp"
+#include <cmath>
+
+namespace hy4::prefill {
+constexpr int panel = 4;
+enum class Policy { cpu, stream, split };
+
+struct Packet {
+    int ids[panel]{};
+    int count = 0, start = 0, tiles = 0;
+};
+
+struct Schedule {
+    struct Station {
+        std::vector<Job> jobs;
+        int hits = 0;
+        void add(int slot, const std::vector<int>& rows) {
+            for (int i = 0; i < int(rows.size()); i += max_batch) {
+                Job j{slot,std::min(max_batch,int(rows.size())-i),{}};
+                std::copy_n(rows.begin()+i,j.count,j.route);
+                jobs.push_back(j);
+                hits += j.count;
+            }
+        }
+    };
+    Station local, peer, cpu;
+    std::vector<Packet> packets;
+    std::vector<int> offsets{0};
+    std::vector<uint16_t> mask;
+    int cold = 0, streamed = 0, hot_tiles = 0;
+
+    // Uniform prefix placement from the tier loader. Group BEFORE subdividing
+    // arithmetic into 8-row microtiles; every cold panel has exactly one owner.
+    Schedule(int k, const int* ids, int n0, int n1, Policy policy, bool cold_only = false)
+        : mask(k) {
+        std::array<std::vector<int>,experts> groups;
+        for (int r = 0; r < k*routes; ++r) {
+            int e = ids[r];
+            if (e < 0 || e >= experts) throw std::invalid_argument("route ID");
+            auto& g = groups[e];
+            if (!g.empty() && g.back()/routes == r/routes) throw std::invalid_argument("duplicate route");
+            g.push_back(r);
+        }
+        std::vector<int> order;
+        double cpu_us = 0;
+        for (int e = 0; e < experts; ++e) if (!groups[e].empty()) {
+            if (e >= n0+n1) {
+                order.push_back(e);
+                cpu_us += 70 + 13*groups[e].size();
+            } else if (!cold_only) {
+                (e < n0 ? local : peer).add(e,groups[e]);
+            }
+        }
+        hot_tiles = int(peer.jobs.size());
+        cold = int(order.size());
+        std::stable_sort(order.begin(),order.end(),[&](int a,int b) {
+            return groups[a].size() > groups[b].size();
+        });
+        // Cost priors only, not bandwidth measurements. Search a multiplicity
+        // prefix and charge the VII for its resident work and the host bounce.
+        double best = std::max(cpu_us,hot_tiles*8*6.);
+        int pick = 0, tiles = hot_tiles;
+        for (int i = 0; i < cold && policy == Policy::split; ++i) {
+            int m = int(groups[order[i]].size());
+            cpu_us -= 70 + 13*m;
+            tiles += (m+7)/8;
+            double span = std::max({cpu_us, tiles*8*6., 350.*(i+1)+300.});
+            if (span < best) { pick = i+1; best = span; }
+        }
+        if (policy == Policy::stream) pick = cold;
+        for (int i = 0; i < cold; ++i) {
+            int e = order[i];
+            const auto& g = groups[e];
+            if (i < pick) {
+                if (i%panel == 0) {
+                    packets.emplace_back();
+                    packets.back().start = int(peer.jobs.size());
+                }
+                auto& p = packets.back();
+                peer.add(p.count,g);
+                p.ids[p.count++] = e;
+                p.tiles = int(peer.jobs.size())-p.start;
+                ++streamed;
+            } else {
+                cpu.add(e,g);
+                offsets.push_back(int(cpu.jobs.size()));
+                for (int r : g) mask[r/routes] |= uint16_t(1u<<(r%routes));
+            }
+        }
+        if (!cold_only && local.hits+peer.hits+cpu.hits != k*routes)
+            throw std::logic_error("lost routes");
+    }
+};
+} // namespace hy4::prefill
