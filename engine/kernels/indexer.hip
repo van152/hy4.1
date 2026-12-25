@@ -69,6 +69,9 @@ __global__ void normalize(Pool p) {
 // Short histories do not expose enough groups to saturate both devices
 // with one subwave per key. Parallelize over heads instead.
 __global__ void short_score(const float* q, const float* heads, const float* k, float* scores) {
+    q += blockIdx.y*2048;
+    heads += blockIdx.y*16;
+    scores += blockIdx.y*gridDim.x;
     __shared__ float partial[16];
     int t = threadIdx.x, h = t/16;
     float s = 0;
@@ -136,6 +139,11 @@ __device__ unsigned ordered(float x) {
 enum Stage { Direct, Chunk, Merge };
 template<Stage stage>
 __global__ void choose(const float* scores, int tokens, int* ids, Selection* tmp, int chunks) {
+    if constexpr (stage == Direct) {
+        scores += blockIdx.y*chunks;
+        tokens += blockIdx.y;
+        ids += blockIdx.y*2048;
+    }
     __shared__ unsigned bins[256], prefix;
     __shared__ int remaining;
     int t = threadIdx.x, groups = (tokens-1)/4;
@@ -204,6 +212,24 @@ __global__ void choose(const float* scores, int tokens, int* ids, Selection* tmp
     }
 }
 } // namespace
+
+void select_tile(const float* q, const float* heads, const float* pooled, int tokens,
+                 int queries, float* scores, int* ids, hipStream_t stream) {
+    if (tokens <= 2048 || queries < 1 || tokens+queries-1 > 131072)
+        throw std::invalid_argument("IndexPool tile");
+    // The score stride is the last query's complete history. The radix
+    // selector only visits floor(position/4) strictly earlier groups per row.
+    int stride = (tokens+queries-2)/4;
+    if (stride > 8192) {
+        // Match the single-query long reduction order, including a tile
+        // straddling the short/long cutoff. No host readback.
+        for (int b = 0; b < queries; ++b)
+            select_keys(q+b*2048,heads+b*16,pooled,tokens+b,scores+b*stride,ids+b*2048,stream);
+        return;
+    }
+    short_score<<<dim3(stride,queries),256,0,stream>>>(q,heads,pooled,scores);
+    choose<Direct><<<dim3(1,queries),256,0,stream>>>(scores,tokens,ids,nullptr,stride);
+}
 
 void pool_keys(Pool p, int groups, hipStream_t stream) {
     if (groups <= 0) return;

@@ -1,86 +1,17 @@
-#include "runtime.hpp"
+#include "measure.hpp"
+#include "layout.hpp"
 #include "spec.hpp"
 #include "../server/worker.hpp"
-#include <atomic>
-#include <cstdlib>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <iomanip>
-#include <iostream>
 #include <numeric>
-#include <omp.h>
-#include <sched.h>
-#include <sys/resource.h>
-#include <thread>
 
 namespace {
 using namespace hy4;
 using namespace hy4::target;
 using std::cout;
-
-// libgomp binds the initial thread before main. Otherwise all std::thread
-// readers inherit one physical core. Only use CPUs in the OpenMP places.
-class LoadAffinity {
-    cpu_set_t initial{};
-public:
-    LoadAffinity() {
-        if (sched_getaffinity(0,sizeof(initial),&initial)) throw std::runtime_error("getaffinity");
-        cpu_set_t readers = initial;
-        for (int p = 0; p < omp_get_num_places(); ++p) {
-            vector<int> cpus(omp_get_place_num_procs(p));
-            omp_get_place_proc_ids(p,cpus.data());
-            for (int cpu : cpus) CPU_SET(cpu,&readers);
-        }
-        if (sched_setaffinity(0,sizeof(readers),&readers)) throw std::runtime_error("reader affinity");
-    }
-    void restore() const {
-        if (sched_setaffinity(0,sizeof(initial),&initial)) throw std::runtime_error("decode affinity");
-    }
-};
-
-class Monitor {
-    string paths[2];
-    size_t high[2]{}, low = SIZE_MAX, samples = 0;
-    std::atomic<bool> stop{false};
-    std::thread worker;
-    void sample() {
-        for (int d : {0,1}) {
-            size_t n;
-            if (!(std::ifstream(paths[d]) >> n)) throw std::runtime_error("VRAM telemetry");
-            high[d] = std::max(high[d],n);
-        }
-        low = std::min(low,available_ram());
-        ++samples;
-    }
-public:
-    Monitor() {
-        for (int d : {0,1})
-            paths[d] = "/sys/bus/pci/devices/"+gpu_info(d).pci+"/mem_info_vram_used";
-        sample();
-        worker = std::thread([this] {
-            try {
-                while (!stop.load()) {
-                    sample();
-                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-                }
-            } catch (...) { stop = true; }
-        });
-    }
-    ~Monitor() {
-        stop = true;
-        if (worker.joinable()) worker.join();
-    }
-    void report() {
-        if (stop.exchange(true)) throw std::runtime_error("peak sampling failed");
-        worker.join();
-        sample();
-        rusage ru{};
-        if (getrusage(RUSAGE_SELF,&ru)) throw std::runtime_error("getrusage");
-        cout << R"({"vram_peak_bytes":[)" << high[0] << ',' << high[1]
-             << R"(],"samples":)" << samples << R"(,"maxrss_KiB":)" << ru.ru_maxrss
-             << R"(,"min_available_bytes":)" << low << "}\n";
-    }
-};
 
 struct Measurement {
     bool profile;
@@ -101,7 +32,7 @@ struct Measurement {
         calls.push_back(elapsed(start));
         return result;
     }
-    template<class T> static void print(const vector<T>& values) {
+    template<class T> static void print(const T& values) {
         cout << "[";
         for (size_t i = 0; i < values.size(); ++i) cout << (i ? "," : "") << values[i];
         cout << "]";
@@ -137,7 +68,9 @@ struct Measurement {
         cout << R"("other":)" << total-accounted
              << R"(},"nested_moe_us":[)" << p.gpu_us[0] << ',' << p.gpu_us[1] << ',' << p.cpu_us
              << R"(],"unique_jobs":[)" << p.jobs[0] << ',' << p.jobs[1] << ',' << p.jobs[2]
-             << R"(],"pcie_bytes":)" << p.transfers << "}\n";
+             << R"(],"cold_m_1_to_8":)";
+        print(p.cold_m);
+        cout << R"(,"pcie_bytes":)" << p.transfers << "}\n";
     }
 };
 
@@ -274,7 +207,7 @@ int main(int argc, char** argv) try {
         if (count < 1 || count > 8) throw std::invalid_argument("expected 1..8 blocks");
     } else if (worker && argc == 4) {
         count = number(argv[3]);
-        if (count < 2 || count > 4096) throw std::invalid_argument("expected capacity 2..4096");
+        if (count < 2 || count > 131072) throw std::invalid_argument("expected capacity 2..131072");
     } else if (!worker && (mode == "decode" || speculative) && argc >= 5) {
         count = number(argv[3]);
         prompt.clear();
@@ -284,16 +217,26 @@ int main(int argc, char** argv) try {
                 throw std::invalid_argument("invalid unpadded text token");
             prompt.push_back(id);
         }
-        if (count <= 0 || count > 4096 || prompt.size()+count > 4096)
+        if (count <= 0 || count > 131072 || prompt.size()+count > 131072)
             throw std::invalid_argument("invalid decode length");
     } else throw std::invalid_argument("bad target arguments");
     int cap = worker ? count : std::max(512,int(prompt.size())+count);
+    Config cfg;
+    cfg.format = kv_format(cap);
+    cfg.chunk = cap > 4096 ? 128 : 0;
+    if (auto arg = std::getenv("HY4_CHUNK")) cfg.chunk = number(arg);
+    if (auto arg = std::getenv("HY4_COLD")) {
+        string policy(arg);
+        if (policy == "cpu") cfg.policy = prefill::Policy::cpu;
+        else if (policy == "stream") cfg.policy = prefill::Policy::stream;
+        else if (policy != "split") throw std::invalid_argument("HY4_COLD: cpu | split | stream");
+    }
     LoadAffinity affinity;
     Catalog catalog(argv[1]);
     Monitor monitor;
     auto start = Clock::now();
     Budget budget;
-    budget.readers = 12;
+    budget.readers = 10;
     budget.omit_vision = true;
     budget.omit_draft = !speculative;
     budget.gpu_overhead = 512*MiB;
@@ -304,14 +247,22 @@ int main(int argc, char** argv) try {
                 if (!(file >> rank)) throw std::runtime_error("missing expert ranks");
         if (!(file >> std::ws).eof()) throw std::runtime_error("extra expert ranks");
     }
+    expert_policy(budget);
+    Layout layout{cap,cfg.chunk,cfg.format};
+    layout.reserve(budget);
     Model model(catalog,budget);
     auto& p = model.placement();
-    cout << R"({"load_s":)" << elapsed(start)/1e6 << R"(,"ranked":)"
-         << !budget.expert_rank.empty() << R"(,"experts":[)" << p.gpu_experts[0]
-         << ',' << p.gpu_experts[1] << ',' << experts-p.gpu_experts[0]-p.gpu_experts[1]
+    cout << R"({"load_s":)" << elapsed(start)/1e6 << R"(,"ranked":)" << !budget.expert_rank.empty();
+    if (budget.expert_map.empty() && budget.expert_order.empty())
+        cout << R"(,"experts":[)" << p.gpu_experts[0] << ',' << p.gpu_experts[1] << ','
+             << experts-p.gpu_experts[0]-p.gpu_experts[1] << ']';
+    cout << R"(,"expert_slots":[)" << p.gpu_slots[0] << ',' << p.gpu_slots[1] << ','
+         << moe_layers*experts-p.gpu_slots[0]-p.gpu_slots[1]
          << R"(],"payload_bytes":[)" << p.gpu_bytes[0] << ',' << p.gpu_bytes[1] << ',' << p.host_bytes
-         << R"(],"capacity":)" << cap << "}\n";
-    Target target(catalog,model,cap);
+         << R"(],"capacity":)" << cap << R"(,"chunk":)" << cfg.chunk
+         << R"(,"kv":")" << name(cfg.format) << R"(","mla_bytes":)" << layout.mla()
+         << R"(,"kv_credit":)" << budget.kv_credit << "}\n";
+    Target target(catalog,model,cap,{},{},cfg);
     if (const char* graphs = std::getenv("HY4_GRAPH")) target.enable_graphs(string(graphs) == "1");
     affinity.restore();
     if (speculative) {
@@ -348,17 +299,12 @@ int main(int argc, char** argv) try {
             cout << R"({"matched":)" << result.tokens.size() << "}\n";
         }
     } else if (mode == "decode") {
-        vector<float> y;
-        for (size_t i = 0; i < prompt.size(); i += max_batch) {
-            auto end = std::min(prompt.size(),i+max_batch);
-            y = target.append(vector<int>(prompt.begin()+i,prompt.begin()+end));
-        }
+        int id = generate(target,prompt,1).tokens.front();
         for (int i = 0; i < count; ++i) {
-            auto row = y.end()-vocab;
-            int id = int(std::max_element(row,y.end())-row);
             cout << R"({"token":)" << id << "}\n";
-            if (id == 120025 || i+1 == count) break;
-            y = target.append({id});
+            if (id == eos || i+1 == count) break;
+            auto y = target.append({id});
+            id = best(y.data());
         }
     } else exercise(target,prompt,count,trace,mode == "bench");
     monitor.report();

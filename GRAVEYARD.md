@@ -50,3 +50,16 @@ Record disproven hypotheses and dead ends here with exact measurements so nobody
 
 - Bounded memory does not imply acceptable latency. The full 2048² run exceeded 900 s on four threads. A separate real block 0 took 90.69 s tiled vs 81.68 s with CPU Flash (max absolute difference 5.72e−6). This one-block comparison does not justify changing the reference path. The 4,160-row projector/scatter check used block 0, not the full 27 layers.
 - Do not rebaseline oak's gold on Windows. The 64×96 fixture matched the local unmodified L0 at all five stages (max error 0), but only the patches matched the archived hashes; the first mismatch was `vision_embed`. See the [L11 ledger](control/ledger/L11-vit-and-bench-suite.json).
+
+## L8-hotset-and-panel-gemm · oak-direct
+
+- One scalar parity pass did not establish CPU repeatability. Alternating original vs exact-m on K8/U16 produced intermittent differences. Repeating *each* kernel with fixed inputs, the first divergent gate/up output stripes were on OpenMP workers 9/11 (25/240 old, 12/240 new). Reversing places to 11..0 moved the divergence to workers 2/0 (28/240 new), still physical cores 9/11. SSH dropped during the reversed old run. This is a correlation, not a hardware diagnosis. Isolate those cores and SMT siblings 21/23 via process affinity before relying on timings; no system tuning or reboot attempted.
+- L5's 1.71× was six-layer block8 replay, not full verification or the hot profile. At L4 capacity 72.1% of held-out K8 cold panels have just one live row, and only 6.69% of padded rows disappear. Do not multiply the MoE replay speedup by a GEMM microbenchmark.
+
+## L9 — double-buffer event reuse (offline)
+
+- A DMA stream wait protects a device slot but does **not** complete its event on the host. Re-recording a still-pending HIP event is undefined. A delayed-event stub rejected the third panel of `7518463`; the corrected feeder repacks after upload and retires the same slot's compute event before its next DMA (96 panels in the stub). This is an ordering check, not a GPU timing or parity result. See the [L9 ledger](control/ledger/L9-fast-prefill-and-longctx.json).
+
+## L13 — rollback and physical budgets (offline)
+
+- A bare 512-row SWA ring overwrites live rows when a whole tile is published before attention. The negative control fails; 512 + max(8, chunk) passes 32K handoff and full/partial rejection. The 128K reference allocation is not a fit guarantee: 16,030 host panels plus reader buffers, staging and reserve require 63,015,174,144 B available at chunk 128, more than 57 GiB. Never add the 720 MiB back to free VRAM after already reducing the KV reserve. See the [L13 ledger](control/ledger/L13-grand-unification-v1.json).

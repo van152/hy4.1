@@ -45,6 +45,8 @@ template<int B>
 __global__ void linear(Linear w, const float* __restrict__ x, float* y) {
     int lane = threadIdx.x % 32;
     int r = (blockIdx.x*blockDim.x+threadIdx.x)/32;
+    x += size_t(blockIdx.y)*B*w.cols;
+    y += size_t(blockIdx.y)*B*w.rows;
     auto words = reinterpret_cast<const uint32_t*>(w.weight) + r*(w.cols/4);
     auto s = w.scale + (r/128)*(w.cols/128);
     float acc[B]{};
@@ -88,6 +90,13 @@ void fp8_tokens(const float* x, float* y, int tokens, hipStream_t stream) {
 void fp8_linear(Linear w, const float* x, float* y, int batch, hipStream_t stream) {
     if (w.rows <= 0 || w.cols <= 0 || w.rows%128 || w.cols%128)
         throw std::invalid_argument("128x128 FP8 blocks required");
+    if (batch < 1 || batch > 32768) throw std::invalid_argument("FP8 batch");
+    int full = batch/8*8;
+    if (full) linear<8><<<dim3(w.rows/8,full/8),256,0,stream>>>(w,x,y);
+    if (full == batch) return;
+    x += size_t(full)*w.cols;
+    y += size_t(full)*w.rows;
+    batch -= full;
     // Adaptive verifier widths must share the weight read just like K=8.
     switch (batch) {
         case 1: linear<1><<<w.rows/8,256,0,stream>>>(w,x,y); break;
@@ -97,7 +106,6 @@ void fp8_linear(Linear w, const float* x, float* y, int batch, hipStream_t strea
         case 5: linear<5><<<w.rows/8,256,0,stream>>>(w,x,y); break;
         case 6: linear<6><<<w.rows/8,256,0,stream>>>(w,x,y); break;
         case 7: linear<7><<<w.rows/8,256,0,stream>>>(w,x,y); break;
-        case 8: linear<8><<<w.rows/8,256,0,stream>>>(w,x,y); break;
         default: throw std::invalid_argument("FP8 batch must be 1..8");
     }
 }

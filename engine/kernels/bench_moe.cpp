@@ -107,6 +107,29 @@ void run(Expert* weights, Expert* cache, int k, int shared, bool a8) {
         p.jobs = jobs.data();
         cpu_moe(plan, p);
         report("moe_cpu"+label, time, out, ref);
+
+        // A partial plan must ignore stale peer routes, even for E4M3 QDQ.
+        // Compare with a full plan with the peer gains masked out.
+        std::array<int,experts> slots;
+        for (int i = 0; i < experts; ++i) slots[i] = i%2 ? i : -1;
+        auto masked = gains;
+        for (size_t r = 0; r < ids.size(); ++r)
+            if (slots[ids[r]] < 0) masked[r] = 0;
+        p.gains = masked.data();
+        cpu_moe(plan, p);
+        auto expected = out;
+        p.gains = gains.data();
+        for (bool empty : {false, true}) {
+            if (empty) {
+                slots.fill(-1);
+                std::fill(expected.begin(), expected.end(), 0.f);
+            }
+            Plan subset(k, ids.data(), slots.data());
+            p.jobs = subset.jobs.data();
+            for (auto* buf : {&mid, &part, &out}) std::fill(buf->begin(), buf->end(), NAN);
+            cpu_moe(subset, p);
+            if (out != expected) throw std::runtime_error("partial CPU panel mismatch: "+label);
+        }
         return;
     }
 
@@ -150,6 +173,10 @@ void moe(const Manifest& m, bool a8) {
     run(weights.get(), device_weights, 1, 0, a8);
     for (int shared : {16, 8, -1, 0})
         run(weights.get(), device_weights, 8, shared, a8);
+    // Include the non-power-of-two panels; each of 16 experts gets all m rows.
+    if (cpu)
+        for (int m = 2; m < max_batch; ++m)
+            run(weights.get(), nullptr, m, routes, a8);
     if (cache) HIP(hipHostUnregister(weights.get()));
 }
 } // namespace bench

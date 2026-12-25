@@ -1,0 +1,49 @@
+{
+  "lane": "L9-fast-prefill-and-longctx",
+  "branch": "exp/L9-fast-prefill-and-longctx",
+  "base_commit": "d73f14665019cd70ea251efcb1cace3901a98f2f",
+  "code_commit": "04b1699cc76358f93882b0982d769550cbad6ab3",
+  "status": "BLOCKED: offline checks only. SSH oak-direct (192.168.137.63:22) timed out before authentication. No native link, GPU runs or model outputs.",
+  "model": "/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4",
+  "target_tok_s": 300,
+  "historical_reference_only": {"source": "control/ledger/L4-e2e-target-engine.json#normal.prefill", "tokens": 5, "tok_s": 18.3181192438},
+  "oak_direct": {
+    "completed_runs": 0,
+    "prefill_tok_s": null, "warm_ttft_s": null, "vram_peak_bytes": null, "maxrss_KiB": null, "min_available_bytes": null,
+    "cold_sweep": {"B": [128, 256, 512, 1024], "avx2_us": null, "vii_us": null, "crossover_B": null, "rel_l2": null},
+    "l0_full": {"reference_logits_sha256": "9c5a3dc606f71f2842796ae6b97c75b3854f3698d05061dd275f2e0f936d9e89", "bit_exact": null, "max_abs": null, "rel_l2": null, "top1": null, "top5_set": null, "ragged_bit_exact": null},
+    "long_context": {"requested_tokens": [4096, 8192, 32768], "dsa_indexpool": null, "swa512_eviction": null, "needle_trials": 0, "needle_recall_at_1": null}
+  },
+  "offline": {
+    "environment": "Windows x86-64, Zig 0.14.1 / Clang 19, AVX2+FMA without OpenMP. No target performance inference.",
+    "build": "Linux x86_64 host objects; 5 HIP units emitted LLVM IR for each of gfx1201 and gfx906:sramecc+:xnack- (35 kernels each). HIP 6.4.4 headers, compatibility declarations and -nogpulib; not linked or run on ROCm 10.2.",
+    "history": {"positions_per_case": 32768, "blocks": [1,3,7,128,256,511,512,513,1023,1024], "scope": "ring spans, four-row carries, tile cuts; not device selection"},
+    "synthetic_schedules": 81,
+    "avx2_vs_single_token": {"cases": ["full","resident","split","empty"], "cpu_hits": [304,155,91,0], "outputs_each": 29184, "max_abs": 0},
+    "l5_schedule_replay": {
+      "route_sha256": "32b718a319d4aec791d9b53b6937bbb0f10acc3d176021842237685dbb370bd4",
+      "requests": 60, "routes": 2122816, "cold_expert_instances": 360814, "planned_to_vii": 76269,
+      "concatenated_prefixes_B": [128,256,512,1024], "cold": [9461,12041,13699,15316], "planned": [2174,3087,3506,4078],
+      "scope": "32+96 resident IDs, heuristic split; request boundaries preserved except in prefix stress cases. No timing or long-prompt inference."
+    },
+    "local_probes": ["Delayed-event stub rejected 7518463 at panel 3; fixed loop ran 96 panels without pending re-records.", "Synthetic logits: strict and ragged gates rejected one ULP. Toy tokenizer: paired prompts at eight lengths; late needle rejected."]
+  },
+  "method": {
+    "prefill": "1..1024 rows; FP32 activation/KV; 32-query tiles, 12 DSA and 30 SWA. Group before 8-row tiles, two 4-expert VII slots, AVX2 residual. Single outstanding Engram producer with deduplicated direct AIO.",
+    "sweep": "Layer 1 cold routes on matched latent prefixes after layers 0 and 1 attention. Warmup and AB/BA; includes packing, DMA, GEMMs and reduction, not scheduling. Not full-model throughput.",
+    "parity": "Compare all 5 x 120832 logits for cold CPU, ragged CPU, split and stream. --exact requires L0 bytes. Also report L4 tolerance and require CPU 3+2 vs 5 byte equality.",
+    "needle": "Single greedy answer ID outside final SWA window, paired answer substitution. Audit sampled selected IDs and MLA plus live ring suffixes. Segmented runs exchange FP32 iHC files; neither segment sums nor audited times are warm TTFT."
+  },
+  "pending_on_oak": {
+    "cwd": "/mnt/z/aiproject/hy4-infra/wt/L9-fast-prefill-and-longctx/engine/prefill",
+    "python": "/mnt/z/aiproject/hy4-infra/wt/L0-oracle-and-spec/.small/bin/python",
+    "commands_not_run": [
+      "make check && python bench.py trace",
+      "python bench.py parity --exact",
+      "python bench.py sweep",
+      "python bench.py prefill --length 512 --batch 512",
+      "python bench.py needle --length 4096 --batch 511 --segment 4 --audit --word blue --control-word green"
+    ],
+    "next": "Calibrate split from matched cold runs, then measure single-process prefill by B. Only expand to 8192/32768 after 4096 passes. Reduce layers per interval if needed; keep both idle checks, gpu_lock and timeout 30s."
+  }
+}

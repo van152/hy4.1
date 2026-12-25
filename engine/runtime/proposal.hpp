@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cache.hpp"
+#include "../kv.hpp"
 #include <stdexcept>
 
 namespace hy4::runtime {
@@ -11,19 +12,32 @@ struct Proposal {
     float confidence[queries];
 };
 
-// GPU0 FP32 views ending immediately before the anchor. A null selection
+// GPU0 linear DSA views ending immediately before the anchor. A null selection
 // means the whole dense prefix, never the first 2048 rows of a sparse one.
+struct PrefixLease {
+    std::weak_ptr<const uint64_t> epoch;
+    uint64_t version = 0;
+    void validate() const {
+        if (!version) return; // independent, caller-owned fixture
+        auto current = epoch.lock();
+        if (!current || *current != version) throw std::invalid_argument("stale target prefix");
+    }
+};
+
 struct TargetPrefix {
     const float* hidden; // last committed row, after model.norm by default
     int length;
-    std::array<const float*,shared_layers.size()> kv;
+    std::array<KVView,shared_layers.size()> kv;
     std::array<const int*,shared_layers.size()> selected;
+    PrefixLease lease{};
 
     void validate() const {
+        lease.validate();
         if (!hidden || length < 1 || length > 1048576-queries)
             throw std::invalid_argument("invalid target prefix");
         for (size_t i = 0; i < kv.size(); ++i)
-            if (!kv[i] || (length > topk && !selected[i]))
+            if (!kv[i] || kv[i].format != kv[0].format || length > kv[i].capacity ||
+                (length > topk && !selected[i]))
                 throw std::invalid_argument("missing target KV or recall");
     }
 };

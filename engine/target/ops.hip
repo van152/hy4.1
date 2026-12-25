@@ -5,7 +5,7 @@
 namespace hy4::target {
 namespace {
 __global__ void lookup(BF table, Tokens ids, float* streams, int pos, int* position) {
-    if (!blockIdx.x && !blockIdx.y && !threadIdx.x) *position = pos;
+    if (position && !blockIdx.x && !blockIdx.y && !threadIdx.x) *position = pos;
     int b = blockIdx.y, i = blockIdx.x*256+threadIdx.x;
     float x = bf(table[ids.id[b]*width+i]);
     for (int j = 0; j < 4; ++j) streams[(b*4+j)*width+i] = x;
@@ -15,6 +15,9 @@ __global__ void lookup(BF table, Tokens ids, float* streams, int pos, int* posit
 template<int B>
 __global__ void project(BF w, const float* x, float* y, int rows, int cols, int k, BF bias) {
     int lane = threadIdx.x%32, r = blockIdx.x*8+threadIdx.x/32;
+    x += blockIdx.y*B*cols;
+    y += blockIdx.y*B*rows;
+    k -= blockIdx.y*B;
     float acc[B]{};
     auto words = reinterpret_cast<const uint2*>(w + r*cols);
     for (int i = lane; i < cols/4; i += 32) {
@@ -122,7 +125,7 @@ void swa_rope(float* q, const float* kv, float* cache, const float* angles,
 void bf_linear(BF w, const float* x, float* y, int rows, int cols, int k, Stream s, BF bias) {
     if (rows%8 || cols%128) throw std::invalid_argument("BF16 projection shape");
     if (k == 1) project<1><<<rows/8,256,0,s>>>(w,x,y,rows,cols,k,bias);
-    else project<8><<<rows/8,256,0,s>>>(w,x,y,rows,cols,k,bias);
+    else project<8><<<dim3(rows/8,(k+7)/8),256,0,s>>>(w,x,y,rows,cols,k,bias);
 }
 void rms(float* data, BF w, int cols, int stride, int k, Stream s, float eps, const float* residual) {
     normalize<<<k,256,0,s>>>(data,w,cols,stride,eps,residual);

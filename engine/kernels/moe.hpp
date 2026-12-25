@@ -84,4 +84,6 @@ struct MoE {
 };
 
 void cpu_moe(const Plan&, MoE);
+// jobs are consecutive subtiles of each expert; offsets delimit the experts.
+void cpu_grouped(MoE, const std::vector<int>& offsets, const uint16_t* mask, int batch);
 } // namespace hy4

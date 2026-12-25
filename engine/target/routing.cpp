@@ -8,12 +8,15 @@ constexpr int n = max_batch*dim;
 constexpr int nr = max_batch*routes;
 constexpr int cpu = 2;
 
+} // namespace
+
 Resident from_model(const Model& m, int layer, int id) {
     auto p = "model.layers."+to_string(layer)+".mlp.experts.";
     auto a = m.weight(p+"gate_up_proj_packed",id);
     auto b = m.weight(p+"down_proj_packed",id);
     int d = a.values.device;
-    if (d != b.values.device || d != a.scales.device || d != b.scales.device)
+    if (d != m.placement().owner.at(layer-1).at(id) || d != b.values.device ||
+        d != a.scales.device || d != b.scales.device)
         throw std::runtime_error("split expert");
     return {d,{reinterpret_cast<const uint32_t (*)[dim/8]>(a.values.data),
                reinterpret_cast<const uint16_t (*)[dim/128]>(a.scales.data),
@@ -21,6 +24,7 @@ Resident from_model(const Model& m, int layer, int id) {
                reinterpret_cast<const uint16_t (*)[dim/128]>(b.scales.data)}};
 }
 
+namespace {
 // GPU0 already has the latent. GPU1 needs [x | gains | jobs] together;
 // the two packets use disjoint pinned ranges until their streams retire.
 constexpr size_t packet_bytes = (n+nr)*sizeof(float)+nr*sizeof(Job);
@@ -67,6 +71,8 @@ struct Layer {
     int slot[3][experts];
 };
 
+} // namespace
+
 void choose(const float* logits, const float* bias, int* ids, float* gains) {
     float prob[experts], score[experts];
     int order[experts];
@@ -87,7 +93,6 @@ void choose(const float* logits, const float* bias, int* ids, float* gains) {
         gains[j] = (prob[ids[j]]/(total+1.e-20f))*3.998f;
     }
 }
-} // namespace
 
 struct Routing::Impl {
     RouteFn observe;
@@ -144,6 +149,7 @@ struct Routing::Impl {
             r.profile->jobs[0] += a.jobs.size();
             r.profile->jobs[1] += b.jobs.size();
             r.profile->jobs[cpu] += c.jobs.size();
+            for (const auto& j : c.jobs) ++r.profile->cold_m[j.count-1];
         }
         if (observe) observe(layer,r.pos,r.k,ids,gains);
         if (r.trace && layer <= 2) {

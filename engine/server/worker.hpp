@@ -26,12 +26,13 @@ void serve(Backend& target, int capacity, Generate generate, std::istream& in, s
             prompt.push_back(id);
         }
         if (!req.eof() || prompt.empty()) throw std::invalid_argument("worker prompt");
-        // Linear L7 stores all rows. Recompute the last prompt row even
+        // Recompute the last prompt row even
         // on an exact hit: logits and selections live only for one append.
         size_t keep = 0;
         if (reuse)
             while (keep < tip.size() && keep+1 < prompt.size() && tip[keep] == prompt[keep])
                 ++keep;
+        if (!target.reusable(int(keep))) keep = 0; // older SWA rows have been evicted
         target.rewind(int(keep));
         tip.clear();
         out << "begin " << keep << std::endl;

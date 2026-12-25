@@ -6,13 +6,17 @@ ARCH := --offload-arch=gfx1201 --offload-arch=gfx906:sramecc+:xnack-
 FLAGS := -O3 -std=c++17 -Wall -Wextra
 CPU := $(FLAGS) -mavx2 -mfma -fopenmp -D__HIP_PLATFORM_AMD__ -isystem $(ROCM)/include -MMD -MP
 kernels := $(addprefix ../kernels/build/,fp8.o ihc.o indexer.o mla.o moe.o moe_avx2.o)
-objects := build/target.o build/spec.o build/routing.o build/memory.o build/ops.o
+objects := build/target.o build/spec.o build/routing.o build/memory.o build/ops.o build/prefill.o build/dispatch.o
 
 .PHONY: all deps cpu-check
 all: build/target
 
-cpu-check: build/test_decode
+cpu-check: build/test_decode build/test_kv
 	./build/test_decode
+	./build/test_kv
+
+build/test_kv: test_kv.cpp layout.hpp ../kv.hpp ../core/expert_plan.hpp ../prefill/history.hpp | build
+	$(CXX) $(FLAGS) -MMD -MP $< -o $@
 
 build/test_decode: test_decode.cpp decode.hpp state.hpp ../server/worker.hpp ../runtime/proposal.hpp ../runtime/hybrid.hpp ../runtime/cache.hpp ../kernels/moe.hpp | build
 	$(CXX) $(FLAGS) -MMD -MP $< -o $@
@@ -29,7 +33,13 @@ build:
 build/%.o: %.cpp | build
 	$(CXX) $(CPU) -c $< -o $@
 
-build/ops.o: ops.hip ops.hpp ../geometry.hpp $(wildcard ../kernels/*.hpp) | build
+build/prefill.o: ../prefill/engine.cpp | build
+	$(CXX) $(CPU) -c $< -o $@
+
+build/dispatch.o: ../prefill/dispatch.cpp | build
+	$(CXX) $(CPU) -c $< -o $@
+
+build/ops.o: ops.hip ops.hpp ../kv.hpp ../geometry.hpp $(wildcard ../kernels/*.hpp) | build
 	hipcc $(FLAGS) $(ARCH) -c $< -o $@
 
 build/libtarget.a: $(objects)

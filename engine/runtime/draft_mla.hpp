@@ -40,8 +40,7 @@ __global__ void absorb(const BF* q, const BF* w, float* out) {
 // The target selection may contain -1 holes. Preserve order and append
 // causal draft slots AFTER the valid history (not inside the 2048 cap).
 struct History {
-    const BF* kv;
-    const float* fp32;
+    KVView kv;
     const int* selected;
     int end;
 };
@@ -80,14 +79,14 @@ __global__ void gather(History history, const BF* temp, const Selection* sel, BF
     int i = blockIdx.x, d = threadIdx.x;
     // The score kernel fetches four keys at a time, masking tail stores.
     if (i >= (sel->n+queries+3)/4*4 || d >= kv_dim/8) return;
-    if (i < sel->n && history.fp32) {
+    if (i < sel->n && history.kv.format != KVFormat::bf16) {
         // Both sides use adjacent RoPE pairs. Round only recalled rows.
-        auto src = history.fp32 + sel->ids[i]*kv_dim + d*8;
+        int slot = sel->ids[i];
         #pragma unroll
-        for (int j = 0; j < 8; ++j) rows[i*kv_dim+d*8+j] = bf(src[j]);
+        for (int j = 0; j < 8; ++j) rows[i*kv_dim+d*8+j] = bf(history.kv.load(slot,d*8+j));
         return;
     }
-    const BF* src = i < sel->n ? history.kv+sel->ids[i]*kv_dim
+    const BF* src = i < sel->n ? static_cast<const BF*>(history.kv.data)+sel->ids[i]*kv_dim
                                : temp+min(i-sel->n,queries-1)*kv_dim;
     reinterpret_cast<uint4*>(rows+i*kv_dim)[d] = reinterpret_cast<const uint4*>(src)[d];
 }

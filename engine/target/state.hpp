@@ -13,8 +13,9 @@ struct StepStats {
 struct Capture {
     // Borrowed GPU0 pointers, valid until next append. The KV uses adjacent RoPE pairs.
     const float *collapsed, *hidden; // [k,3072] before / after model.norm
-    std::array<const float*,runtime::layers> kv; // [length,576] per layer
+    std::array<KVView,runtime::layers> kv; // SWA ring or linear DSA
     int length, k;
+    runtime::PrefixLease lease{};
     std::array<const int*,runtime::layers> selected{}; // last row, null for dense prefix
 };
 

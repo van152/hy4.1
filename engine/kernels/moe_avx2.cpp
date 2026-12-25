@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstring>
 #include <immintrin.h>
+#include <type_traits>
 
 namespace hy4 {
 namespace {
@@ -49,6 +50,9 @@ inline float horizontal(__m256 a) {
     return _mm_cvtss_f32(_mm_add_ss(b, _mm_shuffle_ps(b,b,0x55)));
 }
 
+// One output row x B live tokens. Each packed word is decoded once and
+// feeds all B independent dot products before advancing to the next word.
+// Keep the 128-wide BF16 scale boundary and FP32 reduction order unchanged.
 template<int B>
 inline void dot(const uint32_t* w, const uint16_t* scales, const float* const* xs,
                 float* result) {
@@ -68,23 +72,23 @@ inline void dot(const uint32_t* w, const uint16_t* scales, const float* const* x
 }
 
 template<int B, bool Down>
-void chunk(MoE p, const Job& j, int start, int stop) {
+void panel(MoE p, const Job& j, int start, int stop) {
     const auto e = p.expert(j.expert);
     const float* xs[B];
     for (int b = 0; b < B; ++b) {
-        int r = j.route[b < j.count ? b : 0];
+        int r = j.route[b];
         xs[b] = Down ? p.mid + r*dim : p.x + (r/routes)*dim;
     }
     for (int row = start; row < stop; ++row) {
         float a[B], u[B];
         if constexpr (Down) {
             dot<B>(e.down[row], e.down_scale[row], xs, a);
-            for (int b = 0; b < j.count; ++b)
+            for (int b = 0; b < B; ++b)
                 p.part[j.route[b]*dim+row] = a[b];
         } else {
             dot<B>(e.gu[row], e.gu_scale[row], xs, a);
             dot<B>(e.gu[row+dim], e.gu_scale[row+dim], xs, u);
-            for (int b = 0; b < j.count; ++b) {
+            for (int b = 0; b < B; ++b) {
                 float gate = std::min(10.f, a[b]);
                 p.mid[j.route[b]*dim+row] =
                     gate / (1.f + std::exp(-gate)) * std::clamp(u[b], -10.f, 10.f);
@@ -95,24 +99,77 @@ void chunk(MoE p, const Job& j, int start, int stop) {
 
 template<bool Down>
 void project(MoE p, int jobs) {
-    constexpr int block = 64;
-    #pragma omp for schedule(static, 4)
+    // 12 disjoint output stripes per expert, including when the cold union
+    // has only one job. Never split by input columns or token replicas.
+    constexpr int block = 128;
+    static constexpr auto kernels = std::array{
+        panel<1,Down>, panel<2,Down>, panel<3,Down>, panel<4,Down>,
+        panel<5,Down>, panel<6,Down>, panel<7,Down>, panel<8,Down>};
+    static_assert(kernels.size() == max_batch && dim % block == 0);
+    #pragma omp for schedule(static, 1)
     for (int n = 0; n < jobs*(dim/block); ++n) {
         const auto& j = p.jobs[n/(dim/block)];
         int row = (n % (dim/block))*block;
-        if (j.count == 1) chunk<1, Down>(p, j, row, row+block);
-        else if (j.count == 2) chunk<2, Down>(p, j, row, row+block);
-        else if (j.count <= 4) chunk<4, Down>(p, j, row, row+block);
-        else chunk<8, Down>(p, j, row, row+block);
+        kernels[j.count-1](p, j, row, row+block);
     }
 }
 } // namespace
 
-void cpu_moe(const Plan& plan, MoE p) {
-    if (plan.partial) {
-        std::fill_n(p.part,plan.batch*routes*dim,0.f);
-        if (p.rounded) std::fill_n(p.mid,plan.batch*routes*dim,0.f);
+void cpu_grouped(MoE p, const std::vector<int>& offsets, const uint16_t* mask, int batch) {
+    constexpr int block = 64;
+    int tasks = (int(offsets.size())-1)*(dim/block);
+    #pragma omp parallel
+    {
+        for (bool down : {false,true}) {
+            // Same thread for all m tiles of a packed stripe (~99 KiB).
+            #pragma omp for schedule(dynamic,2)
+            for (int i = 0; i < tasks; ++i) {
+                int e = i/(dim/block), row = i%(dim/block)*block;
+                for (int j = offsets[e]; j < offsets[e+1]; ++j) {
+                    const Job& job = p.jobs[j];
+                    auto run = [&](auto size) {
+                        constexpr int b = decltype(size)::value;
+                        if (down) panel<b,true>(p,job,row,row+block);
+                        else panel<b,false>(p,job,row,row+block);
+                    };
+                    switch (job.count) {
+                        case 1: run(std::integral_constant<int,1>{}); break;
+                        case 2: run(std::integral_constant<int,2>{}); break;
+                        case 3: run(std::integral_constant<int,3>{}); break;
+                        case 4: run(std::integral_constant<int,4>{}); break;
+                        case 5: run(std::integral_constant<int,5>{}); break;
+                        case 6: run(std::integral_constant<int,6>{}); break;
+                        case 7: run(std::integral_constant<int,7>{}); break;
+                        default: run(std::integral_constant<int,8>{});
+                    }
+                }
+            }
+        }
+        #pragma omp for
+        for (int t = 0; t < batch; ++t) {
+            auto y = p.out+t*dim;
+            std::fill_n(y,dim,0.f);
+            for (int j = 0; j < routes; ++j) if (mask[t] & (1u<<j)) {
+                int r = t*routes+j;
+                for (int d = 0; d < dim; ++d) y[d] += p.gains[r]*p.part[r*dim+d];
+            }
+        }
     }
+}
+
+void cpu_moe(const Plan& plan, MoE p) {
+    if (plan.jobs.empty()) {
+        std::fill_n(p.out, plan.batch*dim, 0.f);
+        return;
+    }
+    // Do not clear or quantize peer slots. The set bits recover rank order
+    // even though Plan groups jobs by expert and the GPU's tile buckets.
+    unsigned active[max_batch]{};
+    for (const auto& j : plan.jobs)
+        for (int b = 0; b < j.count; ++b) {
+            int r = j.route[b];
+            active[r/routes] |= 1u << (r%routes);
+        }
     const float* input = p.x;
     if (p.rounded) p.x = p.rounded;
     #pragma omp parallel
@@ -120,22 +177,25 @@ void cpu_moe(const Plan& plan, MoE p) {
         if (p.rounded) {
             #pragma omp for
             for (int i = 0; i < plan.batch; ++i)
-                round_token(input+i*dim,p.rounded+i*dim);
+                if (active[i]) round_token(input+i*dim,p.rounded+i*dim);
         }
         project<false>(p, int(plan.jobs.size()));
         if (p.rounded) {
             #pragma omp for
             for (int i = 0; i < plan.batch*routes; ++i)
-                round_token(p.mid+i*dim,p.mid+i*dim);
+                if (active[i/routes] & (1u << (i%routes)))
+                    round_token(p.mid+i*dim,p.mid+i*dim);
         }
         project<true>(p, int(plan.jobs.size()));
         #pragma omp for collapse(2)
         for (int t = 0; t < plan.batch; ++t)
             for (int d = 0; d < dim; d += 64) {
                 float acc[64]{};
-                for (int r = t*routes; r < (t+1)*routes; ++r)
+                for (unsigned bits = active[t]; bits; bits &= bits-1) {
+                    int r = t*routes + __builtin_ctz(bits);
                     for (int i = 0; i < 64; ++i)
                         acc[i] += p.gains[r] * p.part[r*dim+d+i];
+                }
                 std::copy_n(acc, 64, p.out+t*dim+d);
             }
     }

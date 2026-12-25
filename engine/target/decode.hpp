@@ -41,6 +41,7 @@ inline runtime::TargetPrefix prefix(const Capture& c, bool pre_norm = false) {
     if (!h || c.k < 1 || c.k > max_batch || c.length < c.k)
         throw std::logic_error("no committed target row");
     runtime::TargetPrefix p{h+(c.k-1)*runtime::width,c.length,{},{}};
+    p.lease = c.lease;
     for (size_t i = 0; i < runtime::shared_layers.size(); ++i) {
         int l = runtime::shared_layers[i];
         p.kv[i] = c.kv[l];
@@ -107,6 +108,15 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
     };
     Forecast forecast;
     auto started = Clock::now();
+    // Leave one normal target tile for fresh per-tap recall, post-norm
+    // hidden and logits. No replay of the already committed bulk prefix.
+    const int chunk = target.chunk_size();
+    while (chunk && prompt.size()-target.length() > max_batch) {
+        auto i = prompt.begin()+target.length();
+        int n = std::min(chunk,int(prompt.end()-i)-1);
+        target.prefill({i,i+n});
+        if (!publish(0)) return result;
+    }
     for (size_t i = target.length(); i < prompt.size(); i += max_batch) {
         auto end = std::min(prompt.size(),i+max_batch);
         StepStats stats;

@@ -18,8 +18,8 @@ async def main():
     p.add_argument("--port", type=int, default=8080)
     p.add_argument("--capacity", type=int, default=4096)
     args = p.parse_args()
-    if not 2 <= args.capacity <= 4096:
-        p.error("capacity must be 2..4096")
+    if not 2 <= args.capacity <= 131072:
+        p.error("capacity must be 2..131072")
     codec = HyCodec(args.model)
     worker = await Worker.launch([str(args.target.resolve()), str(args.model), "serve", str(args.capacity)],
                                  args.capacity)

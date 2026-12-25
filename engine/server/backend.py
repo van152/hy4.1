@@ -24,6 +24,9 @@ class Worker:
             info = json.loads(await self._read(120))
             if info["capacity"] != capacity or await self._read() != f"ready {capacity}":
                 raise RuntimeError("Target capacity mismatch")
+            self.chunk = info.get("chunk", 0)
+            if type(self.chunk) is not int or not 0 <= self.chunk <= 1024:
+                raise RuntimeError("Bad prefill chunk")
             self.healthy = True
             return self
         except BaseException:
@@ -78,7 +81,8 @@ class Worker:
         if kind != "begin" or not 0 <= cached < len(prompt) or (not reuse and cached):
             raise RuntimeError("Bad prefix acknowledgement")
         generated = 0
-        prefill = (len(prompt)-cached-1)//8
+        remaining = len(prompt)-cached
+        prefill = (max(remaining-8, 0)+self.chunk-1)//self.chunk if self.chunk else (remaining-1)//8
         while True:
             kind, *fields = (await self._read()).split()
             if kind != "block" or len(fields) > 8:

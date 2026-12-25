@@ -4,7 +4,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <map>
 #include <memory>
 #include <string>
@@ -16,6 +15,7 @@ constexpr size_t KiB = 1024, MiB = KiB * KiB, GiB = KiB * MiB;
 constexpr size_t page = 4096;
 constexpr size_t heads = 16, row_bytes = 96 * 2;
 constexpr int host = -1;
+constexpr int moe_layers = 41;
 
 class Shard {
 public:
@@ -48,6 +48,7 @@ struct Tensor {
     Kind kind = Kind::hot;
     Encoding encoding = Encoding::plain;
     std::string scale;          // paired BF16 tensor for compressed weights
+    int expert_layer = 0;       // checkpoint layer 1..41 for expert values and scales
 };
 
 struct Table {
@@ -100,43 +101,37 @@ struct Weight {
     View scales;  // empty for plain
 };
 
-constexpr size_t host_ceiling = 57 * GiB;
-
 struct Budget {
     std::array<size_t, 2> gpu_reserve{768 * MiB, 768 * MiB};
     size_t host_reserve = 2 * GiB;
     unsigned readers = 8;
-    size_t host_limit = host_ceiling; // can lower, never raise; includes reserve
+    size_t host_limit = SIZE_MAX;  // cap inclusive of staging and reserve
     bool omit_vision = false;
     bool omit_draft = false;
+    // Optional half-open layer slice for checkpointed, watchdog-bounded inference.
+    int first_layer = 0, end_layer = 42;
+    std::array<size_t,2> expert_limit{experts,experts};
     size_t gpu_overhead = 256 * MiB;  // planning only, above physical reserve
     // Optional logical ID -> physical slot permutation per MoE layer. Slots
     // still fill GPU0, GPU1, RAM in that order under live capacity checks.
     std::map<int,std::array<int,experts>> expert_rank;
-    // HY4_LOAD_SYNC=1 for explicit synchronous A/B, never implicit retry.
-    bool async_load = [] {
-        const char* s = std::getenv("HY4_LOAD_SYNC");
-        return !(s && s[0]=='1' && !s[1]);
-    }();
-    unsigned ring_slots = 16;
-    unsigned scatter_workers = 2;
-    size_t extra_host_bytes = 0;  // non-overlapping runtime allocations to reserve
-};
-
-struct LoadStats {
-    size_t jobs = 0, spans = 0, aligned_read_bytes = 0;
-    std::array<size_t,3> completed{}; // GPU0, GPU1, RAM
-    std::array<unsigned,3> peak_pending{};
-    uint64_t read_ns = 0, credit_wait_ns = 0, pipeline_ns = 0; // sum, sum, wall
+    // L5 ASCII: one line per layer 1..41, n0 n1 gpu0_ids... gpu1_ids...
+    // Unlisted IDs live only on the host. Empty path keeps the prefix policy.
+    std::string expert_map;
+    // Alternative train-only priority order; use actual layer-slot capacity.
+    std::string expert_order;
+    std::array<size_t,2> base_slots{SIZE_MAX,SIZE_MAX};
+    size_t kv_credit = 0; // GPU0 bytes already saved in gpu_reserve[0], not a second discount
+    bool reinvest = true;
 };
 
 struct Placement {
     std::array<size_t, 2> gpu_bytes{};   // payload, excluding alignment
-    std::array<size_t, 2> gpu_experts{}; // per layer; GPU0 prefix, then GPU1
+    std::array<size_t, 2> gpu_experts{}; // legacy prefix columns only (zero for a map)
+    std::array<size_t, 2> gpu_slots{};   // total layer-experts on each GPU, all policies
+    std::array<std::array<int8_t, experts>, moe_layers> owner{}; // [layer-1][id], host/0/1
     size_t host_bytes = 0;
     size_t ssd_bytes = 0;
-    size_t host_arena = 0, staging = 0, host_charge = 0; // charge includes reserve
-    LoadStats load;
 };
 
 // Dry run; Model repeats this check immediately before allocation.
@@ -172,7 +167,6 @@ public:
     void upload(View cpu, int device, void* dst) const;
 
 private:
-    std::byte* base_ = nullptr;
     std::byte* ptr_;
     size_t size_;
 };
