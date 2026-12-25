@@ -2,5 +2,4 @@
 
 | Lane | Commit | Milestone | Parity | Decode tok/s | Peak VRAM (GPU0/GPU1) | Peak RAM | Notes |
 |---|---|---|---|---:|---:|---:|---|
-| — | — | Baseline pending | — | — | — | — | Wave 1 launched |
-| L1-memory-tier-loader | e4037c4 | 200.599 GiB placed; 21.706 s load | 6,205 byte windows + 256 Engram rows | — | 15.153 / 15.181 GiB | 53.867 GiB RSS | [ledger](control/ledger/L1-memory-tier-loader.json); SSD 64-row p50 611 µs; 18→18 cached pages. No KV/decode. |
+| `L1-memory-tier-loader` | `1534e20` | 200.6 GiB 3-tier full load (21.71s) | 2213 tensors byte-exact | — | 15.15 / 15.18 GiB | 53.87 GiB | GPU0 26 / GPU1 101 / RAM 385 exp/layer; DDR4 46.4 GB/s; Engram 64-row O_DIRECT AIO p50=611 µs (0 page-cache growth) |
