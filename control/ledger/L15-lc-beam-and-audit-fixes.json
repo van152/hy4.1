@@ -1,0 +1,53 @@
+{
+  "lane": "L15-lc-beam-and-audit-fixes",
+  "branch": "exp/L15-lc-beam-and-audit-fixes",
+  "base": "6ddbd1cb07e61174969791e5fe4450fd3a24c054",
+  "code_commit": "b8a971c43f920664ce5f2db2fcdeee5be08d7639",
+  "status": "OFFLINE_PASS_LIVE_BLOCKED",
+  "lc": {
+    "controls": "HY4_LC_BEAM=1 (default), 2 or 4; HY4_LC_LEAF_SWAP=1 separately enables the B2/4 tree. A16 is B1 only.",
+    "selection": "One shared DFly trunk. Slot 0 M=1, then B parents plus an unpruned greedy control in one W4-g128 gate/up/down/out weight pass. Full-vocab logsumexp, eligible text top-B per parent, stable joint logp prune. Select winner at depth V*-1 after pricing V* on greedy. One collect.",
+    "budget": "Same-round same-input policy, not identical rounds across divergent runs. Plain beam verifies one chain of V* rows. Swap compares reach of other top-2 child at slot 0/1 against terminal leaf: verify V*-1, rewind to parent and append one row only on sibling hit. No V*+1.",
+    "caveat": "Equal width does not imply identical routed expert unions. A hit can re-read panels on split append. Charge actual cold_jobs across both appends; no measured cold-byte or throughput claim."
+  },
+  "audit": {
+    "host_limit_bytes": 61203283968,
+    "host_reserve_bytes": 2147483648,
+    "extra_runtime_bytes": 201326592,
+    "guards": "L12 preflight + ready-time live RAM and HIP/physical GPU reserve checks. Safe launcher, startup pin and OpenMP readback; 10 default workers (0-8,10), 9 for recovery (0-8); quarantine 9/11/21/23.",
+    "parity": "Reject partial NaN and +/-Inf on every target row before commit, preserve low-ID ties. Check raw router, Engram and draft quantization/attention paths. Both sides finite + strict stable ordered top-5 in compare.py."
+  },
+  "windows": {
+    "toolchain": "Zig 0.14.1 / Clang 19.1.7, HIP 7.2 headers, Intel OpenMP 2025.3.3. O3 C++17. No native ROCm link.",
+    "host_objects": "Linux x86_64 main,target,routing,memory,spec,safe,measure,dfly",
+    "device_ir": {
+      "gfx1201": [
+        1546023,
+        97988
+      ],
+      "gfx906:sramecc+:xnack-": [
+        1994890,
+        151787
+      ],
+      "order": "dfly, target/ops bytes; 57+8 kernels per arch. B1 gate/down/out static fdot2 32/12/16, loads 25/14/17, unchanged from base. Not runtime counters."
+    },
+    "cpu": "test_decode + bench_hybrid PASS. B1 vs greedy; B2/4 vs expand-and-sort through 7 depths, shifted-parent logits, V=2..8, accepts=0..7, both forks hit/miss/no swap, rollback, EOS, cancellation, worker, partial nonfinite, ties.",
+    "lc_simulation": "Temporary CPU lane harness using baseline and current draft_lc.hpp and confidence bodies, synthetic W4/BF16, host fdot2/shuffle emulation (not hardware). B1: identical packed, gate/down, 845824 corrected BF16 logits, 7 IDs and confidence bits across 7 slots. Last-slot top4 all equal vs CPU stable sort, max |logp error| 4.12e-7.",
+    "batched_simulation": "Same emulation, one multi-parent slot vs independent frozen LC runs: B2/M3 362496 and B4/M5 604160 BF16 logits, gate/down and confidence bits equal. Top-B ranks 4/4 and 16/16; max absolute logp errors 2.72e-7 and 3.49e-7.",
+    "affinity": "cpu_affinity.test.cc with OpenMP verified masks 0xf1ff and 0xf5ff, 9/10 places. bench.affinity canary PASS. Windows only, not oak health.",
+    "loader": "tier_loader.test.cc PASS: inclusive cap, cap+1 reject, memory pressure, copy faults and drain (mock HIP).",
+    "python": "19 bench DecodeTests/GuardTests/wire + 2 target compare + 14 server PASS; 2 optional tokenizer/server tests skipped. Legacy replay distinguished from fresh runs.",
+    "negative_controls": "Base compare accepted nonfinite reference and ordering-only corruption (5/5 top1, 5/5 set, 0/5 ordered); new checker rejects both. Old linear parser rejected valid sibling commit; tree parser checks budget, hit, C, cold bytes and serial tokens.",
+    "recovery": "PowerShell PlanOnly 9/10, main/duplicate/dirty refusal; bash -n. Real local Git with mocked transport: health abort, dry-run reject, missing remote SHA, suite failure and success. Embedded log verifier 2 valid + 13 invalid fixtures."
+  },
+  "oak": {
+    "status": "BLOCKED: oak-direct 192.168.137.63:22 connection timeout. Live recovery stopped at log collection (SSH 255), before publish or any GPU test.",
+    "gpu_runs": 0,
+    "AL": null,
+    "tok_s": null,
+    "cold_bytes_per_commit": null,
+    "resume": "pwsh -File control/recover_and_verify.ps1",
+    "gates": "Inspect RAS, SMT/L3 and effective cpuset before atomic explicit-ref publish. Same SHA CPU checks, L0, guarded run.sh parity, LC full-logit control at 64/2048, audit, pre/post check8 B1/2/4, swap, adaptive, speed. Both GPUs idle, shared lock, 30s including load. Not long-context/service certification.",
+    "next": "Compare same-placement serial token parity, AL, draft/verify wall time and cold bytes/commit before changing defaults."
+  }
+}

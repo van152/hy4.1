@@ -18,19 +18,24 @@ q=/mnt/z/aiproject/qwen4-infra2
 export PATH="$q/rocm102/bin:$PATH"
 export LD_LIBRARY_PATH="$q/rocm102/lib:${LD_LIBRARY_PATH:-}"
 export CCACHE_DIR=/mnt/z/aiproject/hy4-infra/cache/ccache
-taskset -pc 0-8,10,12-20,22 "$BASHPID" >&2
-export OMP_NUM_THREADS=10 OMP_PLACES='{0,12},{1,13},{2,14},{3,15},{4,16},{5,17},{6,18},{7,19},{8,20},{10,22}' OMP_PROC_BIND=close
-echo "CPU threads: $OMP_NUM_THREADS places: $OMP_PLACES" >&2
+# build/safe verifies topology and the effective mask before libgomp starts.
+export HY4_SAFE_CORES=${HY4_SAFE_CORES:-10}
+[[ $HY4_SAFE_CORES == 9 || $HY4_SAFE_CORES == 10 ]] || { echo "expected 9 or 10 safe cores" >&2; exit 2; }
 model=${MODEL:-/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4}
 oracle=/mnt/z/aiproject/hy4-infra/wt/L0-oracle-and-spec
 case ${1:-} in
-    parity) [[ $# == 1 ]] ;;
+    parity|beam) [[ $# == 1 ]] ;;
     bench|speed) if [[ $# == 1 ]]; then set -- "$1" 1; fi ;;
     serve) [[ $# -le 2 ]] ;;
     decode|spec|check|check8|audit) [[ $# -ge 3 ]] ;;
-    *) echo 'usage: bash run.sh parity | bench [blocks] | speed [blocks] | serve [capacity] | {decode|spec|check|check8|audit} N ID...' >&2; exit 2 ;;
+    *) echo 'usage: bash run.sh parity | beam | bench [blocks] | speed [blocks] | serve [capacity] | {decode|spec|check|check8|audit} N ID...' >&2; exit 2 ;;
 esac
-make -s -j4 >&2
+if [[ $1 == beam ]]; then
+    make -s build/safe >&2
+    make -s -j4 -C ../runtime build/measure >&2
+else
+    make -s -j4 >&2
+fi
 # Optional L5 train-only frequency placement. Allow a precomputed table
 # for deployments without the L5 git object and the oracle's NumPy venv.
 if [[ ${HOT:-0} == 1 && -z ${HY4_RANKS:-} ]]; then
@@ -71,37 +76,9 @@ if [[ -n ${HY4_EXPERT_ORDER:-} && $HY4_EXPERT_ORDER != /* ]]; then
     export HY4_EXPERT_ORDER="$start_dir/$HY4_EXPERT_ORDER"
 fi
 echo "expert placement: ${HY4_EXPERT_ORDER:-${HY4_EXPERT_MAP:-prefix}}" >&2
-guard() {
-    local file used busy node fd count=0
-    for file in /sys/class/drm/card*/device/mem_info_vram_used; do
-        used=$(<"$file")
-        busy=$(<"${file%/*}/gpu_busy_percent")
-        # Runtime PM returns EBUSY while suspended. Never infer a numeric
-        # sample: acquire the lock, open the render node read-only and recheck.
-        if [[ -z $busy && $(<"${file%/*}/power/runtime_status") == suspended ]]; then
-            [[ $used =~ ^[0-9]+$ ]] && ((used < 3072*1048576)) || exit 75
-            if [[ $1 == preflight ]]; then
-                echo "$file suspended, deferring busy check until locked" >&2
-                ((++count))
-                continue
-            fi
-            for node in "${file%/*}"/drm/renderD*; do
-                exec {fd}<"/dev/dri/${node##*/}"
-            done
-            # Let the first (resume) utilization interval elapse.
-            sleep 0.6
-            used=$(<"$file")
-            busy=$(<"${file%/*}/gpu_busy_percent")
-        fi
-        echo "$file $((used/1048576)) MiB $busy%" >&2
-        [[ $used =~ ^[0-9]+$ && $busy =~ ^[0-9]+$ ]] && ((used < 3072*1048576 && busy <= 30)) || exit 75
-        ((++count))
-    done
-    ((count >= 2)) || exit 75
-}
-
-guard preflight
-export -f guard
+source ../core/gpu_idle.sh
+idle || exit 75
+export -f idle
 if [[ $1 == parity ]]; then
     dir=$(mktemp -d build/golden.XXXXXX)
     echo "trace $dir" >&2
@@ -110,15 +87,18 @@ fi
 python3 "$q/cache/gpu_lock.py" --owner L20-grand-unification-v2 -- timeout 30s \
     bash -c '
         set -eu
-        guard locked
+        idle || exit 75
+        if [[ $2 == beam ]]; then
+            exec build/safe ../runtime/build/measure beam "$1"
+        fi
         if [[ $2 == serve ]]; then
             if [[ -n ${HY4_RANKS:-} && $HY4_RANKS != /* ]]; then
                 export HY4_RANKS="$PWD/$HY4_RANKS"
             fi
             cd ../..
-            exec "${PYTHON:-python3}" -m engine.server --model "$1" --capacity "${3:-4096}"
+            exec engine/target/build/safe "${PYTHON:-python3}" -m engine.server --model "$1" --capacity "${3:-4096}"
         fi
-        exec build/target "$@"
+        exec build/safe build/target "$@"
     ' _ "$model" "$@"
 if [[ $1 == parity ]]; then
     "${PYTHON:-$oracle/.small/bin/python}" compare.py "$dir" "${GOLD:-$oracle/build-gold/full.npz}" "${EXTENDED:-}"

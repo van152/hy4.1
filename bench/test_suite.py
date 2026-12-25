@@ -154,6 +154,45 @@ class DecodeTests(unittest.TestCase):
         }.items():
             self.assertEqual(stats[key], value)
 
+    def test_same_budget_tree(self):
+        rows = sample()
+        tree = rows[1]
+        tree.update(beam=2, budget=3, leaf_slot=0, sibling=2, leaf_hit=1,
+                    draft=[41, 3, 0, 0, 0, 0, 0])
+        row = self.parse(rows)["dfly"]["trace"][0]
+        self.assertEqual((row["V_exec"], row["A"], row["C"], row["leaf_hit"]), (3, 1, 2, 1))
+        for change in (dict(beam=1), dict(budget=4), dict(sibling=3), dict(leaf_slot=1),
+                       dict(leaf_hit=0), dict(sibling=41)):
+            with self.assertRaises(ValueError):
+                self.parse([rows[0], dict(tree, **change), *rows[2:]])
+        # No live sibling: only the primary prefix ran (V-1).
+        tree.update(draft=[2, 3, 0, 0, 0, 0, 0], sibling=41, leaf_hit=0,
+                    width=2, target=[2, 3])
+        self.assertEqual(self.parse(rows)["dfly"]["trace"][0]["Q"], 1)
+        tree.pop("draft")
+        tree.update(beam=1, budget=2, leaf_slot=-1, sibling=-1, suffix=[2])
+        self.assertEqual(self.parse(rows)["dfly"]["trace"][0]["draft_slots"], 0)
+
+    def test_cascade_tree_budget(self):
+        rows = sample()
+        rows[3].update(mode="cascade", screen_rounds=1, screen_d2h_bytes=4, pruned_rows=1)
+        rows[2].update(proposed_rows=1, pruned_rows=0, screen_us=0)
+        r = rows[1]
+        r.update(width=2, budget=3, target=[2, 3], proposed_rows=3, pruned_rows=1, screen_us=2)
+        self.assertEqual(self.parse(rows)["dfly"]["trace"][0]["pruned_rows"], 1)
+        # Only the anchor survived screening. The exact correction is the
+        # reserved sibling, so the second append still costs a verifier row.
+        r.update(beam=4, leaf_slot=0, sibling=2, leaf_hit=1, proposed_rows=2,
+                 draft=[41, 3, 0, 0, 0, 0, 0])
+        self.assertEqual(self.parse(rows)["dfly"]["trace"][0]["C"], 2)
+        for i, change in [(1, {"pruned_rows": 0}), (1, {"proposed_rows": 3}),
+                          (3, {"screen_d2h_bytes": 0}), (3, {"mode": "full"}),
+                          (3, {"pruned_rows": 2}), (1, {"leaf_hit": 0})]:
+            broken = [event.copy() for event in rows]
+            broken[i].update(change)
+            with self.assertRaises(ValueError):
+                self.parse(broken)
+
     def test_bad_trace(self):
         for index, change in [
             (1, {"commit": 3}),

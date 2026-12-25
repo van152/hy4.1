@@ -13,10 +13,12 @@ static_assert(max_batch == runtime::block);
 
 struct Round {
     int position, anchor, committed;
-    runtime::Proposal draft{}, pre_norm{};
+    runtime::Chain draft{}, pre_norm{}, greedy{};
+    int beam = 1, budget = 1, leaf_slot = -1, sibling = -1;
+    bool leaf_hit = false;
     bool drafted = false, audited = false;
     int suffix_order = 0, shared = 0, agreement = 0;
-    int proposed_rows = 1;
+    int proposed_rows = 1, pruned_rows = 0;
     double screen_us = 0;
     std::vector<int> predictions;
     StepStats stats;
@@ -32,7 +34,7 @@ struct Generation {
 
 using Draft = std::function<runtime::Proposal(int,const runtime::TargetPrefix&,double*)>;
 struct Options {
-    bool adaptive = true, pre_norm = false, audit = false, cascade = false;
+    bool adaptive = true, pre_norm = false, audit = false, cascade = false, leaf_swap = false;
     // Called only after a complete append and rewind. Empty span = prefill
     // checkpoint. Return false to drain without publishing this request's tip.
     std::function<bool(const int*,int)> progress;
@@ -81,12 +83,6 @@ struct Forecast {
     }
 };
 
-inline int best(const float* row) {
-    auto p = std::max_element(row,row+runtime::vocab);
-    if (!std::isfinite(*p)) throw std::runtime_error("nonfinite target");
-    return int(p-row);
-}
-
 // Backend has already matched and retained a strict prefix of prompt. Replay
 // at least one row so the last logits, capture and recall are always fresh.
 template<class Backend>
@@ -103,6 +99,15 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
     auto& output = result.tokens;
     output.reserve(count);
     result.rounds.reserve(count-1);
+    // Target classifies before commit. Backends exposing only raw logits
+    // still owe the same all-row finite checks, including rejected suffixes.
+    auto append = [&](const std::vector<int>& ids, StepStats& stats) {
+        stats.top1[0] = -1;
+        auto logits = target.append(ids,nullptr,{},&stats);
+        if (logits.size() != ids.size()*runtime::vocab)
+            throw std::runtime_error("missing target logits");
+        if (stats.top1[0] < 0) stats.classify(logits.data(),int(ids.size()));
+    };
     auto publish = [&](int n) {
         if (opt.progress && !opt.progress(output.data()+output.size()-n,n)) {
             target.rewind(0);
@@ -129,9 +134,9 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
     for (size_t i = target.length(); i < prompt.size(); i += max_batch) {
         auto end = std::min(prompt.size(),i+max_batch);
         StepStats stats;
-        auto logits = target.append({prompt.begin()+i,prompt.begin()+end},nullptr,{},&stats);
+        append({prompt.begin()+i,prompt.begin()+end},stats);
         forecast.panels(stats.cold_jobs,int(end-i));
-        if (end == prompt.size()) output.push_back(best(logits.data()+logits.size()-runtime::vocab));
+        if (end == prompt.size()) output.push_back(stats.top1[end-i-1]);
         if (!publish(int(output.size()))) return result;
     }
     runtime::SuffixIndex history;
@@ -145,12 +150,15 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         r.anchor = output.back();
         int cap = std::min(max_batch,count-int(output.size()));
         auto cost = forecast.cost();
+        runtime::Proposal proposal{};
         auto propose = [&](int anchor) {
             auto t = Clock::now();
             r.drafted = true;
-            r.draft = draft(anchor,prefix(target.capture(),!opt.audit && opt.pre_norm),&r.readback_us);
+            proposal = draft(anchor,prefix(target.capture(),!opt.audit && opt.pre_norm),&r.readback_us);
+            r.greedy = r.draft = proposal;
+            r.beam = std::max(1,proposal.beam);
             r.draft_us = us(t);
-            return r.draft;
+            return proposal;
         };
         runtime::HybridPlan plan;
         plan.ids[0] = r.anchor;
@@ -158,7 +166,12 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
             // Identical serial anchor, KV, position, precision and selection.
             // No width censoring, and no extra target forward.
             propose(r.anchor);
-            r.pre_norm = draft(r.anchor,prefix(target.capture(),true),nullptr);
+            auto pre = draft(r.anchor,prefix(target.capture(),true),nullptr);
+            r.pre_norm = pre;
+            if (r.beam > 1) {
+                r.draft = proposal.winner[runtime::queries-1];
+                r.pre_norm = pre.winner[runtime::queries-1];
+            }
             r.audited = true;
         } else if (draft && opt.adaptive && !opt.cascade) {
             plan = runtime::hybrid(history,r.anchor,cost,propose,cap);
@@ -169,6 +182,18 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
                 if (unsigned(id) >= runtime::vocab || id == eos || id == runtime::pad ||
                     id == 120120 || id == 120124) break;
                 plan.ids[plan.rows++] = id;
+            }
+            plan.rerank(d);
+        }
+        r.budget = plan.rows;
+        if (!r.drafted && plan.rows > 1)
+            std::copy(plan.ids+1,plan.ids+plan.rows,r.draft.ids);
+        if (plan.rows > 1 && r.beam > 1) {
+            r.draft = proposal.winner[plan.rows-2];
+            if (opt.leaf_swap) r.leaf_slot = plan.swap_leaf(proposal);
+            if (r.leaf_slot >= 0) {
+                r.sibling = proposal.winner[plan.rows-2].sibling[r.leaf_slot];
+                --plan.rows;  // reserve the last row for a sibling, never V+1
             }
         }
         r.suffix_order = plan.order;
@@ -184,19 +209,29 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
             r.screen_us = us(t);
             if (rows < 1 || rows > plan.rows || target.length() != r.position)
                 throw std::logic_error("invalid speculative screen");
+            r.pruned_rows = plan.rows-rows;
             plan.rows = rows;
         }
         r.forecast_bytes = cost.cold_bytes[plan.rows-1];
         auto verify = Clock::now();
-        auto logits = target.append({plan.ids,plan.ids+plan.rows},nullptr,{},&r.stats);
-        for (int j = 0; j < plan.rows; ++j)
-            r.predictions.push_back(best(logits.data()+j*runtime::vocab));
-        r.verify_us = us(verify);
+        append({plan.ids,plan.ids+plan.rows},r.stats);
+        r.predictions.assign(r.stats.top1.begin(),r.stats.top1.begin()+plan.rows);
 
         // Proposals exclude EOS. The last emitted argmax (correction or
         // bonus) is the next pending anchor, not a cached input this round.
         r.committed = 1+plan.accepted(r.predictions.data());
         if (r.committed < plan.rows) target.rewind(r.position+r.committed);
+        // Lazy, ancestor-only verification: never present a sibling to
+        // linear SWA, DSA or Engram as a descendant of the rejected branch.
+        // A dead sibling costs no row. A hit uses exactly the reserved row.
+        if (r.leaf_slot == r.committed-1 && r.predictions[r.leaf_slot] == r.sibling) {
+            append({r.sibling},r.stats);
+            r.leaf_hit = true;
+            plan.ids[r.committed] = r.sibling;
+            r.predictions.insert(r.predictions.begin()+r.committed,r.stats.top1[0]);
+            ++r.committed;
+        }
+        r.verify_us = us(verify);
         history.append(plan.ids,r.committed);
         output.insert(output.end(),r.predictions.begin(),r.predictions.begin()+r.committed);
         if (target.length() != int(prompt.size()+output.size()-1) || target.length() != history.size())

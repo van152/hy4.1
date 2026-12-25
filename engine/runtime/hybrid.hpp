@@ -1,6 +1,6 @@
 #pragma once
 
-#include "cache.hpp"
+#include "proposal.hpp"
 
 #include <algorithm>
 #include <array>
@@ -156,6 +156,40 @@ struct HybridPlan {
     int order = 0, shared = 0, agreement = 0;
     bool drafted = false;        // true even for DFly then rows=1
 
+    // Rerank AFTER selecting V using the unpruned greedy control. Do not
+    // truncate the deepest winner, or splice it onto a different LC prefix.
+    void rerank(const Proposal& d) {
+        if (rows == 1 || d.beam <= 1) return;
+        if (rows < 2 || rows > block || (d.beam != 2 && d.beam != 4))
+            throw std::invalid_argument("invalid LC beam");
+        const auto& path = d.winner[rows-2];
+        if (!std::isfinite(path.logp)) throw std::runtime_error("nonfinite beam score");
+        for (int i = 0; i < rows-1; ++i) {
+            if (!SuffixIndex::text(path.ids[i]) || !(path.confidence[i] >= 0 && path.confidence[i] <= 1))
+                throw std::runtime_error("invalid beam path");
+            ids[i+1] = path.ids[i];
+        }
+    }
+
+    // Experimental equal-budget tree: replace (never append to) the last
+    // leaf only when the sibling's joint reach beats the dropped leaf's.
+    // LC probabilities are not calibrated target acceptance rates.
+    int swap_leaf(const Proposal& d) const {
+        if (rows < 3 || d.beam <= 1) return -1;
+        const auto& path = d.winner[rows-2];
+        int slot = -1;
+        float mass = path.logp;
+        for (int i = 0; i < std::min(2,rows-2); ++i) {
+            int id = path.sibling[i];
+            if (SuffixIndex::text(id) && id != ids[i+1] &&
+                std::isfinite(path.sibling_logp[i]) && path.sibling_logp[i] > mass) {
+                mass = path.sibling_logp[i];
+                slot = i;
+            }
+        }
+        return slot;
+    }
+
     int accepted(const int* target_argmax) const {
         if (!target_argmax || rows < 1 || rows > block) throw std::invalid_argument("argmax");
         int a = 0;
@@ -207,7 +241,8 @@ HybridPlan hybrid(const SuffixIndex& history, int anchor, const VerifyCost& cost
         out.drafted = true;
         for (int i = 0; i < q; ++i) {
             float w = d.confidence[i];  // w_conf sigmoid, not calibrated survival
-            if (!SuffixIndex::text(d.ids[i]) || !(w >= 0 && w <= 1)) {
+            if (!(w >= 0 && w <= 1)) throw std::runtime_error("invalid draft confidence");
+            if (!SuffixIndex::text(d.ids[i])) {
                 q = i;
                 break;
             }
@@ -217,6 +252,9 @@ HybridPlan hybrid(const SuffixIndex& history, int anchor, const VerifyCost& cost
             out.ids[i+1] = d.ids[i];
             conditional[i] = prior(i,w,same);
         }
+        out.rows = cost.select(conditional,q);
+        out.rerank(d);
+        return out;
     }
     out.rows = cost.select(conditional,q);
     return out;

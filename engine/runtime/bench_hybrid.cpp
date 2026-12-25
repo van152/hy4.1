@@ -14,9 +14,11 @@ void check(bool ok, const char* what) {
 }
 
 // Same result fields as DFly::propose, without HIP headers or libraries.
-struct Mock {
-    int ids[block-1] = {20,21,22,23,24,25,26};
-    float confidence[block-1] = {1,1,1,1,1,1,1};
+struct Mock : Proposal {
+    Mock() : Proposal{} {
+        std::iota(ids,ids+queries,20);
+        std::fill_n(confidence,queries,1.f);
+    }
 };
 
 void lookup_checks() {
@@ -109,7 +111,11 @@ void hybrid_checks() {
     startup.draft_ms = 6;
     check(hybrid(s,8,startup,draft).rows == 8,"do not charge a sunk draft twice");
     d.confidence[3] = std::numeric_limits<float>::quiet_NaN();
-    check(hybrid(s,8,cheap,draft).rows == 4,"bad head truncates");
+    bool rejected = false;
+    try { (void)hybrid(s,8,cheap,draft); }
+    catch (const std::runtime_error&) { rejected = true; }
+    check(rejected,"nonfinite confidence must fail");
+    d.confidence[3] = 1;
     d.ids[2] = 120025;
     int eos[] = {20,21,120025};
     p = hybrid(s,8,cheap,draft);

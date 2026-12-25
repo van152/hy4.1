@@ -97,8 +97,7 @@ struct Layout {
         b.gpu_reserve[1] = std::max(b.gpu_reserve[1],384*MiB+chunk*224*KiB);
         // Split (do not enlarge or discount) the existing 4 GiB envelope.
         // The loader charges both fields against its cap and live headroom.
-        b.host_reserve = std::max(b.host_reserve,(server ? 2 : 4)*GiB+
-                                 (chunk ? 128*MiB+chunk*320*KiB : 0));
+        b.host_reserve = (server ? 2 : 4)*GiB+(chunk ? 128*MiB+chunk*320*KiB : 0);
         b.kv_credit = 0;
         if (format == KVFormat::q8_0_v1) {
             // Available only to the marginal allocator; fixed maps cannot grow.

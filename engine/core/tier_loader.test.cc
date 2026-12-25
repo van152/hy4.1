@@ -304,8 +304,40 @@ void budgets(const Catalog& cat) {
           server.host_charge<=host_ceiling && !mock::allocated,"server dry run");
     std::cout << "server dry charge=" << server.host_charge << " slack="
               << host_ceiling-server.host_charge << '\n';
+    // Production runtime and the HTTP pipe must both fit, not just weights.
+    worker.extra_host_bytes += 192*MiB;
+    worker.ring_slots = 8;
+    check(plan_placement(service,worker).host_charge<=host_ceiling,"runtime staging");
     mock::capacity = {16*GiB,15*GiB};
     rejects([&]{ plan_placement(service,worker); },"RAM cap");
+    mock::capacity = {16*GiB,16*GiB};
+    Catalog geometry("geometry");
+    for (auto topology : {Topology::A0,Topology::B25}) {
+        Budget session;
+        session.host_limit = SIZE_MAX;
+        session.topology = topology;
+        session.extra_host_bytes = 192*MiB;
+        session.ring_slots = 8;
+        session.readers = 9;
+        target::Layout{512,0,KVFormat::bf16}.reserve(session);
+        check(session.host_limit==host_ceiling,"explicit session cap");
+        const auto fit = plan_placement(geometry,session);
+        check(fit.topology==topology && fit.host_charge<=host_ceiling,"session placement");
+        if (topology==Topology::B25) {
+            check_split(fit);
+            size_t front = 0;
+            for (int l = 0; l < split_layer; ++l) front += 100+l;
+            check(fit.gpu_bytes[0]==front+fit.gpu_slots[0]*expert_bytes &&
+                  fit.gpu_slots==session.slot_cap,"wrong B25 arena or quota");
+        }
+        session.host_limit = fit.host_charge-1;
+        rejects([&]{ plan_placement(geometry,session); },"RAM cap");
+        session.host_limit = host_ceiling;
+        session.extra_host_bytes += host_ceiling-fit.host_charge;
+        check(plan_placement(geometry,session).host_charge==host_ceiling,"exact topology cap");
+        ++session.extra_host_bytes;
+        rejects([&]{ plan_placement(geometry,session); },"RAM cap");
+    }
     mock::capacity = saved;
     std::cout << "budget PASS ceiling=" << 57*GiB << " charge=" << p.host_charge << '\n';
 }

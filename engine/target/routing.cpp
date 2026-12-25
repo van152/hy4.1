@@ -78,6 +78,7 @@ void choose(const float* logits, const float* bias, int* ids, float* gains) {
     int order[experts];
     std::iota(order,order+experts,0);
     for (int i = 0; i < experts; ++i) {
+        if (!std::isfinite(logits[i])) throw std::runtime_error("nonfinite router logit");
         prob[i] = 1.f/(1.f+std::exp(-logits[i]));
         score[i] = prob[i]+bias[i];
         if (!std::isfinite(score[i])) throw std::runtime_error("nonfinite router score");
