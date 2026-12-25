@@ -18,6 +18,7 @@ class Engine {
 public:
     Engine(Weights, Context&, int batch, int first, int end, Policy, bool audit, Stats&);
     ~Engine();
+    void rebind(const Model&); // full, idle Target sessions only
     Engine(const Engine&) = delete;
     // Input and output streams are host buffers [k,4,3072] or null at the
     // corresponding model endpoint. Return only requested final logits.

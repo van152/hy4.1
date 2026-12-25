@@ -65,6 +65,15 @@ inline void download(void* dst, const void* src, size_t bytes) {
     HY4_HIP(hipMemcpy(dst,src,bytes,hipMemcpyDeviceToHost));
 }
 
+// A failed rebind must not publish an epoch, even if the copy itself
+// reported success. Read back metadata only, never the expert payloads.
+inline void verify_views(const ExpertView* device, const vector<ExpertView>& expected) {
+    vector<std::byte> actual(expected.size()*sizeof(ExpertView));
+    download(actual.data(),device,actual.size());
+    if (std::memcmp(actual.data(),expected.data(),actual.size()))
+        throw std::runtime_error("expert view readback mismatch");
+}
+
 struct Run {
     int pos, k;
     Stream s;
@@ -144,6 +153,7 @@ class Routing {
 public:
     Routing(Weights, PlacementFn, RouteFn);
     ~Routing();
+    void rebind();
     void screen(const Run&, int layer, const float* packet, float* merged);
     void drain(Stream compute, Stream tail = nullptr) noexcept;
     void apply(const Run&, int layer, const float* packet, float* merged,

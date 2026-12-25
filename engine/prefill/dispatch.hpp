@@ -15,6 +15,7 @@ class Dispatch {
 public:
     Dispatch(Weights, int batch, int first, int end, Policy, Stats&);
     ~Dispatch();
+    void rebind(const Model&);
     void run(const Run&, int layer, const float* router, const float* x, float* merged, bool sweep);
 };
 } // namespace hy4::prefill

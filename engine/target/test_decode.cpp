@@ -2,6 +2,7 @@
 #include "../server/worker.hpp"
 #include "../runtime/lc_beam.hpp"
 #include <cstring>
+#include "layout.hpp"
 #include <iostream>
 #include <numeric>
 #ifdef _WIN32
@@ -520,10 +521,40 @@ void run() {
                        "begin 3\nblock 5\ndone 4\nbegin 3\nblock 5\ndone 4\n"
                        "begin 2\nblock 10\ndone 0\nbegin 0\nblock 10\ndone 3\n"
                        "begin 0\nblock\ndone 0\n" && !f.length(),"worker prefix or cancel");
+
+    int morphs = 0;
+    auto change = [&](const std::string& name) {
+        if (f.length()) throw ProfileFatal();
+        ++morphs;
+        if (name == "math") throw std::runtime_error("rolled back");
+        return MorphResult{1,{30,150}};
+    };
+    auto turn = [&](const auto& p, int n, const Options& o) { return drive(f,p,n,{},o); };
+    std::istringstream turns("1 0 1 2\ngo\nprofile zh 0\n1 1 1 2 3\ngo\nprofile math 1\n"
+                             "1 1 1 2 3\ngo\n");
+    std::ostringstream log;
+    server::serve(f,128,turn,turns,log,change);
+    check(log.str() == "ready 128\nbegin 0\nblock 3\ndone 2\nprofile zh 1 30 150\n"
+                       "begin 0\nblock 4\ndone 3\nprofile-error math 1\n"
+                       "begin 0\nblock 4\ndone 3\n" && morphs == 2,"idle profile");
+    for (auto invalid : {"profile ../bad 0\n","profile code 1\n","profile code 0 extra\n"}) {
+        std::istringstream input(invalid);
+        try {
+            server::serve(f,128,turn,input,log,change);
+            throw std::runtime_error("invalid profile command accepted");
+        } catch (const std::invalid_argument&) {}
+    }
+    std::istringstream busy("1 0 1 2\nprofile code 0\n");
+    try {
+        server::serve(f,128,turn,busy,log,change);
+        throw std::runtime_error("profile accepted as ACK");
+    } catch (const std::invalid_argument&) {}
+    check(morphs == 2,"morphed mid-turn");
 }
 } // namespace
 
 int main(int argc, char** argv) try {
+    const char* profile = profile_option(argc,argv);
     if (argc == 4 && std::string(argv[2]) == "serve") {
 #ifdef _WIN32
         _setmode(_fileno(stdin),_O_BINARY);
@@ -532,8 +563,11 @@ int main(int argc, char** argv) try {
         f.chat = true;
         f.chunk = 16;
         int cap = std::stoi(argv[3]);
-        std::cout << "{\"capacity\":" << cap << ",\"chunk\":" << f.chunk
-                  << ",\"full_prefill\":true,\"vision\":true}" << std::endl;
+        std::cout << "{\"capacity\":" << cap << ",\"chunk\":" << f.chunk;
+        if (profile) std::cout << ",\"profile\":\"" << profile
+                               << "\",\"profile_epoch\":0,\"expert_slots\":[1265,4339,15388]";
+        std::cout << ",\"full_prefill\":true,\"vision\":true}" << std::endl;
+        uint64_t epoch = 0;
         Draft draft = [](int anchor, const runtime::TargetPrefix&, double*) {
             runtime::Proposal d{};
             for (int i = 0; i < 7; ++i) {
@@ -544,7 +578,10 @@ int main(int argc, char** argv) try {
         };
         server::serve(f,cap,[&](const auto& p, int n, const Options& o) {
             return drive(f,p,n,draft,o);
-        },std::cin,std::cout);
+        },std::cin,std::cout,[&](const std::string&) {
+            if (!profile || f.length()) throw std::logic_error("not idle");
+            return MorphResult{++epoch,{3,5}};
+        });
         return 0;
     }
     run();

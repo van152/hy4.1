@@ -233,7 +233,8 @@ int main(int argc, char** argv) try {
     using namespace hy4;
     using namespace hy4::target;
     cout << std::unitbuf << std::setprecision(12);
-    if (argc < 4) throw std::invalid_argument("target MODEL parity DIR | bench BLOCKS | speed BLOCKS | serve CAP | {decode|spec|check|check8|audit} N ID...");
+    const char* selected = profile_option(argc,argv);
+    if (argc < 4) throw std::invalid_argument("target [--profile NAME] MODEL parity DIR | bench BLOCKS | speed BLOCKS | serve CAP | {decode|spec|check|check8|audit} N ID...");
     string mode = argv[2];
     bool worker = mode == "serve";
     bool speculative = worker || mode == "spec" || mode == "check" || mode == "check8" || mode == "audit";
@@ -316,7 +317,6 @@ int main(int argc, char** argv) try {
     budget.extra_host_bytes = 192*MiB;
     budget.readers = cores.count;
     budget.partial_stripes = true;
-    budget.ring_slots = 8; // bound pinned staging while retaining async overlap
     budget.omit_vision = true;
     budget.omit_draft = !speculative;
     budget.gpu_overhead = 512*MiB;
@@ -327,7 +327,8 @@ int main(int argc, char** argv) try {
                 if (!(file >> rank)) throw std::runtime_error("missing expert ranks");
         if (!(file >> std::ws).eof()) throw std::runtime_error("extra expert ranks");
     }
-    expert_policy(budget);
+    expert_policy(budget,selected);
+    budget.ring_slots = target_ring(budget);
     Layout layout{cap,cfg.chunk,cfg.format};
     layout.reserve(budget,worker);
     Model model(catalog,budget);
@@ -337,8 +338,10 @@ int main(int argc, char** argv) try {
          << R"(","vram_cascade":)" << screening;
     if (topo == Topology::B25)
         cout << R"(,"slot_cap":[)" << budget.slot_cap[0] << ',' << budget.slot_cap[1] << ']';
+    if (!p.expert_profile.empty())
+        cout << R"(,"profile":")" << p.expert_profile << R"(","profile_epoch":)" << p.profile_epoch;
     if (topo == Topology::A0 && budget.expert_map.empty() && budget.expert_order.empty() &&
-        !(p.gpu_slots[0]%moe_layers) && !(p.gpu_slots[1]%moe_layers))
+        p.expert_profile.empty() && !(p.gpu_slots[0]%moe_layers) && !(p.gpu_slots[1]%moe_layers))
         cout << R"(,"experts":[)" << p.gpu_experts[0] << ',' << p.gpu_experts[1] << ','
              << experts-p.gpu_experts[0]-p.gpu_experts[1] << ']';
     cout << R"(,"expert_slots":[)" << p.gpu_slots[0] << ',' << p.gpu_slots[1] << ','
@@ -371,7 +374,7 @@ int main(int argc, char** argv) try {
                 opt.cascade = screening;
                 opt.leaf_swap = leaf;
                 return generate(target,ids,n,&draft,opt);
-            },std::cin,cout);
+            },std::cin,cout,[&](const string& name) { return target.morph(model,name); });
             return 0;
         }
         Options opt;

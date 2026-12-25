@@ -1,16 +1,69 @@
 #pragma once
 #include "tier_loader.hpp"
 #include <algorithm>
-#include <istream>
+#include <fstream>
+#include <sstream>
+#include <string_view>
 #include <stdexcept>
 
 namespace hy4 {
 
+#ifndef HY4_SCALED_PANEL_TEST
 constexpr size_t expert_bytes = 3649536;
+#endif
 constexpr size_t reader_chunk = 4*MiB, reader_scratch = reader_chunk+page;
 
 inline bool ram_fits(size_t available, size_t payload, size_t reserve) {
     return available >= reserve && available-reserve >= payload;
+}
+
+inline constexpr std::string_view profile_names[] = {
+    "global", "code", "math", "zh", "en", "chat", "code_zh"
+};
+
+inline size_t profile_index(std::string_view name) {
+    auto it = std::find(std::begin(profile_names),std::end(profile_names),name);
+    if (it == std::end(profile_names))
+        throw std::invalid_argument("profile: global | code | math | zh | en | chat | code_zh");
+    return it-std::begin(profile_names);
+}
+
+// Integrity guard for the exact L5 bank shipped by tracks/hotset/profiles.py.
+// Use the same validated permutation readers as user-supplied K1 orders.
+inline std::istringstream profile_order(const std::string& path, const std::string& name) {
+    constexpr size_t count = moe_layers*experts;
+    size_t start = profile_index(name)*count;
+    std::ifstream in(path,std::ios::binary);
+    std::vector<unsigned char> bytes(std::size(profile_names)*count*2);
+    if (!in.read(reinterpret_cast<char*>(bytes.data()),bytes.size()) || in.peek() != EOF)
+        throw std::runtime_error("missing or invalid L5 profile bank: "+path);
+    uint64_t hash = 14695981039346656037ULL;
+    for (auto v : bytes) hash = (hash^v)*1099511628211ULL;
+    if (hash != 0x4419a06e99c0a201ULL)
+        throw std::runtime_error("L5 profile checksum mismatch: "+path);
+    std::ostringstream order;
+    for (size_t i = start; i < start+count; ++i)
+        order << (bytes[2*i] | (bytes[2*i+1]<<8)) << ' ';
+    return std::istringstream(order.str());
+}
+
+inline void check_policy(const Budget& b) {
+    if (int(!b.expert_profile.empty())+!b.expert_order.empty()+!b.expert_map.empty()+
+        !b.expert_rank.empty() > 1)
+        throw std::invalid_argument("multiple expert policies");
+    if (!b.expert_profile.empty()) profile_index(b.expert_profile);
+}
+
+// Two bounded exchange buffers, plus pointer table, order, delta and reload
+// metadata. Loader readers have retired before the first idle window.
+constexpr size_t morph_workspace = 2*expert_bytes+4*MiB;
+
+inline size_t loader_workspace(const Budget& b, size_t ring_bytes) {
+    return b.expert_profile.empty() ? ring_bytes : std::max(ring_bytes,morph_workspace);
+}
+
+inline size_t ram_limit(const Budget& b) {
+    return std::min(b.host_limit,host_ceiling);
 }
 
 // The same function is used for planning and for arena construction.
@@ -27,7 +80,11 @@ inline size_t expert_room(const Budget& b, int device, size_t hot,
                           size_t total, size_t used, size_t hip_free) {
     if (used > total) throw std::runtime_error("invalid physical VRAM usage");
     size_t free = std::min(hip_free,total-used);
-    for (size_t charge : {b.gpu_reserve.at(device),b.gpu_overhead,hot}) {
+    // For named A0 profiles, WITHHOLD unused Q8 savings before clipping
+    // to a slot ceiling. Otherwise even a low deployment cap loses slots.
+    size_t held = !b.expert_profile.empty() && b.topology == Topology::A0 &&
+                  !b.reinvest && device == 0 ? b.kv_credit : 0;
+    for (size_t charge : {b.gpu_reserve.at(device),b.gpu_overhead,hot,held}) {
         if (free < charge)
             throw std::runtime_error("GPU "+std::to_string(device)+" insufficient VRAM");
         free -= charge;
@@ -155,6 +212,30 @@ inline void plan_hot(std::istream& in, Placement& p, const Budget& budget,
     size_t a = quota(0,count), b = quota(1,count-a);
     size_t extra = budget.reinvest ? budget.kv_credit/slot : 0;
     allocate_hot(in,p,first,end,a,b,std::min(extra,count-a-b));
+}
+
+// A profile changes priority, never capacity. In particular, a Q8 saving
+// cannot override either a deployment cap or the current GPU0 room.
+inline void plan_profile(Placement& p, const Budget& b, std::array<size_t,2> room) {
+    check_policy(b);
+    auto order = profile_order(b.profile_file,b.expert_profile);
+    p.expert_profile = b.expert_profile;
+    p.topology = b.topology;
+    for (int d : {0,1}) {
+        size_t cap = std::min(b.slot_cap[d],b.base_slots[d]);
+        if (cap < room[d]/expert_bytes) room[d] = cap*expert_bytes;
+    }
+    if (b.topology == Topology::B25) {
+        plan_split(&order,p,b,room);
+        check_split(p);
+    } else {
+        auto live = b;
+        // expert_room already withheld any non-reinvested credit. Use
+        // the actual room; never add virtual bytes above a deployment cap.
+        live.kv_credit = 0;
+        plan_hot(order,p,live,room);
+    }
+    check_slots(p,room,moe_layers*experts);
 }
 
 } // namespace hy4

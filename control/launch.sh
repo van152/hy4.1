@@ -1,10 +1,29 @@
-# Sourced from the two prebuilt CLI entry points. Never build or install here.
+# Shared by the CLI entry points and target/run.sh. Never build or install here.
 source "$root/control/oak_scope.sh"
 source "$root/engine/core/gpu_idle.sh"
 
 usage_error() { echo "${0##*/}: $* (see --help)" >&2; exit 2; }
 blocked() { echo "${0##*/}: $*" >&2; exit 78; }
 number() { [[ $1 =~ ^[1-9][0-9]{0,5}$ ]] && (( $1 <= $2 )); }
+
+profile_args=()
+select_profile() {
+    (( ! ${#profile_args[@]} )) || usage_error 'duplicate --profile'
+    case $1 in
+        global|code|math|zh|en|chat|code_zh) profile_args=(--profile "$1") ;;
+        *) usage_error 'expected profile: global|code|math|zh|en|chat|code_zh' ;;
+    esac
+}
+
+validate_profile() {
+    if (( ! ${#profile_args[@]} )) && [[ -v HY4_EXPERT_PROFILE ]]; then
+        select_profile "$HY4_EXPERT_PROFILE"
+    fi
+    if (( ${#profile_args[@]} )); then
+        [[ -z ${HY4_EXPERT_ORDER:-}${HY4_EXPERT_MAP:-}${HY4_RANKS:-} ]] ||
+            usage_error 'profile conflicts with explicit order, map or ranks'
+    fi
+}
 
 launch() {
     local model=$1
@@ -26,6 +45,6 @@ launch() {
     unset KMP_AFFINITY GOMP_CPU_AFFINITY OMP_NUM_THREADS OMP_PLACES OMP_PROC_BIND
     idle || exit 75
     export -f idle
-    pinned python3 "$q/cache/gpu_lock.py" --owner L23-l18-merge-and-packaging -- timeout 30s \
+    pinned python3 "$q/cache/gpu_lock.py" --owner L26-unify-l21-domain-profiles -- timeout 30s \
         bash -euc 'idle || exit 75; exec "$@"' _ "$root/engine/target/build/safe" "$@"
 }

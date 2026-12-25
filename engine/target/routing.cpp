@@ -120,18 +120,31 @@ struct Routing::Impl {
             HY4_HIP(hipSetDevice(d));
             Weights local{w.c,w.m,d};
             download(map[l].bias,local.fp(name,experts),sizeof(map[l].bias));
+        }
+        bind(place);
+    }
+
+    void bind(const PlacementFn& place) {
+        const auto& placement = weights.m.placement();
+        const bool profiled = !placement.expert_profile.empty();
+        std::array<size_t,2> resident{};
+        for (int l = 1; l < layers; ++l) {
+            int d = layer_device(topology,l);
             for (int id = 0; id < experts; ++id) {
-                auto a = place ? place(l,id) : from_model(w.m,l,id);
+                auto a = place ? place(l,id) : from_model(weights.m,l,id);
                 int owner = a.device == host ? cpu : a.device;
                 if (a.device < host || a.device > 1 || !a.view.gu || !a.view.down ||
                     !a.view.gu_scale || !a.view.down_scale)
                     throw std::invalid_argument("invalid expert placement");
                 if (topology == Topology::B25 && owner != cpu && owner != d)
                     throw std::invalid_argument("nonlocal B25 placement hook");
+                if (owner != cpu) ++resident[owner];
                 table[l*experts+id] = a.view;
                 for (int d = 0; d < 3; ++d) map[l].slot[d][id] = owner == d ? id : -1;
             }
         }
+        if (profiled && resident != placement.gpu_slots)
+            throw std::runtime_error("profile owner count mismatch");
         for (auto* device : {&second,&first}) {
             HY4_HIP(hipSetDevice(device->id));
             vector<ExpertView> local(table.size());
@@ -140,6 +153,7 @@ struct Routing::Impl {
                     if (map[l].slot[device->id][id] >= 0)
                         local[l*experts+id] = table[l*experts+id];
             upload(device->table.p,local.data(),local.size()*sizeof(ExpertView));
+            if (profiled) verify_views(device->table.p,local);
         }
     }
 
@@ -274,6 +288,7 @@ struct Routing::Impl {
 Routing::Routing(Weights w, PlacementFn p, RouteFn f)
     : impl_(std::make_unique<Impl>(w,std::move(p),std::move(f))) {}
 Routing::~Routing() = default;
+void Routing::rebind() { impl_->bind({}); }
 void Routing::screen(const Run& r, int layer, const float* packet, float* merged) {
     impl_->screen(r,layer,packet,merged);
 }

@@ -75,10 +75,56 @@ curl -sS http://127.0.0.1:8080/v1/chat/completions \
 
 The server is loopback only, **unauthenticated**, for one trusted sequence.
 Do not expose it publicly. `/v1/messages` is the Anthropic endpoint. Reuse a
-prefix only within the same trusted `X-Hy-Session` and reasoning mode.
+prefix only within the same trusted `X-Hy-Session`, API, reasoning mode and
+profile epoch.
 The 1 MiB JSON body limit includes the inline PNG/JPEG. Capacity includes
 prompt, image positions and output. Native `serve` is a private pipe protocol,
 not the HTTP entry point.
+
+### Expert profiles (L26)
+
+Use a reviewed **L26** build, not the older pinned L23 recovery checkout.
+`make -C engine/target` copies the checked-in L5 bank next to the binary.
+Without a profile the normal placement policy is unchanged; `global` is a
+trained order, **not** the default prefix. Choose one of `global`, `code`,
+`math`, `zh`, `en`, `chat`, `code_zh` (70:30 code/Chinese). CLI overrides
+`HY4_EXPERT_PROFILE`; do not combine with `HY4_EXPERT_MAP`, `HY4_EXPERT_ORDER`
+or `HY4_RANKS`. `HY4_PROFILE_FILE` can relocate the same checksum-checked bank.
+
+```bash
+# Separate guarded smokes, one at a time:
+bin/hy4-engine --profile code "$MODEL" check 12 802 8778 299 12749 341
+bin/hy4-server --profile code                         # static; POST disabled
+bin/hy4-server --profile code --allow-profile-morph   # trusted loopback only
+
+# From another terminal while the last server is idle:
+curl -sS http://127.0.0.1:8080/v1/expert-profile \
+  -H 'Content-Type: application/json' -d '{"profile":"zh","expected_epoch":0}'
+```
+
+The first epoch is 0. A successful POST returns `profile`, `epoch` and
+`swaps` (exchange pairs per GPU). The optional `expected_epoch` rejects stale
+writers (409). Same-profile requests keep the epoch and prefix. A change
+excludes both generation APIs (429 while busy), clears KV and swaps only
+the residency difference. It keeps shared owners, fixed card quotas and
+B25 locality. On A0 the resulting GPU split need not match a fresh load.
+Before publication the worker checks owner counts, reads back the device
+view tables byte for byte and fences both cards. A confirmed rollback keeps
+the old profile but retires the prefix; an uncertain commit or rollback
+takes the worker out of service. This endpoint
+has **no authentication**. The wrapper's 30-second watchdog still applies.
+
+Offline reproduction, from this tree:
+```bash
+make -C engine/core cpu-check && make -C engine/target cpu-check
+python tracks/hotset/profiles.py --check engine/target/build/test_profiles
+```
+On 156,128 held-out L5 code routes, `global` → `code` gives 46.99% → 70.06%
+at the historical A0 1,066 / 4,141 slots and 49.56% → 71.93% at the synthetic
+4K 1,265 / 4,339 slots below. These are **route hits**, not speed or a promise
+of admission. Named profiles use seven rather than eight loader ring slots
+to cover fragmented slice metadata. The ring retires before the two-panel
+exchange scratch is allocated; neither the 57 GiB cap nor reserves change.
 
 ### Bench
 

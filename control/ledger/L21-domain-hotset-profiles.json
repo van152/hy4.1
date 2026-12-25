@@ -1,0 +1,146 @@
+{
+  "lane": "L21-domain-hotset-profiles",
+  "branch": "exp/L21-domain-hotset-profiles",
+  "base": "88bea74324ecc6b9d6d3d8673dbf5902a386de02",
+  "code_commit": "88bd600222b275d158742ebfe0d19bbd9ec9ba18",
+  "status": "offline_verified_gpu_pending",
+  "method": {
+    "bank": "tracks/hotset/profiles.bin; 293888 B, 7 x 20992 little-endian u16 IDs (layer-1)*512+expert, FNV1a64 4419a06e99c0a201. Target/prefill Makefiles copy beside executable; HY4_PROFILE_FILE overrides path.",
+    "data": "tracks/hotset/routes.npz; pinned L5 request split. Train 40 requests/2133 rows; holdout 20/1103. 41 layers x top16 per row, 2122816 routes total; 723568 held out.",
+    "rank": "L5 train-only K1 counts, descending; ties by within-layer rank then layer (stable ID). global pools counts. code_zh scores 0.7*code/count_rows_code+0.3*zh/count_rows_zh. No classifier, test fitting or extra resident weights.",
+    "route_sha256": "32b718a319d4aec791d9b53b6937bbb0f10acc3d176021842237685dbb370bd4",
+    "units": "Hits / held-out routes. Specialist uses matching domain per request (oracle, not a single table). saved_GB_tok = (specialist-global)*3649536/rows/1e9: logical cold W4 traffic only, not measured bandwidth. mix_hit is a 70:30 weighted mean of code/zh rates.",
+    "archive_sha256": "62acbc94b0a63584ca53ae8fb01f2b3dc49a900fd187d72b72afc80456fb40d9",
+    "bank_sha256": "4eb4add59bef7303907ca12d4bb6d2466223c35555ff751fe54a7060e981478f"
+  },
+  "replay": {
+    "rows_order": [
+      "code",
+      "math",
+      "zh",
+      "en",
+      "chat"
+    ],
+    "profile_columns": [
+      "global",
+      "code",
+      "math",
+      "zh",
+      "en",
+      "chat",
+      "code_zh"
+    ],
+    "holdout_rows": [238,243,157,206,259],
+    "holdout_routes": [156128,159408,102992,135136,169904],
+    "A0": {
+      "slots": [1066,4141],
+      "hits": [
+        [73371,109378,55830,36993,36079,38607,100954],
+        [93172,66881,114282,52906,62217,55871,64529],
+        [65795,26999,38971,78815,53736,59212,60666],
+        [82879,35915,57318,80049,99900,72512,58917],
+        [108429,48391,68877,83695,86322,125857,65284]
+      ],
+      "global_pct": [46.994133,58.44876,63.883603,61.330067,63.817803],
+      "specialist_pct": [70.05662,71.691509,76.525361,73.925527,74.07536],
+      "code_zh_pct": [64.661047,40.480402,58.903604,43.598301,38.424051],
+      "saved_GB_tok": [0.552137995,0.317044053,0.302655788,0.301547341,0.245575727],
+      "total_hits": {
+        "global": 423646,
+        "specialist": 528232
+      },
+      "mix_hit": {
+        "global": 0.5206097389631633,
+        "code_zh": 0.6293381439106635
+      },
+      "swaps": {
+        "global->code": 3015,
+        "code->zh": 4135,
+        "code->code_zh": 1343
+      },
+      "code_to_zh": {
+        "pairs_per_card": [858,3277],
+        "symmetric_diff": 8270,
+        "one_way_bytes": 15090831360
+      }
+    },
+    "B25": {
+      "slots": [2773,2351],
+      "hits": [
+        [72443,108675,55040,36487,35550,38016,100352],
+        [92686,66424,113570,51851,61471,55173,63682],
+        [65244,26587,37808,78451,52633,58795,59976],
+        [82183,35248,56796,79045,99003,71826,58054],
+        [107218,47619,68382,82822,84575,125102,64526]
+      ],
+      "global_pct": [46.399749,58.143882,63.34861,60.815031,63.105048],
+      "specialist_pct": [69.606349,71.244856,76.171936,73.261751,73.630992],
+      "code_zh_pct": [64.275466,39.949062,58.233649,42.959685,37.977917],
+      "saved_GB_tok": [0.555588186,0.313649835,0.307002688,0.297986386,0.252001165],
+      "total_hits": {
+        "global": 419774,
+        "specialist": 524801
+      },
+      "mix_hit": {
+        "global": 0.5148440712699558,
+        "code_zh": 0.6246292116349413
+      },
+      "swaps": {
+        "global->code": 2991,
+        "code->zh": 4085,
+        "code->code_zh": 1337
+      },
+      "code_to_zh": {
+        "pairs_per_card": [2204,1881],
+        "symmetric_diff": 8170,
+        "one_way_bytes": 14908354560
+      }
+    }
+  },
+  "budget": {
+    "A0": "Historical 1066/4141 comparison only. 4 GiB reserve, 10 readers, no chunk need 61945925632 B at 5207, 742641664 over guard: reject. Minimum 5411 slots for this reserve; never force historical caps.",
+    "B25": "4096 BF16 + draft S+ ceilings 2773/2351, 2.5 GiB reserve + 12 readers: 60646621184 B charged, 556662784 B slack at 57 GiB. Actual free memory can lower caps or reject.",
+    "guard": "min(MemAvailable,57 GiB,configured cap) at admission incl. reserve and max(readers*(4 MiB+4 KiB)+1 MiB,2 panels+4 MiB); recheck free RAM before morph. No model SSD reread. Costs below are planned, not peaks.",
+    "policy": "Live per card min(HIP free, physical free) less fixed payload, workspace, KV, overhead, reserves; hard slot/base caps. No double Q8 credit. A0 global cutoff; B25 owner-local cutoff (MoE 1..24 / 25..41). Same resident capacities on morph."
+  },
+  "activation": {
+    "cost": "swaps are pairs, symmetric difference = 2*pairs. code->zh per-device counts below start from cold-loaded code. one_way_bytes is payload per direction, not time; excludes metadata uploads.",
+    "startup": "target [--profile NAME] MODEL serve CAP; python -m engine.server --model MODEL --profile code; or HY4_EXPERT_PROFILE. CLI wins; exclusive with map/order/ranks. Guarded smoke: HY4_TOPOLOGY=B25 HY4_KV=bf16 bash engine/target/run.sh --profile code serve 4096",
+    "switch": "Loopback POST /v1/expert-profile application/json {\"profile\":\"zh\"}; explicit idle only, 429 when busy. Same profile HTTP no-op. Retire tip/KV before changing owner. Reply profile, epoch, swaps[GPU0,VII].",
+    "transaction": "Exclusive profiled target; drain both devices. Keep common IDs and owners (A0 need not match a fresh stripe). Pair cold/hot one-for-one; swap four original W4 and BF16 parts in place with 7299072 B pinned scratch. Rebind decode/screen and optional prefill views, fence both, then publish. Restore partial writes + reverse completed pairs on failure; rebind old tables. Poison on unsafe drain/rollback; retire pipe on indeterminate ACK."
+  },
+  "offline": {
+    "toolchain": "Windows x64 Zig 0.14.1/Clang 19.1.7; x86_64 Linux C++17 AVX2/FMA + OpenMP, ROCm 6.4.4 headers + LLVM HIP wrappers/libc++ compatibility declaration. Explicit cc1 CUIDs for host-only link. IR only, no device libraries or ISA.",
+    "build": {
+      "cpp_host": 33,
+      "hip_host": 8,
+      "lld_relocatable_objects": 22,
+      "unresolved_hy4": 0,
+      "ir_modules_per_arch": 8,
+      "kernels_per_arch": 113,
+      "arches": [
+        "gfx1201 wave32",
+        "gfx906:sramecc+:xnack- wave64"
+      ],
+      "kernels": {
+        "fp8": 10,
+        "ihc": 3,
+        "moe": 11,
+        "mla": 22,
+        "indexer": 7,
+        "ops": 11,
+        "dfly": 45,
+        "residual": 4
+      }
+    },
+    "ranking": "All 146944 IDs independently verified via bincount + tuple sort. Every owner checked for membership, quota and locality on 14 reference and 112 extra maps including zero and one-card caps. One-byte bank corruption rejected.",
+    "cpu": "test_profiles: 98 ordered pairs, chains, common slots untouched, 9 transient fault points/topology (partial D2H, H2D, rebind), persistent failure. test-loader: production slices, 41x512 scaled mock panels, every value/scale byte, ranks, pressure, no model reread or leaks, failed pin/read/write, drain, final fence, rebind rollback and poison. test_kv + test_decode PASS. A0 no-reinvest cap regression failed before fix, exact and -1 byte now pass.",
+    "python": "47 unittest cases: 46 passed, 1 skipped (HY4_VIT weights absent). Real pinned tokenizer metadata, CPU torch, native test_decode fake engine. Final server rerun 19/19. Loopback CLI override + env, HTTP epochs 0/1/1/2, busy 429, prefix reset, recoverable failure, invalid ACK retirement. bash -n and git diff --check clean."
+  },
+  "reproduce": [
+    "make -C engine/core cpu-check && make -C engine/target cpu-check",
+    "python tracks/hotset/profiles.py --check engine/target/build/test_profiles",
+    "HY4_MODEL=MODEL HY4_TEST_MODEL=MODEL HY4_TEST_CPU=$PWD/engine/target/build/test_decode python -m unittest engine.server.test_codec engine.server.test_http bench.test_suite bench.test_wire engine.vision.test_vision -v"
+  ],
+  "pending": "oak-direct SSH to 192.168.137.63:22 timed out. No ROCm 10.2 final link, GPU runs, measured RSS/VRAM, tok/s, profile latency, or model parity. FP32 merge order can change. Next: under preflight + gpu_lock compare same-config serial tokens/logits on fresh vs morphed profiles, time both directions and recheck headroom."
+}
