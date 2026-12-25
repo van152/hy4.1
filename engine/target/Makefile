@@ -15,11 +15,12 @@ all: build/target build/safe
 build/safe: ../core/cpu_affinity.launch.cc ../core/cpu_affinity.hpp | build
 	$(CXX) $(FLAGS) $< -o $@
 
-cpu-check: build/test_decode build/test_kv build/test_greedy build/test_overlap
+cpu-check: build/test_profiles build/profiles.bin build/test_decode build/test_kv build/test_greedy build/test_overlap
 	./build/test_decode
 	./build/test_kv
 	./build/test_greedy
 	./build/test_overlap
+	./build/test_profiles build/profiles.bin
 
 # Simulate delayed DMA only for this host test; never expose the mock
 # include path to the HIP build.
@@ -32,6 +33,9 @@ build/test_greedy: test_greedy.cpp greedy.hpp | build
 
 build/test_greedy_gpu: test_greedy.cpp greedy.hpp runtime.hpp build/ops.o | build
 	hipcc $(FLAGS) $(ARCH) -DHY4_TEST_GPU $< build/ops.o -o $@
+
+build/test_profiles: test_profiles.cpp layout.hpp ../core/expert_morph.hpp | build
+	$(CXX) $(FLAGS) -MMD -MP $< -o $@
 
 build/test_kv: test_kv.cpp layout.hpp ../kv.hpp ../core/expert_plan.hpp ../prefill/history.hpp | build
 	$(CXX) $(FLAGS) -MMD -MP $< -o $@
@@ -63,7 +67,10 @@ build/ops.o: ops.hip ops.hpp greedy.hpp state.hpp ../runtime/proposal.hpp ../run
 build/libtarget.a: $(objects)
 	$(AR) rcs $@ $^
 
-build/target: build/main.o build/libtarget.a deps
+build/profiles.bin: ../../tracks/hotset/profiles.bin | build
+	cp $< $@
+
+build/target: build/main.o build/libtarget.a build/profiles.bin deps
 	hipcc $(ARCH) build/main.o build/libtarget.a $(kernels) ../runtime/build/libhy4_runtime.a ../core/build/libhy4_tier.a \
 	    -lgomp -l:libjansson.so.4 -pthread -o $@
 

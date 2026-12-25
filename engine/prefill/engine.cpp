@@ -298,6 +298,7 @@ Engine::Engine(Weights w, Context& session, int b, int first, int end, Policy mo
     p = std::make_unique<Impl>(w,session,b,first,end,mode,audit,stats);
 }
 Engine::~Engine() = default;
+void Engine::rebind(const Model& model) { p->dispatch.rebind(model); }
 vector<float> Engine::append(const vector<int>& ids, const float* in, float* out, int n, bool sweep, LastRow* last) {
     DeviceGuard guard;
     return p->append(ids,in,out,n,sweep,last);

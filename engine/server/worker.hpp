@@ -1,6 +1,7 @@
 #pragma once
 #include "../target/decode.hpp"
 #include "../target/image.hpp"
+#include "../core/expert_morph.hpp"
 #include <istream>
 #include <ostream>
 #include <sstream>
@@ -10,12 +11,41 @@ namespace hy4::server {
 // Private lock-step protocol over pipes. Each response is at most one
 // completed prefill/verify block ahead. No model or socket reader thread.
 template<class Backend, class Generate>
-void serve(Backend& target, int capacity, Generate generate, std::istream& in, std::ostream& out) {
+void serve(Backend& target, int capacity, Generate generate, std::istream& in, std::ostream& out,
+           std::function<MorphResult(const std::string&)> morph = {}) {
     std::vector<int> tip;
+    uint64_t epoch = 0;
     std::string line;
     out << "ready " << capacity << std::endl;
     while (std::getline(in,line)) {
         std::istringstream req(line);
+        // Only the top-level loop can take this command, never a block ACK.
+        // An owner change can alter FP32 merge order: retire KV even if a
+        // recoverable copy fault later rolls the profile back.
+        if (line.rfind("profile ",0) == 0) {
+            std::string command, name, expected;
+            req >> command >> name >> expected;
+            if (!morph || !req || !(req >> std::ws).eof() || expected != std::to_string(epoch))
+                throw std::invalid_argument("bad profile request or stale epoch");
+            profile_index(name);
+            target.rewind(0);
+            tip.clear();
+            MorphResult result;
+            try {
+                result = morph(name);
+            } catch (const ProfileFatal&) {
+                throw;
+            } catch (const std::exception&) {
+                out << "profile-error " << name << ' ' << epoch << std::endl;
+                continue;
+            }
+            // Never turn a post-commit protocol or output failure into rollback.
+            if (result.epoch != epoch+1) throw ProfileFatal();
+            epoch = result.epoch;
+            out << "profile " << name << ' ' << epoch << ' '
+                << result.swaps[0] << ' ' << result.swaps[1] << std::endl;
+            continue;
+        }
         int count = 0, reuse = 0, id;
         target::Image image;
         bool visual = line.rfind("image ",0) == 0;

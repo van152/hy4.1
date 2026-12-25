@@ -20,7 +20,10 @@ build:
 build/%.o: %.cpp | build
 	$(CXX) $(CPU) -c $< -o $@
 
-build/prefill: $(OBJECTS) deps
+build/profiles.bin: ../../tracks/hotset/profiles.bin | build
+	cp $< $@
+
+build/prefill: $(OBJECTS) build/profiles.bin deps
 	hipcc $(ARCH) $(OBJECTS) ../target/build/libtarget.a $(KERNELS) ../runtime/build/libhy4_runtime.a ../core/build/libhy4_tier.a \
 	    -lgomp -l:libjansson.so.4 -pthread -o $@
 

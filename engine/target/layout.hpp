@@ -4,6 +4,7 @@
 #include "../runtime/cache.hpp"
 #include <algorithm>
 #include <cstdlib>
+#include <filesystem>
 #include <sstream>
 
 namespace hy4::target {
@@ -67,7 +68,7 @@ struct Layout {
             size_t extra = 768*MiB+(d && !b.omit_draft ? 40*MiB : 0);
             size_t fees = baseline[d]+fixed[d]+kv+extra+workspace[d]+512*MiB;
             if (fees > total[d]) throw std::runtime_error("B25 S+ fixed cost exceeds VRAM");
-            b.slot_cap[d] = std::min((total[d]-fees)/expert_bytes,b.base_slots[d]);
+            b.slot_cap[d] = std::min({b.slot_cap[d],(total[d]-fees)/expert_bytes,b.base_slots[d]});
             // Decode-width target tiles only. Each device uses <64 MiB for
             // queues, MoE, selected IDs and projections beyond cache().
             size_t actual = limit.cache(d ? split_layer : 0,d ? runtime::layers : split_layer);
@@ -97,7 +98,7 @@ struct Layout {
         b.gpu_reserve[1] = std::max(b.gpu_reserve[1],384*MiB+chunk*224*KiB);
         // Split (do not enlarge or discount) the existing 4 GiB envelope.
         // The loader charges both fields against its cap and live headroom.
-        b.host_reserve = (server ? 2 : 4)*GiB+(chunk ? 128*MiB+chunk*320*KiB : 0);
+        b.host_reserve = std::max(b.host_reserve,(server ? 2 : 4)*GiB+(chunk ? 128*MiB+chunk*320*KiB : 0));
         b.kv_credit = 0;
         if (format == KVFormat::q8_0_v1) {
             // Available only to the marginal allocator; fixed maps cannot grow.
@@ -111,6 +112,10 @@ inline const char* name(KVFormat f) {
     return f == KVFormat::fp32 ? "fp32" : f == KVFormat::bf16 ? "bf16" : "q8_0";
 }
 
+// Named orders create many more discontiguous loader slices. Exchange one
+// ring credit for that metadata, without changing the resident slot budget.
+inline unsigned target_ring(const Budget& b) { return b.expert_profile.empty() ? 8 : 7; }
+
 inline KVFormat kv_format(int n) {
     auto arg = std::getenv("HY4_KV");
     if (!arg) return n <= 4096 ? KVFormat::fp32 : KVFormat::bf16;
@@ -119,16 +124,43 @@ inline KVFormat kv_format(int n) {
     throw std::invalid_argument("HY4_KV: fp32 | bf16 | q8_0");
 }
 
-inline void expert_policy(Budget& b) {
+// Strip an optional switch without changing the positional mode/ID grammar.
+inline const char* profile_option(int& argc, char** argv) {
+    const char* selected = nullptr;
+    int n = 1;
+    for (int i = 1; i < argc; ++i) {
+        std::string_view arg(argv[i]);
+        if (arg == "--profile" || arg.substr(0,10) == "--profile=") {
+            if (selected) throw std::invalid_argument("duplicate --profile");
+            if (arg == "--profile" && ++i == argc) throw std::invalid_argument("missing --profile");
+            selected = arg == "--profile" ? argv[i] : argv[i]+10;
+            profile_index(selected);
+        } else argv[n++] = argv[i];
+    }
+    argc = n;
+    argv[n] = nullptr;
+    return selected;
+}
+
+inline void expert_policy(Budget& b, const char* selected = nullptr) {
+    if (!selected) selected = std::getenv("HY4_EXPERT_PROFILE");
+    if (selected) {
+        profile_index(selected);
+        b.expert_profile = selected;
+        if (auto path = std::getenv("HY4_PROFILE_FILE")) b.profile_file = path;
+        else b.profile_file = (std::filesystem::read_symlink("/proc/self/exe").parent_path()/
+                               "profiles.bin").string();
+    }
     if (auto path = std::getenv("HY4_EXPERT_MAP")) b.expert_map = path;
     if (auto path = std::getenv("HY4_EXPERT_ORDER")) b.expert_order = path;
+    check_policy(b);
     if (auto arg = std::getenv("HY4_BASE_SLOTS")) {
         std::istringstream in(arg);
         char comma;
         auto& s = b.base_slots;
-        if (b.expert_order.empty() || !(in >> s[0] >> comma >> s[1]) || comma != ',' ||
+        if ((b.expert_order.empty() && b.expert_profile.empty()) || !(in >> s[0] >> comma >> s[1]) || comma != ',' ||
             !(in >> std::ws).eof() || s[0] > moe_layers*experts || s[1] > moe_layers*experts-s[0])
-            throw std::invalid_argument("HY4_BASE_SLOTS requires a hot order and GPU0,VII caps");
+            throw std::invalid_argument("HY4_BASE_SLOTS requires an order/profile and GPU0,VII caps");
     }
     if (auto arg = std::getenv("HY4_REINVEST")) {
         if (std::string(arg) != "0" && std::string(arg) != "1")

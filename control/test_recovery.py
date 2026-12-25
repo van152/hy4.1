@@ -140,7 +140,7 @@ taskset() { [[ $1 == -c && $2 == 0-8,12-20 ]] || exit 99; shift 2; "$@"; }
 """)
         put("mock/rocm102/bin/python3", """#!/usr/bin/env bash
 set -eu
-[[ $1 == */cache/gpu_lock.py && $2 == --owner && $3 == L23-l18-merge-and-packaging ]]
+[[ $1 == */cache/gpu_lock.py && $2 == --owner && $3 == L26-unify-l21-domain-profiles ]]
 [[ $4 == -- && $5 == timeout && $6 == 30s ]]
 echo lock
 shift 6
@@ -150,7 +150,10 @@ exec "$@"
         if not bash:
             bash = Path(shutil.which("git")).parents[1] / "bin/bash.exe" if os.name == "nt" else "bash"
         def invoke(app, *args, status=0, **extra):
-            env = dict(os.environ, PYTHON="mock-python", HY4_SAFE_CORES="9", **extra)
+            env = dict(os.environ, PYTHON="mock-python", HY4_SAFE_CORES="9")
+            for key in ("HY4_EXPERT_PROFILE", "HY4_EXPERT_MAP", "HY4_EXPERT_ORDER", "HY4_RANKS"):
+                env.pop(key, None)
+            env.update(extra)
             p = subprocess.run([bash, "bin/hy4-" + app, *args], cwd=root, env=env,
                                capture_output=True, text=True, timeout=15)
             self.assertEqual(p.returncode, status, p.stderr)
@@ -158,6 +161,12 @@ exec "$@"
         invoke("engine", "model dir", "check", "1", "120120", status=2)
         invoke("server", "--port", "65536", status=2)
         invoke("server", "--model", "model dir", status=78)
+        invoke("server", "--profile", "unknown", status=2)
+        invoke("server", "--allow-profile-morph", status=2)
+        invoke("server", "--profile=code", "--profile", "zh", status=2)
+        for policy in ("HY4_EXPERT_MAP", "HY4_EXPERT_ORDER", "HY4_RANKS"):
+            invoke("engine", "--profile", "zh", "model dir", "serve", "128",
+                   status=2, **{policy: "conflict"})
         put("engine/target/build/target", "#!/usr/bin/env bash\nexit 99\n")
         put("engine/target/build/safe", """#!/usr/bin/env bash
 printf '%s\\n' "$@"
@@ -171,6 +180,13 @@ printf '%s\\n' "$@"
         self.assertEqual(b[:7], ["idle", "lock", "idle", "mock-python", "-m", "engine.server", "--model"])
         self.assertTrue(b[7].endswith("/model dir"))
         self.assertEqual(b[8:], ["--target", a[3], "--port", "8080", "--capacity", "4096"])
+        self.assertEqual(invoke("engine", "--profile=code_zh", *a[4:], HY4_EXPERT_PROFILE="en"),
+                         a[:4] + ["--profile", "code_zh"] + a[4:])
+        self.assertEqual(invoke("server", "--profile", "code", "--model", "model dir"),
+                         b + ["--profile", "code"])
+        self.assertEqual(invoke("server", "--model", "model dir", "--allow-profile-morph",
+                                HY4_EXPERT_PROFILE="zh"),
+                         b + ["--profile", "zh", "--allow-profile-morph"])
 
     def test_smoke_launcher(self):
         # Feed the actual SSH function a fake locked command. No sysfs reads:

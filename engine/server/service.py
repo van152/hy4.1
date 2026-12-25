@@ -6,6 +6,7 @@ import uuid
 
 import h11
 
+from .backend import PROFILES
 from .messages import Messages, parse_messages
 from .vision import prepare
 from .codec import EOS, Invalid, loads, parse, require
@@ -185,7 +186,8 @@ async def complete(http, worker, codec, model, chat, prompt, reuse):
 
 
 class Service:
-    def __init__(self, worker, codec, model="Hy4.1-flash-INT4", tower=None):
+    def __init__(self, worker, codec, model="Hy4.1-flash-INT4", tower=None, *, allow_profile_morph=False):
+        self.allow_profile_morph = allow_profile_morph
         self.tower = tower
         self.worker, self.codec, self.model = worker, codec, model
         self.active = False
@@ -201,7 +203,8 @@ class Service:
         if request.method == b"GET" and path in (b"/health/live", b"/health/ready"):
             ok = path == b"/health/live" or (self.worker.ready and not self.active)
             return await http.reply(200 if ok else 503, {"ok": ok})
-        if path not in (b"/v1/chat/completions", b"/v1/messages") or request.method != b"POST":
+        morph = self.allow_profile_morph and path == b"/v1/expert-profile"
+        if request.method != b"POST" or not (morph or path in (b"/v1/chat/completions", b"/v1/messages")):
             return await http.reply(404, error(404, "Unknown endpoint"))
         if self.active:
             return await http.reply(429, error(429, "One active sequence; retry later"))
@@ -214,8 +217,24 @@ class Service:
         require(not session or len(session) <= 128, "Session key too long")
         self.active = True
         try:
+            data = loads(body.decode("utf-8"))
+            if morph:
+                require(b"content-type" in headers and b"origin" not in headers,
+                        "Local JSON client required")
+                require(isinstance(data, dict) and data.keys() <= {"profile", "expected_epoch"}
+                        and data.get("profile") in PROFILES, "Expected a known profile")
+                require(getattr(self.worker, "profile", None), "Start with --profile first")
+                expected = data.get("expected_epoch", self.worker.epoch)
+                require(type(expected) is int and expected >= 0, "Invalid expected_epoch")
+                if expected != self.worker.epoch:
+                    return await http.reply(409, error(409, "Stale profile epoch"))
+                await http.probe()
+                if data["profile"] != self.worker.profile:
+                    self.domain = None
+                result = await self.worker.morph(data["profile"])
+                return await http.reply(200, result)
             adapter = parse_messages if http.messages else parse
-            chat = await asyncio.to_thread(adapter, loads(body.decode("utf-8")), self.model)
+            chat = await asyncio.to_thread(adapter, data, self.model)
             if chat.image is not None and not getattr(self.worker, "vision", False):
                 raise RuntimeError("Vision worker unavailable")
             def cancelled():
@@ -226,7 +245,9 @@ class Service:
             await http.probe()
             # Never match by pad IDs. Both sides retire image turns; no
             # image KV is reusable even by the same session.
-            domain = (session, chat.effort, path) if session and chat.image is None else None
+            domain = None
+            if session and chat.image is None:
+                domain = (session, chat.effort, path, getattr(self.worker, "epoch", 0))
             reuse = domain is not None and domain == self.domain
             # A native "done" is not yet a delivered assistant response.
             # A failed final parse or write must leave the next turn cold.

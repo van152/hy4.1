@@ -60,7 +60,7 @@ Catalog::Catalog(const std::string&) {
     }
 }
 struct Model::Impl {};
-Model::Model(const Catalog&,Budget) {}
+Model::Model(const Catalog&,Budget) : profiled_(false) {}
 Model::~Model() = default;
 const Placement& Model::placement() const {
     static Placement placement;
@@ -213,6 +213,17 @@ void exercise() {
         hipSetDevice(0);
     }
     static Expert weight{};
+    std::vector<ExpertView> expected(layers*experts);
+    expected.back() = {weight.gu,weight.gu_scale,weight.down,weight.down_scale};
+    auto device = expected;
+    verify_views(device.data(),expected);
+    device.back().down_scale = nullptr;
+    try {
+        verify_views(device.data(),expected);
+        throw std::logic_error("accepted damaged expert table");
+    } catch (const std::runtime_error& e) {
+        require(std::string(e.what()) == "expert view readback mismatch","wrong table error");
+    }
     bool overlap = false;
     Routing routing({c,m},[](int l,int e) {
         return Resident{owner(l,e),{weight.gu,weight.gu_scale,weight.down,weight.down_scale}};

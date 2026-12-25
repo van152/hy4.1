@@ -5,16 +5,22 @@ source "$root/control/launch.sh"
 case ${1:-} in
     -h|--help)
         cat <<'HELP'
-Usage: hy4-engine MODEL {decode|spec|check|check8|audit} N ID...
+Usage: hy4-engine [--profile NAME] MODEL {decode|spec|check|check8|audit} N ID...
        hy4-engine MODEL {speed|bench} BLOCKS
        hy4-engine MODEL parity EXISTING_TRACE_DIR
        hy4-engine MODEL serve CAPACITY     (private worker; HTTP uses hy4-server)
+Optional leading --profile global|code|math|zh|en|chat|code_zh applies to all modes.
 Prebuilt oak smoke only: 9 safe cores, shared GPU lock, 30s including load.
 HY4_GREEDY=host|check|device   HY4_OVERLAP=0|1   HY4_TOPOLOGY=A0|B25
 HELP
         exit 0 ;;
     --version) exec git -C "$root" rev-parse HEAD ;;
 esac
+case ${1:-} in
+    --profile) select_profile "${2:-}"; shift 2 ;;
+    --profile=*) select_profile "${1#*=}"; shift ;;
+esac
+validate_profile
 (( $# >= 3 )) || usage_error 'expected MODEL MODE COUNT ...'
 case $2 in
     parity) [[ $# == 3 && -d $3 && -w $3 ]] || usage_error 'expected writable trace directory' ;;
@@ -29,4 +35,4 @@ case $2 in
         done ;;
     *) usage_error 'unknown mode' ;;
 esac
-launch "$1" "$root/engine/target/build/target" "$@"
+launch "$1" "$root/engine/target/build/target" "${profile_args[@]}" "$@"
