@@ -2,7 +2,9 @@
 #include "engram.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
+#include <cstdlib>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -118,9 +120,21 @@ void cache_check() {
     std::cout << "cache PASS " << cases << " cases x 42 layers, full reject + verify + abort" << std::endl;
 }
 
-void plans(const Catalog& cat) {
+int requested_ctx() {
+    const char* s = std::getenv("MAX_CTX");
+    if (!s) return 0;
+    int ctx = 0;
+    auto end = s+std::strlen(s);
+    auto parsed = std::from_chars(s,end,ctx);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || ctx < 1 || ctx > 1048576)
+        throw std::invalid_argument("MAX_CTX must be an integer in [1,1048576]");
+    return ctx;
+}
+
+void plans(const Catalog& cat, int requested) {
     std::cout << "RAM available " << available_ram()/MiB << " MiB\n";
-    for (auto ctx : {4096,32768,131072}) {
+    auto sizes = requested ? std::vector<int>{requested} : std::vector<int>{4096,32768,131072};
+    for (auto ctx : sizes) {
         auto bytes = cache_bytes(ctx);
         auto b = RuntimeBudget{ctx}.loader();
         auto p = plan_placement(cat,b);
@@ -348,8 +362,9 @@ void dfly_measure(const Catalog& cat) {
     }
 }
 
-void live_load(const Catalog& cat) {
-    RuntimeBudget b{131072};
+void live_load(const Catalog& cat, int requested) {
+    RuntimeBudget b{requested ? requested : 131072};
+    std::cout << "load max_ctx " << b.max_ctx << " cache " << cache_bytes(b.max_ctx).total() << std::endl;
     auto t = Clock::now();
     Model m(cat,b.loader());
     auto p = m.placement();
@@ -384,10 +399,10 @@ int main(int argc, char** argv) try {
     std::string mode = argv[1];
     HY4_HIP(hipSetDevice(0));
     Catalog c(argv[2]);
-    if (mode == "plan") plans(c);
+    if (mode == "plan") plans(c,requested_ctx());
     else if (mode == "dfly") dfly_measure(c);
     else if (mode == "engram") engram_measure(c);
-    else if (mode == "load") live_load(c);
+    else if (mode == "load") live_load(c,requested_ctx());
     else throw std::invalid_argument("mode");
     return 0;
 } catch (const std::exception& e) {

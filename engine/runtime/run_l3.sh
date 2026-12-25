@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # From the oak-direct NVMe lane. CPU-only reference runs outside the GPU lock.
+# MAX_CTX=32768 overrides the plan sweep or load's default of 131072.
+# Run engram and dfly before reference to produce the local comparison data.
 set -euo pipefail
 cd "$(dirname "$0")"
 q=/mnt/z/aiproject/qwen4-infra2
