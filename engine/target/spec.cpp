@@ -12,10 +12,28 @@ int best(const float* row) {
     return int(p-row);
 }
 
-// Ratio of unique host panel bytes per verified row to the L4 K1 mean.
+// Ratio of unique host panel bytes per committed row to the L4 K1 mean.
 // Count rejected work too. Do not use the current round's future routes.
 struct Policy {
     double pressure = 1;
+    int window = 4, misses = 0, cooldown = 0;
+    bool try_draft() {
+        if (!cooldown) return true;
+        --cooldown;
+        return false;
+    }
+    void feedback(const Round& r) {
+        observe(r.stats,r.committed);
+        if (!r.drafted) return;
+        int k = int(r.predictions.size());
+        if (k == 1) return; // confidence-censored: no observed rejection
+        window = r.committed == k ? std::min(max_batch,k+2) : r.committed+1;
+        if (r.committed > 1) misses = 0;
+        else if (++misses == 2) {
+            cooldown = 4;
+            misses = 0;
+        }
+    }
     void observe(const StepStats& stats, int rows) {
         constexpr double base = (11470./24)*sizeof(Expert);
         pressure = .5*pressure + .5*(stats.cold_jobs*sizeof(Expert)/(rows*base));
@@ -23,12 +41,13 @@ struct Policy {
     int width(const runtime::Proposal& p, int cap, bool adaptive) const {
         // Confidence is an uncalibrated score, not a survival probability.
         // Demand more evidence for expensive cold tails and distant slots.
+        if (adaptive) cap = std::min(cap,window);
         int k = 1;
         for (; k < cap; ++k) {
             int id = p.ids[k-1];
             if (id < 0 || id >= vocab || id == eos || id == 120002 ||
                 id == 120120 || id == 120124) break;
-            double floor = std::clamp(.45+.23*pressure+.02*(k-1),.50,.88);
+            double floor = std::clamp(.52+.18*pressure+.02*(k-1),.55,.90);
             if (adaptive && !(p.confidence[k-1] >= floor)) break;
         }
         return k;
@@ -76,7 +95,7 @@ Generation generate(Target& target, const vector<int>& prompt, int count,
         r.pressure = policy.pressure;
         int cap = std::min(max_batch,count-int(output.size()));
         vector<int> inputs{r.anchor};
-        if (draft && cap > 1) {
+        if (draft && cap > 1 && (!adaptive || policy.try_draft())) {
             r.drafted = true;
             r.draft = draft->propose(r.anchor,prefix(target.capture()),queue->s,&r.readback_us);
             int k = policy.width(r.draft,cap,adaptive);
@@ -101,7 +120,7 @@ Generation generate(Target& target, const vector<int>& prompt, int count,
         if (r.committed < int(inputs.size())) target.rewind(r.position+r.committed);
         if (target.length() != int(prompt.size()+output.size()-1))
             throw std::logic_error("broken speculative prefix");
-        policy.observe(r.stats,int(inputs.size()));
+        policy.feedback(r);
         r.wall_us = elapsed(begin);
     }
     result.decode_us = elapsed(started);
