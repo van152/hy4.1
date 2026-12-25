@@ -199,7 +199,10 @@ int main(int argc, char** argv) try {
     Catalog catalog(argv[1]);
     Monitor monitor;
     auto start = Clock::now();
-    Model model(catalog);
+    Budget budget;
+    budget.omit_vision = true;
+    budget.omit_draft = true;
+    Model model(catalog,budget);
     auto& p = model.placement();
     cout << R"({"load_s":)" << elapsed(start)/1e6 << R"(,"experts":[)" << p.gpu_experts[0]
          << ',' << p.gpu_experts[1] << ',' << experts-p.gpu_experts[0]-p.gpu_experts[1]

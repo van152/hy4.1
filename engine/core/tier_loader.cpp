@@ -30,10 +30,16 @@ void check_ram(size_t need, size_t reserve) {
                                  std::to_string(reserve/MiB) + " MiB reserve");
 }
 
+bool excluded(const std::string& name, const Budget& budget) {
+    return (budget.omit_vision && name.rfind("vit.",0) == 0) ||
+           (budget.omit_draft && name.rfind("model.dfly_layers.",0) == 0);
+}
+
 Placement plan(const Catalog& catalog, const Budget& budget) {
     size_t hot = 0, moe = 0;
     Placement p;
     for (auto& [name, t] : catalog.tensors()) {
+        if (excluded(name,budget)) continue;
         switch (t.kind) {
         case Kind::hot: hot += t.bytes; break;
         case Kind::expert: moe += t.bytes; break;
@@ -212,7 +218,7 @@ struct Model::Impl {
         if (budget.readers == 0 || budget.readers > 32) throw std::invalid_argument("reader count");
         layout = plan(catalog, budget);
         for (const auto& [name, t] : catalog.tensors()) {
-            if (t.kind == Kind::engram) continue;
+            if (t.kind == Kind::engram || excluded(name,budget)) continue;
             auto& e = entries.emplace(name, Entry{t,{}}).first->second;
             auto add = [&](int d, size_t offset, size_t bytes) {
                 if (!bytes) return;

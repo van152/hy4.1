@@ -103,6 +103,8 @@ struct Budget {
     std::array<size_t, 2> gpu_reserve{768 * MiB, 768 * MiB};
     size_t host_reserve = 2 * GiB;
     unsigned readers = 8;
+    bool omit_vision = false;
+    bool omit_draft = false;
 };
 
 struct Placement {
