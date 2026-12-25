@@ -22,10 +22,7 @@ struct Slot {
     Event uploaded, consumed;
 
     void copy(const Packet& p, const ExpertView* table, Stream dma, bool reuse) {
-        if (reuse) {
-            uploaded.finish();  // CPU may now repack this host slot
-            consumed.wait(dma); // but DMA may not overwrite the device yet
-        }
+        if (reuse) uploaded.finish(); // CPU may repack while the GPU is still computing
         for (int j = 0; j < p.count; ++j) {
             auto src = table[p.ids[j]];
             auto dst = stage.data()+j*sizeof(Expert);
@@ -34,6 +31,9 @@ struct Slot {
             std::memcpy(dst+offsetof(Expert,down),src.down,sizeof(Expert::down));
             std::memcpy(dst+offsetof(Expert,down_scale),src.down_scale,sizeof(Expert::down_scale));
         }
+        // A queued DMA wait alone would let the host re-record a pending
+        // consumed event. Retire this slot only; the other can keep running.
+        if (reuse) consumed.finish();
         HY4_HIP(hipMemcpyAsync(weights.p,stage.data(),p.count*sizeof(Expert),hipMemcpyHostToDevice,dma));
         uploaded.record(dma);
     }

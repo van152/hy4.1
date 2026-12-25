@@ -1,9 +1,9 @@
 """Run in the L9 worktree with L0's .small Python. GPU calls always go via run.sh.
 
 python bench.py trace  # offline; compile check.cpp first with make check
-python bench.py parity
+python bench.py parity --exact  # require bitwise equality, not just L4 tolerances
 python bench.py sweep
-python bench.py prefill --ids prompt.txt --batch 512
+python bench.py prefill --length 512 --batch 512  # or --ids prompt.txt
 python bench.py needle --length 4096 --batch 511 --segment 4 --audit --word blue --control-word green
 """
 import argparse
@@ -78,20 +78,28 @@ def make_prompt(tok, n, word, depth):
     return ids, answer[0]
 
 
-def compare(work, fixture):
+def compare(work, fixture, exact=False):
     sys.path.insert(0, str(HERE.parent / "target"))
     from compare import metrics
     expected = fixture["logits"]
     baseline = (work / "cpu.f32").read_bytes()
+    mismatched = []
     for key in ("cpu", "ragged", "split", "stream"):
         got = np.fromfile(work / (key + ".f32"), dtype="<f4").reshape(expected.shape)
         stat = metrics(got, expected, True)
-        emit(parity=key, bit_exact=got.tobytes() == expected.tobytes(), **stat)
+        identical = got.tobytes() == expected.tobytes()
+        if not identical:
+            mismatched.append(key)
+        emit(parity=key, bit_exact=identical, **stat)
         if key == "ragged" and got.tobytes() != baseline:
             raise ValueError("fixed-placement 3+2 does not reproduce 5-row logits bit for bit")
         if (stat["max_abs"] > .01 or stat["rel_l2"] > 5e-4 or
                 min(stat["top1"], stat["top5_set"]) != len(expected)):
             raise ValueError(key + " failed L4's L0 gate")
+    emit(l4_tolerance_pass=True, ragged_bit_exact=True, l0_bit_exact=not mismatched,
+         differs_from_l0=mismatched)
+    if exact and mismatched:
+        raise ValueError("not bit-exact against L0: " + ", ".join(mismatched))
 
 
 def launch(args, work, mode, batch, lo, hi):
@@ -118,7 +126,7 @@ def execute(args, work, ids, answer, tok, fixture):
          needle_position=ids.index(answer) if answer is not None else None)
     if mode == "parity":
         launch(args, work, mode, batch, 0, 42)
-        return compare(work, fixture)
+        return compare(work, fixture, args.exact)
     if mode == "sweep":
         data = launch(args, work, mode, batch, 0, 2)
         grid = [x for x in data if "B" in x]
@@ -153,7 +161,8 @@ def execute(args, work, ids, answer, tok, fixture):
     if y.shape != (120832,) or not np.isfinite(y).all() or int(y.argmax()) != runs[-1]["first_token"]:
         raise ValueError("inconsistent final prediction")
     sec = total("wall_us")/1e6
-    result = dict(segments=len(runs), process_wall_s=process_s, active_s=sec,
+    result = dict(mode=args.mode, policy=args.policy, tokens=n, batch=batch, audit=args.audit,
+                  segments=len(runs), process_wall_s=process_s, active_s=sec,
                   vram_peak_bytes=np.max([x["vram_peak_bytes"] for x in peaks], axis=0).tolist(),
                   maxrss_KiB=max(x["maxrss_KiB"] for x in peaks),
                   min_available_bytes=min(x["min_available_bytes"] for x in peaks),
@@ -161,7 +170,9 @@ def execute(args, work, ids, answer, tok, fixture):
                   streamed=total("streamed"), cold=total("cold"),
                   checked_dsa=total("checked_dsa"), checked_swa=total("checked_swa"),
                   first_token=int(y.argmax()), logits_sha256=hashlib.sha256(y.tobytes()).hexdigest())
-    if len(runs) == 1:
+    if args.audit:
+        result.update(audit_active_tok_s=n/sec, max_mla_abs=max(x["max_mla_abs"] for x in runs))
+    elif len(runs) == 1:
         result.update(warm_ttft_s=sec, prefill_tok_s=n/sec)
     else:
         result.update(segmented_active_tok_s=n/sec, segmented_process_tok_s=n/process_s)
@@ -178,19 +189,28 @@ def main():
     parser.add_argument("--model", type=Path, default=MODEL)
     parser.add_argument("--gold", type=Path, default=GOLD)
     parser.add_argument("--ids", type=Path, help="whitespace-separated unpadded text IDs")
-    parser.add_argument("--length", type=int, default=4096)
+    parser.add_argument("--length", type=int, help="generate a deterministic tokenized prompt")
     parser.add_argument("--batch", type=int, default=1024)
     parser.add_argument("--segment", type=int, help="layers per independently locked interval")
     parser.add_argument("--policy", choices=["split", "cpu", "stream"], default="split")
     parser.add_argument("--audit", action="store_true")
+    parser.add_argument("--exact", action="store_true", help="fail parity on any L0 byte mismatch")
     parser.add_argument("--word", default="blue")
     parser.add_argument("--control-word", help="repeat with only the answer token changed")
     parser.add_argument("--depth", type=float, default=.2)
     args = parser.parse_args()
+    if args.exact and args.mode != "parity":
+        parser.error("--exact requires parity")
+    if args.audit and args.mode not in ("prefill", "needle"):
+        parser.error("--audit requires prefill or needle")
     if args.mode == "trace":
         return trace(HERE / "build" / ("check.exe" if sys.platform == "win32" else "check"))
     if args.control_word and args.mode != "needle":
         parser.error("--control-word requires needle")
+    if args.ids and (args.mode != "prefill" or args.length is not None):
+        parser.error("--ids requires prefill and cannot be combined with --length")
+    if args.length is None:
+        args.length = 4096 if args.mode=="needle" else 512
     if args.segment is None:
         args.segment = 4 if args.mode == "needle" else 42
     if not (1 <= args.batch <= 1024 and 1 <= args.segment <= 42 and 1 <= args.length <= 32768):
@@ -203,9 +223,7 @@ def main():
             if hashlib.sha256(fixture[key].tobytes()).hexdigest() != spec["sha256"][key]:
                 raise ValueError("wrong L0 golden: " + key)
         ids = fixture["ids"].tolist()
-    elif args.mode == "prefill":
-        if not args.ids:
-            parser.error("--ids required")
+    elif args.ids:
         ids = [int(x) for x in args.ids.read_text().split()]
     else:
         from tokenizers import Tokenizer
@@ -213,7 +231,9 @@ def main():
         n = 1024 if args.mode == "sweep" else args.length
         if args.mode == "needle" and n <= 2048:
             parser.error("needle requires >2048 tokens")
-        ids, answer = make_prompt(tok, n, args.word, args.depth)
+        ids, target = make_prompt(tok, n, args.word, args.depth)
+        if args.mode == "needle":
+            answer = target
     if args.control_word:
         alt, control = make_prompt(tok, n, args.control_word, args.depth)
         if answer == control or [i for i in range(n) if ids[i] != alt[i]] != [ids.index(answer)]:

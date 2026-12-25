@@ -123,22 +123,43 @@ void compare() {
         for (int j = 0; j < routes; ++j) ids[t*routes+j] = (j+(t<9?0:t))%n;
     for (auto& v : x) v = (int(rng()%201)-100)*.01f;
     for (auto& v : gains) v = (1+rng()%31)*.01f;
-    Schedule a(k,ids.data(),0,0,Policy::cpu);
-    MoE m{weights.get(),a.cpu.jobs.data(),x.data(),gains.data(),mid.data(),part.data(),out.data()};
-    cpu_grouped(m,a.offsets,a.mask.data(),k);
-    for (int t = 0; t < k; ++t) {
-        Plan p(1,ids.data()+t*routes);
-        cpu_moe(p,{weights.get(),p.jobs.data(),x.data()+t*dim,gains.data()+t*routes,
-                   mid.data(),part.data(),ref.data()+t*dim});
+    std::vector<ExpertView> views;
+    for (int i = 0; i < n; ++i) {
+        auto& w = weights[i];
+        views.push_back({w.gu,w.gu_scale,w.down,w.down_scale});
     }
-    double max_abs = 0;
-    for (size_t i = 0; i < ref.size(); ++i) {
-        double diff = std::abs(double(out[i])-ref[i]);
-        if (!(diff<=1e-6)) throw std::runtime_error("AVX2 mismatch");
-        max_abs = std::max(max_abs,diff);
-    }
-    if (std::all_of(out.begin(),out.end(),[](float x){return x==0;})) throw std::runtime_error("zero");
-    std::cout << "AVX2 checked=" << out.size() << " max_abs=" << max_abs << '\n';
+    auto verify = [&](int n0, int n1, Policy mode, const char* label) {
+        Schedule a(k,ids.data(),n0,n1,mode);
+        std::array<int,experts> slots;
+        slots.fill(-1);
+        for (auto& job : a.cpu.jobs) slots[job.expert] = job.expert;
+        // Real residual scratch is reused, not zeroed. Missing routes must
+        // never participate, even when every expert has moved to a GPU.
+        for (auto buf : {&mid,&part,&out}) std::fill(buf->begin(),buf->end(),NAN);
+        MoE m{nullptr,a.cpu.jobs.data(),x.data(),gains.data(),mid.data(),part.data(),
+              out.data(),nullptr,views.data()};
+        cpu_grouped(m,a.offsets,a.mask.data(),k);
+        for (int t = 0; t < k; ++t) {
+            Plan p(1,ids.data()+t*routes,slots.data());
+            cpu_moe(p,{weights.get(),p.jobs.data(),x.data()+t*dim,gains.data()+t*routes,
+                       mid.data(),part.data(),ref.data()+t*dim});
+        }
+        double max_abs = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            double diff = std::abs(double(out[i])-ref[i]);
+            if (!(diff<=1e-6)) throw std::runtime_error("AVX2 mismatch");
+            max_abs = std::max(max_abs,diff);
+        }
+        bool zero = std::all_of(out.begin(),out.end(),[](float x){return x==0;});
+        if (zero != (a.cpu.hits==0) || (mode==Policy::split && (!a.streamed || !a.cpu.hits)))
+            throw std::runtime_error("residual coverage");
+        std::cout << "AVX2 " << label << " hits=" << a.cpu.hits
+                  << " checked=" << out.size() << " max_abs=" << max_abs << '\n';
+    };
+    verify(0,0,Policy::cpu,"full");
+    verify(3,5,Policy::cpu,"resident");
+    verify(3,5,Policy::split,"split");
+    verify(3,5,Policy::stream,"empty");
 }
 } // namespace
 
