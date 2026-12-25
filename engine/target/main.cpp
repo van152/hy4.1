@@ -60,6 +60,11 @@ struct Measurement {
             cout << "}\n";
             return;
         }
+        cout << R"(,"engram_aio":{"rows":)" << p.aio.rows << R"(,"raw_pages":)" << p.aio.raw_pages
+             << R"(,"pages":)" << p.aio.pages << R"(,"reads":)" << p.aio.reads
+             << R"(,"submits":)" << p.aio.submits << R"(,"rounds":)" << p.aio_rounds
+             << R"(,"late_rounds":)" << p.aio_late_rounds
+             << R"(,"pending_after_l0":)" << p.aio_pending_after_l0 << '}';
         cout << R"(,"us":{)";
         double accounted = 0;
         for (int i = 0; i < Profile::count; ++i) {

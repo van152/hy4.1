@@ -1,11 +1,8 @@
-#include "engram.hpp"
+#include "engram_io.hpp"
 
 #include <algorithm>
-#include <condition_variable>
 #include <cstring>
-#include <future>
-#include <mutex>
-#include <thread>
+#include <stdexcept>
 
 namespace hy4::runtime {
 namespace {
@@ -25,64 +22,14 @@ int index_of(int layer) {
     return int(i-engram_layers.begin());
 }
 
-struct Worker {
-    EngramReader reader;
-    std::array<Lookup,block*heads> requests;
-    Rows result{};
-    std::mutex mu;
-    std::condition_variable cv;
-    bool stop = false, pending = false;
-    std::promise<void> completion;
-    std::shared_future<void> ready;
-    std::thread thread;
-
-    explicit Worker(const Catalog& c) : reader(c), thread([this]{ run(); }) {}
-    ~Worker() {
-        {
-            std::lock_guard<std::mutex> guard(mu);
-            stop = true;
-        }
-        cv.notify_one();
-        thread.join();
-    }
-
-    void submit() {
-        {
-            std::lock_guard<std::mutex> guard(mu);
-            completion = {};
-            ready = completion.get_future().share();
-            pending = true;
-        }
-        cv.notify_one();
-    }
-
-    void run() {
-        for (;;) {
-            std::unique_lock<std::mutex> lock(mu);
-            cv.wait(lock,[&]{ return pending || stop; });
-            if (stop) return;
-            pending = false;
-            auto signal = std::move(completion);
-            lock.unlock();
-            try {
-                for (int i = 0; i < result.n;) {
-                    if (!(result.live & (1u<<i))) { ++i; continue; }
-                    int first = i++;
-                    while (i < result.n && (result.live & (1u<<i)) &&
-                           (i-first)*heads < EngramReader::max_batch) ++i;
-                    reader.gather(requests.data()+first*heads,result.data.data()+first*heads,
-                                  (i-first)*heads);
-                }
-                signal.set_value();
-            } catch (...) { signal.set_exception(std::current_exception()); }
-        }
-    }
-};
-
 }  // namespace
 
 struct Engram::Impl {
-    std::array<std::unique_ptr<Worker>,4> workers;
+    explicit Impl(const Catalog& c) : reader(c) {}
+    EngramReader reader;
+    std::array<Rows,4> results{};
+    std::array<size_t,4> first{};
+    unsigned collected = 0;
     std::array<Table,4> tables;
     std::array<int,120818> map;
     uint64_t compress(int id) const {
@@ -91,7 +38,7 @@ struct Engram::Impl {
     }
 };
 
-Engram::Engram(const Catalog& c) : impl_(std::make_unique<Impl>()) {
+Engram::Engram(const Catalog& c) : impl_(std::make_unique<Impl>(c)) {
     auto& m = impl_->map;
     alignas(page) std::byte scratch[sizeof(m)+2*page];
     for (int i = 0; i < 4; ++i) {
@@ -102,7 +49,6 @@ Engram::Engram(const Catalog& c) : impl_(std::make_unique<Impl>()) {
         auto p = t.file->read(t.offset,t.bytes,scratch,sizeof scratch);
         if (!i) std::memcpy(m.data(),p,sizeof m);
         else if (std::memcmp(m.data(),p,sizeof m)) throw std::runtime_error("distinct maps");
-        impl_->workers[i] = std::make_unique<Worker>(c);
     }
     auto [lo,hi] = std::minmax_element(m.begin(),m.end());
     if (*lo < 0 || *hi != 92619 || m[pad] != 91804) throw std::runtime_error("wrong vocabulary");
@@ -122,32 +68,60 @@ std::array<Lookup,heads> Engram::hash(int layer, int token, History history) con
     return out;
 }
 
-void Engram::prefetch(History history, const int* ids, int n) {
+EngramReader::Stats Engram::prefetch(History history, const int* ids, int n) {
     if (!ids || n < 1 || n > block) throw std::invalid_argument("Engram batch");
     for (int i = 0; i < n; ++i) impl_->compress(ids[i]);
-    for (int l : engram_layers) {
-        auto& w = *impl_->workers[index_of(l)];
-        if (w.ready.valid()) w.ready.get();
-        auto h = history;
-        w.result = {l,n,0,{}};
-        for (int j = 0; j < n; ++j) {
-            int t = ids[j];
-            if (t != pad && t != 120120 && t != 120124) {
-                auto req = hash(l,t,h);
-                std::copy(req.begin(),req.end(),w.requests.begin()+j*heads);
-                w.result.live |= 1u<<j;
-            }
-            h.push(t);
-        }
-        w.submit();
+    std::array<Lookup,engram_layers.size()*block*heads> requests;
+    static_assert(requests.size() <= EngramReader::max_batch);
+    size_t count = 0;
+    unsigned live = 0;
+    for (int j = 0; j < n; ++j) {
+        int t = ids[j];
+        if (t != pad && t != 120120 && t != 120124) live |= 1u<<j;
     }
+    for (int layer : engram_layers) {
+        auto h = history;
+        for (int j = 0; j < n; ++j) {
+            if (live & (1u<<j)) {
+                auto token = hash(layer,ids[j],h);
+                std::copy(token.begin(),token.end(),requests.begin()+count);
+                count += heads;
+            }
+            h.push(ids[j]);
+        }
+    }
+    auto stats = impl_->reader.submit(requests.data(),count);
+    impl_->collected = 0;
+    for (size_t i = 0; i < engram_layers.size(); ++i) {
+        impl_->first[i] = i*(count/engram_layers.size());
+        auto& r = impl_->results[i];
+        r.layer = engram_layers[i];
+        r.n = n;
+        r.live = live;
+    }
+    return stats;
+}
+
+size_t Engram::poll_pending() {
+    return impl_->reader.poll_pending();
 }
 
 const Rows& Engram::rows(int layer) {
-    auto& w = *impl_->workers[index_of(layer)];
-    if (!w.ready.valid()) throw std::logic_error("prefetch first");
-    w.ready.get();
-    return w.result;
+    int i = index_of(layer);
+    auto& r = impl_->results[i];
+    if (!r.n) throw std::logic_error("prefetch first");
+    if (!(impl_->collected & (1u<<i))) {
+        size_t first = impl_->first[i];
+        for (int j = 0; j < r.n; ++j) {
+            auto dst = r.data.data()+j*heads;
+            if (r.live & (1u<<j)) {
+                impl_->reader.collect(first,dst,heads);
+                first += heads;
+            } else std::fill_n(dst,heads,Row{});
+        }
+        impl_->collected |= 1u<<i;
+    }
+    return r;
 }
 
 }  // namespace hy4::runtime

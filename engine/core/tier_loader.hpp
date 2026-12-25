@@ -80,8 +80,16 @@ class EngramReader {
 public:
     explicit EngramReader(const Catalog&);
     ~EngramReader();
-    // Linux direct AIO; one reader per concurrent caller. Output in request order.
-    static constexpr size_t max_batch = 64;
+    // One caller, one outstanding round. submit() drains a discarded round
+    // before reusing its buffers. collect() waits only for the requested
+    // slice in original order; repeated or out-of-order slices are valid.
+    static constexpr size_t max_batch = 4 * 8 * heads;
+    struct Stats {
+        size_t rows, raw_pages, pages, reads, submits;
+    };
+    Stats submit(const Lookup* requests, size_t count);
+    size_t poll_pending();  // reap available completions without waiting; return outstanding reads
+    void collect(size_t first, Row* output, size_t count);
     void gather(const Lookup* requests, Row* output, size_t count);
 
 private:
