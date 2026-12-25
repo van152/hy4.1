@@ -5,7 +5,7 @@ namespace hy4 {
 namespace {
 // E4M3FN (bias 7), not AMD FNUZ. Rebias directly to binary32.
 // Subnormals have no leading 1 and use exponent 1-bias, not 0-bias.
-__device__ inline float decode(unsigned code) {
+[[maybe_unused]] __device__ inline float decode(unsigned code) {
     unsigned mag = code & 127;
     float v = __uint_as_float((120u<<23) + (mag<<20));
     if (mag < 8) v = 2.f*v - 1.f/64.f;
@@ -52,8 +52,15 @@ __global__ void linear(Linear w, const float* __restrict__ x, float* y) {
     for (int g = 0; g < w.cols/128; ++g) {
         int i = g*32 + lane;
         unsigned packed = words[i];
+#if defined(__gfx1201__)
+        // gfx12 implements OCP E4M3 (not the older FNUZ encoding).
+        auto ab = __builtin_amdgcn_cvt_pk_f32_fp8(packed,false);
+        auto cd = __builtin_amdgcn_cvt_pk_f32_fp8(packed,true);
+        float a = ab[0], b = ab[1], c = cd[0], d = cd[1];
+#else
         float a = decode(packed), b = decode(packed>>8);
         float c = decode(packed>>16), d = decode(packed>>24);
+#endif
         float scale = bf(s[g]);
         #pragma unroll
         for (int t = 0; t < B; ++t) {
@@ -81,10 +88,17 @@ void fp8_tokens(const float* x, float* y, int tokens, hipStream_t stream) {
 void fp8_linear(Linear w, const float* x, float* y, int batch, hipStream_t stream) {
     if (w.rows <= 0 || w.cols <= 0 || w.rows%128 || w.cols%128)
         throw std::invalid_argument("128x128 FP8 blocks required");
-    if (batch == 8) linear<8><<<w.rows/8,256,0,stream>>>(w,x,y);
-    else if (batch > 0 && batch < 8) {
-        for (int t = 0; t < batch; ++t)
-            linear<1><<<w.rows/8,256,0,stream>>>(w,x+t*w.cols,y+t*w.rows);
-    } else throw std::invalid_argument("FP8 batch must be 1..8");
+    // Adaptive verifier widths must share the weight read just like K=8.
+    switch (batch) {
+        case 1: linear<1><<<w.rows/8,256,0,stream>>>(w,x,y); break;
+        case 2: linear<2><<<w.rows/8,256,0,stream>>>(w,x,y); break;
+        case 3: linear<3><<<w.rows/8,256,0,stream>>>(w,x,y); break;
+        case 4: linear<4><<<w.rows/8,256,0,stream>>>(w,x,y); break;
+        case 5: linear<5><<<w.rows/8,256,0,stream>>>(w,x,y); break;
+        case 6: linear<6><<<w.rows/8,256,0,stream>>>(w,x,y); break;
+        case 7: linear<7><<<w.rows/8,256,0,stream>>>(w,x,y); break;
+        case 8: linear<8><<<w.rows/8,256,0,stream>>>(w,x,y); break;
+        default: throw std::invalid_argument("FP8 batch must be 1..8");
+    }
 }
 } // namespace hy4

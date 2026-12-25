@@ -16,29 +16,42 @@ __device__ inline float2 cached(MLA p, int id, int i) {
 }
 
 // (q_nope W_K, q_rot). Leave the cache compressed throughout decode.
+template<int B>
 __global__ void absorb(MLA p) {
     int h = blockIdx.y, lane = threadIdx.x, col = blockIdx.x*64+lane;
-    auto q = p.query+h*256;
     auto w = p.kv_b+h*448*512;
-    float a = 0;
+    float a[B]{};
     #pragma unroll 8
-    for (int i = 0; i < 192; ++i) a = fmaf(bf(w[i*512+col]), q[i], a);
-    p.absorbed[h*576+col] = a;
-    if (!blockIdx.x) p.absorbed[h*576+512+lane] = q[192+lane];
+    for (int i = 0; i < 192; ++i) {
+        float weight = bf(w[i*512+col]);
+        #pragma unroll
+        for (int b = 0; b < B; ++b)
+            a[b] = fmaf(weight,p.query[(b*p.heads+h)*256+i],a[b]);
+    }
+    #pragma unroll
+    for (int b = 0; b < B; ++b) {
+        int head = b*p.heads+h;
+        p.absorbed[head*576+col] = a[b];
+        if (!blockIdx.x) p.absorbed[head*576+512+lane] = p.query[head*256+192+lane];
+    }
 }
 
 template<bool Sparse>
-__global__ void splits(MLA p, int count) {
+__global__ void splits(MLA p) {
     __shared__ int slot[tile];
     __shared__ float prob[tile];
-    int h = blockIdx.y, rank = blockIdx.x, t = threadIdx.x, lane = t%32;
+    int h = blockIdx.z*p.heads+blockIdx.y, rank = blockIdx.x, t = threadIdx.x, lane = t%32;
     auto out = p.parts + (h*gridDim.x+rank)*514;
     if (t < tile) {
         int i = rank*tile+t;
         if constexpr (Sparse) {
             int id = p.ids[i];
             slot[t] = id >= 0 && id < p.length ? id : -1;
-        } else slot[t] = i < count ? (p.length-count+i)%p.capacity : -1;
+        } else {
+            int length = p.position ? *p.position+1 : p.length-int(gridDim.z-1-blockIdx.z);
+            int count = min(length,p.window);
+            slot[t] = i < count ? (length-count+i)%p.capacity : -1;
+        }
     }
     __syncthreads();
     auto q = reinterpret_cast<const float2*>(p.absorbed+h*576);
@@ -84,7 +97,7 @@ __global__ void merge(MLA p, int n) {
     int h = blockIdx.x, t = threadIdx.x;
     auto parts = p.parts + h*n*514;
     if (t < 32) {
-        float sink = p.sink[h];
+        float sink = p.sink[h%p.heads];
         float origin = t < n ? parts[t*514+512] : -INFINITY;
         float peak = max32(fmaxf(sink,origin));
         float z = expf(origin-peak);
@@ -101,32 +114,57 @@ __global__ void merge(MLA p, int n) {
     reinterpret_cast<float2*>(p.context+h*512)[t] = make_float2(a,b);
 }
 
+template<int B>
 __global__ void expand_value(MLA p) {
     int lane = threadIdx.x%32, row = blockIdx.x*8+threadIdx.x/32;
     int h = row/256;
     auto w = p.kv_b + (h*448+192+row%256)*512;
-    auto x = reinterpret_cast<const float2*>(p.context+h*512);
-    float s = 0;
+    float s[B]{};
     #pragma unroll
     for (int j = lane; j < 256; j += 32) {
         auto v = pair(w,j);
-        s = fmaf(v.x,x[j].x,fmaf(v.y,x[j].y,s));
+        #pragma unroll
+        for (int b = 0; b < B; ++b) {
+            auto x = reinterpret_cast<const float2*>(p.context+(b*p.heads+h)*512);
+            s[b] = fmaf(v.x,x[j].x,fmaf(v.y,x[j].y,s[b]));
+        }
     }
-    s = sum<32>(s);
-    if (!lane) p.output[row] = s*sigmoid(p.gate[row]);
+    #pragma unroll
+    for (int b = 0; b < B; ++b) {
+        float z = sum<32>(s[b]);
+        int i = b*p.heads*256+row;
+        if (!lane) p.output[i] = z*sigmoid(p.gate[i]);
+    }
+}
+
+template<int B>
+void launch(MLA p, int n, hipStream_t stream) {
+    absorb<B><<<dim3(8,p.heads),64,0,stream>>>(p);
+    if (p.ids) splits<true><<<dim3(n,p.heads),256,0,stream>>>(p);
+    else splits<false><<<dim3(n,p.heads,B),256,0,stream>>>(p);
+    merge<<<p.heads*B,256,0,stream>>>(p,n);
+    expand_value<B><<<p.heads*32,256,0,stream>>>(p);
 }
 } // namespace
 
-void mla(MLA p, hipStream_t stream) {
+void mla(MLA p, hipStream_t stream, int batch) {
+    if (batch > 1 && (p.ids || p.position || p.length < batch || p.length > p.capacity))
+        throw std::invalid_argument("batched MLA requires a linear unpruned prefix");
     if (p.window <= 0 || p.window > 2048) throw std::invalid_argument("MLA window");
     int count = p.ids ? 2048 : std::min(p.length,p.window);
     if (p.length <= 0 || p.capacity < (p.ids ? p.length : count))
         throw std::invalid_argument("MLA cache capacity");
     int n = (count+tile-1)/tile;
-    absorb<<<dim3(8,p.heads),64,0,stream>>>(p);
-    if (p.ids) splits<true><<<dim3(n,p.heads),256,0,stream>>>(p,count);
-    else splits<false><<<dim3(n,p.heads),256,0,stream>>>(p,count);
-    merge<<<p.heads,256,0,stream>>>(p,n);
-    expand_value<<<p.heads*32,256,0,stream>>>(p);
+    switch (batch) {
+        case 1: return launch<1>(p,n,stream);
+        case 2: return launch<2>(p,n,stream);
+        case 3: return launch<3>(p,n,stream);
+        case 4: return launch<4>(p,n,stream);
+        case 5: return launch<5>(p,n,stream);
+        case 6: return launch<6>(p,n,stream);
+        case 7: return launch<7>(p,n,stream);
+        case 8: return launch<8>(p,n,stream);
+        default: throw std::invalid_argument("MLA batch must be 1..8");
+    }
 }
 } // namespace hy4

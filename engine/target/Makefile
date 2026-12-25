@@ -6,13 +6,14 @@ ARCH := --offload-arch=gfx1201 --offload-arch=gfx906:sramecc+:xnack-
 FLAGS := -O3 -std=c++17 -Wall -Wextra
 CPU := $(FLAGS) -mavx2 -mfma -fopenmp -D__HIP_PLATFORM_AMD__ -isystem $(ROCM)/include -MMD -MP
 kernels := $(addprefix ../kernels/build/,fp8.o ihc.o indexer.o mla.o moe.o moe_avx2.o)
-objects := build/target.o build/routing.o build/memory.o build/ops.o
+objects := build/target.o build/spec.o build/routing.o build/memory.o build/ops.o
 
 .PHONY: all deps
 all: build/target
 
-# Delegate dependency checks to the owners of the two libraries.
+# Delegate dependency checks to the component builds.
 deps:
+	$(MAKE) -C ../runtime build/libhy4_runtime.a
 	$(MAKE) -C ../core build/libhy4_tier.a
 	$(MAKE) -C ../kernels $(patsubst ../kernels/%,%,$(kernels))
 
@@ -29,7 +30,7 @@ build/libtarget.a: $(objects)
 	$(AR) rcs $@ $^
 
 build/target: build/main.o build/libtarget.a deps
-	hipcc $(ARCH) build/main.o build/libtarget.a $(kernels) ../core/build/libhy4_tier.a \
+	hipcc $(ARCH) build/main.o build/libtarget.a $(kernels) ../runtime/build/libhy4_runtime.a ../core/build/libhy4_tier.a \
 	    -lgomp -l:libjansson.so.4 -pthread -o $@
 
 -include $(wildcard build/*.d)
