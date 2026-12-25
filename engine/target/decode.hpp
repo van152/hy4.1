@@ -77,12 +77,6 @@ struct Forecast {
     }
 };
 
-inline int best(const float* row) {
-    auto p = std::max_element(row,row+runtime::vocab);
-    if (!std::isfinite(*p)) throw std::runtime_error("nonfinite target");
-    return int(p-row);
-}
-
 // Backend has already matched and retained a strict prefix of prompt. Replay
 // at least one row so the last logits, capture and recall are always fresh.
 template<class Backend>
@@ -120,9 +114,9 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
     for (size_t i = target.length(); i < prompt.size(); i += max_batch) {
         auto end = std::min(prompt.size(),i+max_batch);
         StepStats stats;
-        auto logits = target.append({prompt.begin()+i,prompt.begin()+end},nullptr,{},&stats);
+        auto ids = target.greedy({prompt.begin()+i,prompt.begin()+end},&stats);
         forecast.panels(stats.cold_jobs,int(end-i));
-        if (end == prompt.size()) output.push_back(best(logits.data()+logits.size()-runtime::vocab));
+        if (end == prompt.size()) output.push_back(ids.back());
         if (!publish(int(output.size()))) return result;
     }
     runtime::SuffixIndex history;
@@ -168,9 +162,7 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         r.price = cost.tokens_per_ms;
         r.forecast_bytes = cost.cold_bytes[plan.rows-1];
         auto verify = Clock::now();
-        auto logits = target.append({plan.ids,plan.ids+plan.rows},nullptr,{},&r.stats);
-        for (int j = 0; j < plan.rows; ++j)
-            r.predictions.push_back(best(logits.data()+j*runtime::vocab));
+        r.predictions = target.greedy({plan.ids,plan.ids+plan.rows},&r.stats);
         r.verify_us = us(verify);
 
         // Proposals exclude EOS. The last emitted argmax (correction or

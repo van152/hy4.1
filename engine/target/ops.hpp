@@ -1,5 +1,6 @@
 #pragma once
 #include "../kernels/gpu.hpp"
+#include "greedy.hpp"
 
 namespace hy4::target {
 constexpr int width = 3072, vocab = 120832, layers = 42;
@@ -7,6 +8,8 @@ using BF = const uint16_t*;
 using Stream = hipStream_t;
 
 struct Tokens { int id[max_batch]; };
+
+void greedy_reduce_rows(const float* logits, GreedyKey* tiles, GreedyKey* out, int k, Stream s);
 
 void embed(BF table, Tokens ids, float* streams, int k, Stream s, int pos = 0, int* position = nullptr);
 void swa_rope(float* q, const float* kv, float* cache, const float* angles,

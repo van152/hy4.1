@@ -1,6 +1,7 @@
 #pragma once
 
 #include "weights.hpp"
+#include <functional>
 
 namespace hy4::runtime {
 
@@ -18,7 +19,10 @@ public:
     ~Engram();
     // Submit one verification block before target compute. One bounded AIO
     // worker per layer. A new prefetch waits for any unconsumed previous work.
-    void prefetch(History, const int* ids, int n);
+    // Optional per-site CPU work runs on the same reader before rows()
+    // signals completion. Its captured storage must outlive all four jobs.
+    using Prepare = std::function<void(const Rows&)>;
+    void prefetch(History, const int* ids, int n, Prepare = {});
     const Rows& rows(int layer);  // waits only for this layer; valid until next prefetch
     std::array<Lookup,heads> hash(int layer, int token, History) const;
 

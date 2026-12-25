@@ -26,10 +26,14 @@ struct Profile {
     std::array<size_t,max_batch> cold_m{}; // CPU jobs with exactly m=index+1 active rows
 };
 
+enum class GreedyMode { device, host, check };
+
 struct Config {
     KVFormat format = KVFormat::fp32;
     int chunk = 0;
     prefill::Policy policy = prefill::Policy::split;
+    GreedyMode greedy = GreedyMode::device;
+    bool overlap = true;
 };
 
 class Target {
@@ -43,6 +47,9 @@ public:
     // A profile, if provided, accumulates synchronized wall intervals.
     std::vector<float> append(const std::vector<int>& ids, Profile* = nullptr, Trace = {},
                               StepStats* = nullptr);
+    // Same append / capture transaction, but only one ID per row. In check
+    // mode compare both return paths on the very same device logits.
+    std::vector<int> greedy(const std::vector<int>& ids, StepStats* = nullptr);
     int chunk_size() const;
     void prefill(const std::vector<int>& ids); // no logits; append the final prompt tile normally
     bool reusable(int length) const;
@@ -51,6 +58,8 @@ public:
     void rewind(int length);
     Capture capture() const;
 private:
+    std::vector<float> append_impl(const std::vector<int>&, Profile*, Trace, StepStats*,
+                                   std::vector<int>* predictions);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

@@ -11,9 +11,23 @@ objects := build/target.o build/spec.o build/routing.o build/memory.o build/ops.
 .PHONY: all deps cpu-check
 all: build/target
 
-cpu-check: build/test_decode build/test_kv
+cpu-check: build/test_decode build/test_kv build/test_greedy build/test_overlap
 	./build/test_decode
 	./build/test_kv
+	./build/test_greedy
+	./build/test_overlap
+
+# Simulate delayed DMA only for this host test; never expose the mock
+# include path to the HIP build.
+build/test_overlap: tests/overlap.cpp tests/mock/hip/hip_runtime_api.h routing.cpp memory.cpp \
+                    ../runtime/engram.cpp $(wildcard *.hpp ../runtime/*.hpp ../kernels/*.hpp ../core/*.hpp) | build
+	$(CXX) $(FLAGS) -pthread -Itests/mock -I. $(filter %.cpp,$^) -o $@
+
+build/test_greedy: test_greedy.cpp greedy.hpp | build
+	$(CXX) $(FLAGS) -MMD -MP $< -o $@
+
+build/test_greedy_gpu: test_greedy.cpp greedy.hpp runtime.hpp build/ops.o | build
+	hipcc $(FLAGS) $(ARCH) -DHY4_TEST_GPU $< build/ops.o -o $@
 
 build/test_kv: test_kv.cpp layout.hpp ../kv.hpp ../core/expert_plan.hpp ../prefill/history.hpp | build
 	$(CXX) $(FLAGS) -MMD -MP $< -o $@
@@ -39,7 +53,7 @@ build/prefill.o: ../prefill/engine.cpp | build
 build/dispatch.o: ../prefill/dispatch.cpp | build
 	$(CXX) $(CPU) -c $< -o $@
 
-build/ops.o: ops.hip ops.hpp ../kv.hpp ../geometry.hpp $(wildcard ../kernels/*.hpp) | build
+build/ops.o: ops.hip ops.hpp greedy.hpp ../kv.hpp ../geometry.hpp $(wildcard ../kernels/*.hpp) | build
 	hipcc $(FLAGS) $(ARCH) -c $< -o $@
 
 build/libtarget.a: $(objects)

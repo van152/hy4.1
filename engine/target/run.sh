@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # spec: adaptive generation. check/check8: paired serial reference vs adaptive/full.
 # audit: paired serial pre/post-norm proposals. serve [capacity]: locked loopback smoke.
+# HY4_GREEDY=device (default, 8 B/row) | host (full logits) | check (both,
+# identical head). speed checks IDs only; parity/bench always replay full logits.
 # bash engine/target/run.sh parity | bench [blocks] | speed [blocks] | decode N ID...
+# HY4_OVERLAP=0 for the old queue order; fenced bench always uses that order.
 # HY4_EXPERT_MAP=k1|k8 (live marginal slots), hot|block8 (fixed L8), prefix or file.
 # HY4_KV=fp32|bf16|q8_0 (default fp32 <=4096, bf16 above), HY4_CHUNK=0..1024
 # (default 0 <=4096, 128 above), HY4_COLD=split|cpu|stream. For a controlled
@@ -21,13 +24,17 @@ echo "CPU threads: $OMP_NUM_THREADS places: $OMP_PLACES" >&2
 model=${MODEL:-/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4}
 oracle=/mnt/z/aiproject/hy4-infra/wt/L0-oracle-and-spec
 case ${1:-} in
-    parity) [[ $# == 1 ]] ;;
+    parity|greedy-test) [[ $# == 1 ]] ;;
     bench|speed) if [[ $# == 1 ]]; then set -- "$1" 1; fi ;;
     serve) [[ $# -le 2 ]] ;;
     decode|spec|check|check8|audit) [[ $# -ge 3 ]] ;;
-    *) echo 'usage: bash run.sh parity | bench [blocks] | speed [blocks] | serve [capacity] | {decode|spec|check|check8|audit} N ID...' >&2; exit 2 ;;
+    *) echo 'usage: bash run.sh greedy-test | parity | bench [blocks] | speed [blocks] | serve [capacity] | {decode|spec|check|check8|audit} N ID...' >&2; exit 2 ;;
 esac
-make -s -j4 >&2
+if [[ $1 == greedy-test ]]; then
+    make -s -j4 build/test_greedy_gpu >&2
+else
+    make -s -j4 >&2
+fi
 # Optional L5 train-only frequency placement. Allow a precomputed table
 # for deployments without the L5 git object and the oracle's NumPy venv.
 if [[ ${HOT:-0} == 1 && -z ${HY4_RANKS:-} ]]; then
@@ -100,10 +107,11 @@ if [[ $1 == parity ]]; then
     echo "trace $dir" >&2
     set -- parity "$dir"
 fi
-python3 "$q/cache/gpu_lock.py" --owner L13-grand-unification-v1 -- timeout 30s \
+python3 "$q/cache/gpu_lock.py" --owner L18-device-greedy-and-overlap -- timeout 30s \
     bash -c '
         set -eu
         guard locked
+        if [[ $2 == greedy-test ]]; then exec build/test_greedy_gpu; fi
         if [[ $2 == serve ]]; then
             if [[ -n ${HY4_RANKS:-} && $HY4_RANKS != /* ]]; then
                 export HY4_RANKS="$PWD/$HY4_RANKS"

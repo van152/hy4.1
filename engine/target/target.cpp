@@ -1,4 +1,5 @@
 #include "../prefill/engine.hpp"
+#include "readback.hpp"
 #include <cmath>
 
 namespace hy4::target {
@@ -90,6 +91,8 @@ struct Target::Impl {
     std::unique_ptr<prefill::Engine> bulk;
     int chunk;
     int* selection(int i, int b) const { return ids.p+(i*batch+b)*2048; }
+    HeadReadback head;
+    bool overlap;
     Workspace a;
     Memory memory;
     Routing routing;
@@ -101,7 +104,8 @@ struct Target::Impl {
 
     Impl(Weights weights, int n, PlacementFn place, RouteFn trace, Config cfg)
         : w(weights), cache(w.c,n,cfg.chunk,cfg.format), scores(cache.groups),
-          ids(n > 2048 ? layers*batch*2048 : 1), chunk(cfg.chunk), memory(w),
+          ids(n > 2048 ? layers*batch*2048 : 1), chunk(cfg.chunk), head(cfg.greedy),
+          overlap(cfg.overlap), memory(w),
           routing(w,std::move(place),std::move(trace)), history(cache.history) {
         if (chunk) bulk = std::make_unique<prefill::Engine>(
             w,cache,chunk,0,layers,cfg.policy,false,counters);
@@ -247,7 +251,7 @@ struct Target::Impl {
         if (r.trace && i < 3) r.dump(tag(i)+"streams",a.streams.p,width*4);
     }
 
-    vector<float> forward(const Run& r, Tokens ids) {
+    vector<float> forward(const Run& r, Tokens ids, vector<int>* predictions) {
         r.timed(Profile::engram_io,[&] { memory.prefetch(r,history); },false);
         r.timed(Profile::embed,[&] {
             embed(w.bf("model.embed_tokens.weight",vocab*width),ids,a.streams.p,r.k,r.s,r.pos,a.position.p);
@@ -263,11 +267,7 @@ struct Target::Impl {
         r.dump("collapsed",a.mix.p,width);
         r.dump("hidden",a.branch.p,width);
         r.timed(Profile::head,[&] { w.linear(r,"lm_head",a.branch.p,a.logits.p,vocab,width); });
-        vector<float> logits(r.k*vocab);
-        r.copy(logits.data(),a.logits.p,logits.size()*sizeof(float),hipMemcpyDeviceToHost,r.s);
-        r.wait(r.s);
-        if (r.trace) r.trace("logits",logits.data(),logits.size()*sizeof(float));
-        return logits;
+        return head.read(r,a.logits.p,predictions);
     }
 };
 
@@ -308,6 +308,18 @@ void Target::rewind(int n) {
 }
 
 vector<float> Target::append(const vector<int>& ids, Profile* prof, Trace trace, StepStats* stats) {
+    return append_impl(ids,prof,std::move(trace),stats,nullptr);
+}
+
+vector<int> Target::greedy(const vector<int>& ids, StepStats* stats) {
+    vector<int> result;
+    result.reserve(max_batch);
+    append_impl(ids,nullptr,{},stats,&result);
+    return result;
+}
+
+vector<float> Target::append_impl(const vector<int>& ids, Profile* prof, Trace trace,
+                                  StepStats* stats, vector<int>* predictions) {
     if (ids.empty() || ids.size() > max_batch || ids.size()+length() > size_t(impl_->cache.capacity))
         throw std::out_of_range("target batch or capacity");
     Tokens batch_ids{};
@@ -319,16 +331,19 @@ vector<float> Target::append(const vector<int>& ids, Profile* prof, Trace trace,
     }
     DeviceGuard guard;
     HY4_HIP(hipSetDevice(0));
-    Run r{length(),int(ids.size()),impl_->queue.s,prof,std::move(trace),stats};
+    Run r{length(),int(ids.size()),impl_->queue.s,prof,std::move(trace),stats,
+          impl_->overlap && !prof};
     impl_->history.insert(impl_->history.end(),ids.begin(),ids.end());
     ++*impl_->epoch;
     impl_->last = 0;
     try {
-        auto result = impl_->forward(r,batch_ids);
+        auto result = impl_->forward(r,batch_ids,predictions);
         impl_->cache.high_water = std::max(impl_->cache.high_water,length());
         impl_->last = r.k;
         return result;
     } catch (...) {
+        // Retire all consumers of pinned data before reusing a failed append.
+        impl_->routing.drain(r.s);
         // A failed stream may have dirtied ring slots. Do not reuse this prefix.
         rewind(0);
         throw;

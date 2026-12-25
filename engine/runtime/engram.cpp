@@ -32,6 +32,7 @@ struct Worker {
     std::mutex mu;
     std::condition_variable cv;
     bool stop = false, pending = false;
+    Engram::Prepare prepare;
     std::promise<void> completion;
     std::shared_future<void> ready;
     std::thread thread;
@@ -46,9 +47,10 @@ struct Worker {
         thread.join();
     }
 
-    void submit() {
+    void submit(const Engram::Prepare& process) {
         {
             std::lock_guard<std::mutex> guard(mu);
+            prepare = process;
             completion = {};
             ready = completion.get_future().share();
             pending = true;
@@ -73,6 +75,7 @@ struct Worker {
                     reader.gather(requests.data()+first*heads,result.data.data()+first*heads,
                                   (i-first)*heads);
                 }
+                if (prepare) prepare(result);
                 signal.set_value();
             } catch (...) { signal.set_exception(std::current_exception()); }
         }
@@ -122,7 +125,7 @@ std::array<Lookup,heads> Engram::hash(int layer, int token, History history) con
     return out;
 }
 
-void Engram::prefetch(History history, const int* ids, int n) {
+void Engram::prefetch(History history, const int* ids, int n, Prepare prepare) {
     if (!ids || n < 1 || n > block) throw std::invalid_argument("Engram batch");
     for (int i = 0; i < n; ++i) impl_->compress(ids[i]);
     for (int l : engram_layers) {
@@ -139,7 +142,7 @@ void Engram::prefetch(History history, const int* ids, int n) {
             }
             h.push(t);
         }
-        w.submit();
+        w.submit(prepare);
     }
 }
 

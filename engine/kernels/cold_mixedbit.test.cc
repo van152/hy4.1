@@ -16,6 +16,15 @@
 #include <unistd.h>
 #endif
 
+// Optional --bench CSV: compile the baseline cold_mixedbit.cpp separately
+// with -Dmoe=before_moe -Dvalidate=before_validate -Ddequant=before_dequant
+// -Dexpand=before_expand -DLayer=BeforeLayer. Link that object into the test
+// with -DHY4_PAIRED=54 (timed rounds). Never link it into the engine.
+#ifdef HY4_PAIRED
+namespace hy4::cold { void before_moe(const Plan&, const View*, MoE); }
+static_assert(HY4_PAIRED > 0 && HY4_PAIRED%6 == 0);
+#endif
+
 namespace {
 using namespace hy4;
 namespace c = hy4::cold;
@@ -138,6 +147,18 @@ struct Scratch {
     }
 };
 
+void round_row(float* row) {
+    float peak = 0;
+    for (int i = 0; i < dim; ++i) peak = std::max(peak,std::abs(row[i]));
+    float scale = peak ? peak/448.f : 1.f;
+    for (int i = 0; i < dim; ++i) {
+        float a = std::min(std::abs(row[i])/scale,448.f);
+        int exp = a > 0 ? std::max(-6,std::ilogb(a)) : -6;
+        float step = std::ldexp(1.f,exp-3);
+        row[i] = std::copysign(std::nearbyint(a/step)*step*scale,row[i]);
+    }
+}
+
 void parity(const Expert& raw, c::View mixed, c::View identity) {
     std::mt19937 rng(843);
     for (int m = 1; m <= 8; ++m) {
@@ -157,21 +178,24 @@ void parity(const Expert& raw, c::View mixed, c::View identity) {
                        y.out.data(),rounded ? y.rounded.data() : nullptr};
         };
         Scratch ref(m), y(m);
-        reference(mixed,false,m,x.data(),ref.mid.data());
-        reference(mixed,true,m,ref.mid.data(),ref.part.data());
-        for (int t = 0; t < m; ++t)
-            for (int i = 0; i < dim; ++i)
-                ref.out[t*dim+i] = 0.f+gains[t*routes]*ref.part[t*routes*dim+i];
-        std::fill(y.part.begin(),y.part.end(),123.f);
-        c::moe(plan,&mixed,args(y));
-        ref.compare(y);
         for (bool qdq : {false,true}) {
+            auto input = x;
+            if (qdq) for (int t = 0; t < m; ++t) round_row(input.data()+t*dim);
+            reference(mixed,false,m,input.data(),ref.mid.data());
+            if (qdq) for (int t = 0; t < m; ++t) round_row(ref.mid.data()+t*routes*dim);
+            reference(mixed,true,m,ref.mid.data(),ref.part.data());
+            for (int t = 0; t < m; ++t)
+                for (int i = 0; i < dim; ++i)
+                    ref.out[t*dim+i] = 0.f+gains[t*routes]*ref.part[t*routes*dim+i];
+            std::fill(y.part.begin(),y.part.end(),123.f);
+            c::moe(plan,&mixed,args(y,qdq));
+            ref.compare(y);
             Scratch w(m);
             cpu_moe(plan,args(w,qdq));
             c::moe(plan,&identity,args(y,qdq));
             w.compare(y);
         }
-        std::cout << "m=" << m << " mixed scalar + W4/F32 + W4/QDQ exact\n";
+        std::cout << "m=" << m << " mixed scalar + W4, F32/QDQ exact\n";
     }
 }
 
@@ -230,7 +254,7 @@ void bench(const Expert& raw, const c::Result& panel) {
     std::vector<float> x(max_batch*dim), gains(max_batch*routes,1.f/routes);
     for (int i = 0; i < max_batch*dim; ++i) x[i] = .031f*(i%67-33);
     Scratch y(max_batch);
-    for (int k : {1,8}) for (int count : {16,72,115,128}) {
+    for (int k : {1,8}) for (int count : {16,64,72,115,128}) {
         if (count > k*routes) continue;
         int ids[max_batch*routes];
         for (int i = 0; i < k*routes; ++i) ids[i] = i%count;
@@ -238,6 +262,28 @@ void bench(const Expert& raw, const c::Result& panel) {
         check(int(plan.jobs.size())==count,"bench union");
         MoE args{weights.get(),plan.jobs.data(),x.data(),gains.data(),
                  y.mid.data(),y.part.data(),y.out.data()};
+#ifdef HY4_PAIRED
+        Scratch ref(max_batch);
+        c::before_moe(plan,views,{weights.get(),plan.jobs.data(),x.data(),gains.data(),
+                                 ref.mid.data(),ref.part.data(),ref.out.data()});
+        // Rotate and reverse: all six orders once per six timed triples.
+        for (int round = -2; round < HY4_PAIRED; ++round) {
+            double ms[3];
+            for (int i = 0; i < 3; ++i) {
+                int v = ((round+2)/2+i)%3;
+                if (round%2) v = 2-v;
+                auto start = Clock::now();
+                if (!v) cpu_moe(plan,args);
+                else if (v == 1) c::before_moe(plan,views,args);
+                else c::moe(plan,views,args);
+                ms[v] = std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+                if (v && round < 0) ref.compare(y);
+            }
+            if (round >= 0)
+                std::cout << k << ',' << count << ',' << round << ',' << ms[0] << ','
+                          << ms[1] << ',' << ms[2] << '\n';
+        }
+#else
         double ms[2][5]{};
         for (int round = -1; round < 5; ++round) {
             for (int order : {0,1}) {
@@ -254,6 +300,7 @@ void bench(const Expert& raw, const c::Result& panel) {
         std::cout << "synthetic k=" << k << " U=" << count << " median5 w4_ms=" << ms[0][2]
                   << " hycb_ms=" << ms[1][2] << " logical_GBps="
                   << count*panel.bytes.size()/ms[1][2]/1e6 << '\n';
+#endif
     }
 }
 

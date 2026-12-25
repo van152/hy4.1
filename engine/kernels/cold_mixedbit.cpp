@@ -43,18 +43,48 @@ template<int B> inline Packets packets(const uint8_t* p) {
     }
 }
 
-template<int B, int J>
-inline __m256 unpack(__m128i packet, __m256 bias) {
-    auto v = _mm256_broadcastd_epi32(_mm_srli_si128(packet,4*J));
-    auto sh = _mm256_setr_epi32(0,B,2*B,3*B,4*B,5*B,6*B,7*B);
+template<int B, int S = 0>
+inline __m256 unpack(__m256i v, __m256 bias) {
+    auto sh = _mm256_setr_epi32(S,S+B,S+2*B,S+3*B,S+4*B,S+5*B,S+6*B,S+7*B);
     v = _mm256_and_si256(_mm256_srlv_epi32(v,sh),_mm256_set1_epi32((1<<B)-1));
     return _mm256_sub_ps(_mm256_castsi256_ps(
         _mm256_or_si256(v,_mm256_set1_epi32(0x4b000000))),bias);
 }
-template<int B, typename Fn>
+template<int B, int J>
+inline __m256 unpack(__m128i packet, __m256 bias) {
+    return unpack<B>(_mm256_broadcastd_epi32(_mm_srli_si128(packet,4*J)),bias);
+}
+
+// One broadcast feeds both live rows. W2 repeats the low 16 bits; no
+// shift selects a bit from the high copy. W3's last triple is in bits
+// 8..31 of the last in-bounds dword, even at the end of a mapped page.
+template<int B, bool Tail = false>
+inline __m256 direct(const uint8_t* p, __m256 bias) {
+    __m256i v;
+    if constexpr (B == 2) {
+        short word;
+        std::memcpy(&word,p,2);
+        v = _mm256_set1_epi16(word);
+    } else {
+        int word;
+        std::memcpy(&word,p-int(Tail),4);
+        v = _mm256_set1_epi32(word);
+    }
+    return unpack<B,Tail ? 8 : 0>(v,bias);
+}
+
+template<int B, bool Low = true, typename Fn>
 inline void decode(const uint8_t* p, int z, Fn fn) {
-    auto words = packets<B>(p);
     auto bias = _mm256_set1_ps(8388608.f + z);
+    if constexpr (Low) {
+        constexpr int count = B == 3 ? 15 : 16;
+        #pragma GCC unroll 16
+        for (int i = 0; i < count; ++i)
+            fn(8*i,direct<B>(p+B*i,bias));
+        if constexpr (B == 3) fn(120,direct<3,true>(p+45,bias));
+        return;
+    }
+    auto words = packets<B>(p);
     for (int i = 0; i < 4; ++i) {
         fn(32*i,    unpack<B,0>(words.v[i],bias));
         fn(32*i+8,  unpack<B,1>(words.v[i],bias));
@@ -75,7 +105,7 @@ inline void dot(const Bank& bank, int row, const float* const* x, float* y) {
     for (int g = 0; g < groups; ++g) {
         const int k = row*groups + g;
         __m256 group[M]{};
-        decode<B>(bank.codes+k*16*B, B == 4 ? 8 : bank.zeros[k], [&](int i, __m256 w) {
+        decode<B,(M <= 2)>(bank.codes+k*16*B, B == 4 ? 8 : bank.zeros[k], [&](int i, __m256 w) {
             for (int t = 0; t < M; ++t)
                 group[t] = _mm256_fmadd_ps(w,_mm256_loadu_ps(x[t]+128*g+i),group[t]);
         });

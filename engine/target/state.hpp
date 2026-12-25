@@ -5,7 +5,7 @@ namespace hy4::target {
 
 // Non-intrusive counters. Wait time includes queued work, not just PCIe.
 struct StepStats {
-    size_t cold_jobs = 0, bytes = 0, waits = 0, graph_launches = 0;
+    size_t cold_jobs = 0, bytes = 0, waits = 0, graph_launches = 0, head_bytes = 0;
     double graph_build_us = 0;
     double wait_us = 0, cpu_us = 0, aio_wait_us = 0;
 };

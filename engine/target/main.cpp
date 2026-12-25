@@ -14,20 +14,22 @@ using namespace hy4::target;
 using std::cout;
 
 struct Measurement {
-    bool profile;
-    explicit Measurement(bool enable) : profile(enable) {}
+    bool profile, replay;
+    Measurement(bool profile, bool replay) : profile(profile), replay(replay) {}
     Profile p;
     StepStats stats;
     vector<double> calls;
     vector<int> predictions;
     vector<float> run(Target& t, const vector<int>& ids, Trace trace = {}) {
         auto start = Clock::now();
-        auto result = t.append(ids,profile && !trace ? &p : nullptr,trace,&stats);
-        for (size_t i = 0; i < ids.size(); ++i) {
-            auto row = result.data()+i*vocab;
-            auto best = std::max_element(row,row+vocab);
-            if (!std::isfinite(*best)) throw std::runtime_error("nonfinite output");
-            predictions.push_back(int(best-row));
+        vector<float> result;
+        if (replay) {
+            result = t.append(ids,profile ? &p : nullptr,trace,&stats);
+            for (size_t i = 0; i < ids.size(); ++i)
+                predictions.push_back(host_best(result.data()+i*vocab,vocab));
+        } else {
+            auto top = t.greedy(ids,&stats);
+            predictions.insert(predictions.end(),top.begin(),top.end());
         }
         calls.push_back(elapsed(start));
         return result;
@@ -52,7 +54,7 @@ struct Measurement {
         cout << R"(,"host_wait_us":)" << stats.wait_us << R"(,"waits":)" << stats.waits
              << R"(,"aio_wait_us":)" << stats.aio_wait_us << R"(,"cpu_us":)" << stats.cpu_us
              << R"(,"cold_bytes":)" << stats.cold_jobs*sizeof(Expert)
-             << R"(,"copy_bytes":)" << stats.bytes
+             << R"(,"copy_bytes":)" << stats.bytes << R"(,"head_bytes":)" << stats.head_bytes
              << R"(,"graph_launches":)" << stats.graph_launches
              << R"(,"graph_build_us":)" << stats.graph_build_us;
         if (!profile) {
@@ -75,7 +77,8 @@ struct Measurement {
 };
 
 void exercise(Target& target, const vector<int>& prompt, int blocks, const Trace& trace, bool profile) {
-    Measurement prefill(profile), decode(profile), verify(profile);
+    const bool replay = trace || profile;
+    Measurement prefill(profile,replay), decode(profile,replay), verify(profile,replay);
     prefill.run(target,prompt,trace);
     int next = prefill.predictions.back();
     if (!trace) prefill.report("prefill");
@@ -85,7 +88,7 @@ void exercise(Target& target, const vector<int>& prompt, int blocks, const Trace
         int saved = target.length();
         vector<int> candidates;
         vector<float> serial;
-        serial.reserve(8*vocab);
+        if (replay) serial.reserve(8*vocab);
         for (int j = 0; j < 8; ++j) {
             candidates.push_back(next);
             auto y = decode.run(target,{next});
@@ -113,8 +116,10 @@ void exercise(Target& target, const vector<int>& prompt, int blocks, const Trace
     }
     decode.report("decode_k1");
     verify.report("verify_k8");
-    cout << R"({"replay_max":)" << maxdiff << R"(,"replay_mean":)" << sum/(blocks*8*vocab)
-         << R"(,"top1_matches":)" << matches << "}\n";
+    cout << R"({"top1_matches":)" << matches;
+    if (replay)
+        cout << R"(,"replay_max":)" << maxdiff << R"(,"replay_mean":)" << sum/(blocks*8*vocab);
+    cout << "}\n";
     if (matches != 8*blocks || maxdiff > 0.01)
         throw std::runtime_error("K8 replay diverged from serial decode");
     if (trace) {
@@ -146,7 +151,8 @@ void report(const Generation& g, const string& mode) {
              << R"(,"draft_readback_us":)" << r.readback_us
              << R"(,"verify_us":)" << r.verify_us << R"(,"round_us":)" << r.wall_us
              << R"(,"cold_bytes":)" << r.stats.cold_jobs*sizeof(Expert)
-             << R"(,"copy_bytes":)" << r.stats.bytes << R"(,"cpu_us":)" << r.stats.cpu_us
+             << R"(,"copy_bytes":)" << r.stats.bytes << R"(,"head_bytes":)" << r.stats.head_bytes
+             << R"(,"cpu_us":)" << r.stats.cpu_us
              << R"(,"waits":)" << r.stats.waits << R"(,"sync_us":)" << r.stats.wait_us
              << R"(,"aio_us":)" << r.stats.aio_wait_us << R"(,"target":)";
         Measurement::print(r.predictions);
@@ -222,6 +228,16 @@ int main(int argc, char** argv) try {
     } else throw std::invalid_argument("bad target arguments");
     int cap = worker ? count : std::max(512,int(prompt.size())+count);
     Config cfg;
+    if (auto arg = std::getenv("HY4_GREEDY")) {
+        string mode(arg);
+        if (mode == "host") cfg.greedy = GreedyMode::host;
+        else if (mode == "check") cfg.greedy = GreedyMode::check;
+        else if (mode != "device") throw std::invalid_argument("HY4_GREEDY: device | host | check");
+    }
+    if (auto arg = std::getenv("HY4_OVERLAP")) {
+        if (string(arg) == "0") cfg.overlap = false;
+        else if (string(arg) != "1") throw std::invalid_argument("HY4_OVERLAP: 0 | 1");
+    }
     cfg.format = kv_format(cap);
     cfg.chunk = cap > 4096 ? 128 : 0;
     if (auto arg = std::getenv("HY4_CHUNK")) cfg.chunk = number(arg);
@@ -303,8 +319,7 @@ int main(int argc, char** argv) try {
         for (int i = 0; i < count; ++i) {
             cout << R"({"token":)" << id << "}\n";
             if (id == eos || i+1 == count) break;
-            auto y = target.append({id});
-            id = best(y.data());
+            id = target.greedy({id}).front();
         }
     } else exercise(target,prompt,count,trace,mode == "bench");
     monitor.report();

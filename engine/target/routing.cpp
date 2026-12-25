@@ -102,7 +102,10 @@ struct Routing::Impl {
     float out[n];
     Pinned bounce{sizeof(float)*(max_batch*experts+n)+2*packet_bytes};
     Device first{0};
+    Queue copy{0}, hot{0};
+    Fence latent, plans, hot_done, return_done;
     Queue remote{1};
+    Fence peer_done;
     Device second{1};
 
     Impl(Weights w, PlacementFn place, RouteFn trace)
@@ -135,9 +138,19 @@ struct Routing::Impl {
         auto local = router+max_batch*experts+packet_bytes/sizeof(float);
         auto peer = local+packet_bytes/sizeof(float);
         size_t bytes = r.k*dim*sizeof(float);
-        r.copy(router,packet,r.k*(experts+dim)*sizeof(float),hipMemcpyDeviceToHost,r.s);
-        // Also retires the previous local packet and peer -> GPU0 copy.
-        r.wait(r.s);
+        Stream dma = r.overlap ? copy.s : r.s;
+        if (r.overlap) {
+            // The preceding layer joined both GPU0 queues onto r.s. Reaching
+            // this fence also releases its local and peer staging ranges.
+            latent.record(r.s);
+            latent.join(dma);
+        }
+        r.copy(router,packet,r.k*(experts+dim)*sizeof(float),hipMemcpyDeviceToHost,dma);
+        if (r.overlap) {
+            plans.record(dma);
+            shared(); // reads FFN input, never the packet or routed scratch
+            r.wait(plans);
+        } else r.wait(r.s);
 
         const Layer& m = map[layer];
         auto start = Clock::now();
@@ -162,13 +175,16 @@ struct Routing::Impl {
         bool home = !a.jobs.empty(), away = !b.jobs.empty();
         if (home) {
             std::copy_n(gains,r.k*routes,local);
-            first.launch(r,layer,a,local,packet+r.k*experts,merged,r.s);
+            // The host acquired plans, so the latent is already published.
+            first.launch(r,layer,a,local,packet+r.k*experts,merged,r.overlap ? hot.s : r.s);
+            if (r.overlap) hot_done.record(hot.s);
         }
-        if (!r.profile) shared();
+        if (!r.overlap && !r.profile) shared();
         if (away) {
             HY4_HIP(hipSetDevice(1));
             second.launch(r,layer,b,x,nullptr,second.out.p,remote.s);
             r.copy(peer,second.out.p,bytes,hipMemcpyDeviceToHost,remote.s);
+            if (r.overlap) peer_done.record(remote.s);
         }
         auto before = Clock::now();
         if (!c.jobs.empty()) {
@@ -182,7 +198,8 @@ struct Routing::Impl {
             r.profile->us[Profile::parallel_moe] += us;
         }
         if (away) {
-            r.wait(remote.s);
+            if (r.overlap) r.wait(peer_done);
+            else r.wait(remote.s);
             if (r.profile) second.record(*r.profile);
             HY4_HIP(hipSetDevice(0));
         }
@@ -195,7 +212,14 @@ struct Routing::Impl {
                 for (int i = 0; i < r.k*dim; ++i) peer[i] += out[i];
             } else std::copy_n(out,r.k*dim,peer);
         },false);
-        r.copy(home ? first.out.p : merged,peer,bytes,hipMemcpyHostToDevice,r.s);
+        // The peer+CPU partial and local expert write disjoint device
+        // buffers. Always join both before the original ordered add/norm.
+        r.copy(home ? first.out.p : merged,peer,bytes,hipMemcpyHostToDevice,dma);
+        if (r.overlap) {
+            return_done.record(dma);
+            return_done.join(r.s);
+            if (home) hot_done.join(r.s);
+        }
         if (home) r.timed(Profile::dispatch,[&] { add_shard(first.out.p,merged,r.k,r.s); });
     }
 };
@@ -203,6 +227,14 @@ struct Routing::Impl {
 Routing::Routing(Weights w, PlacementFn p, RouteFn f)
     : impl_(std::make_unique<Impl>(w,std::move(p),std::move(f))) {}
 Routing::~Routing() = default;
+void Routing::drain(Stream compute) noexcept {
+    (void)hipSetDevice(1);
+    (void)hipStreamSynchronize(impl_->remote.s);
+    (void)hipSetDevice(0);
+    (void)hipStreamSynchronize(impl_->hot.s);
+    (void)hipStreamSynchronize(impl_->copy.s);
+    (void)hipStreamSynchronize(compute);
+}
 void Routing::apply(const Run& r, int layer, const float* packet, float* merged,
                     const std::function<void()>& shared) {
     impl_->apply(r,layer,packet,merged,shared);

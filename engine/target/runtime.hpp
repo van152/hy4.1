@@ -26,6 +26,21 @@ struct Queue {
     ~Queue() { (void)hipSetDevice(device); (void)hipStreamDestroy(s); }
 };
 
+// Device-local dependency only. A host wait is needed for routing and
+// peer bounce, not to join independent GPU0 streams.
+struct Fence {
+    int device;
+    hipEvent_t event;
+    Fence() {
+        HY4_HIP(hipGetDevice(&device));
+        HY4_HIP(hipEventCreateWithFlags(&event,hipEventDisableTiming));
+    }
+    Fence(const Fence&) = delete;
+    ~Fence() { (void)hipSetDevice(device); (void)hipEventDestroy(event); }
+    void record(Stream s) const { HY4_HIP(hipEventRecord(event,s)); }
+    void join(Stream s) const { HY4_HIP(hipStreamWaitEvent(s,event,0)); }
+};
+
 template<class T> struct Buffer {
     int device;
     T* p;
@@ -55,6 +70,7 @@ struct Run {
     Profile* profile;
     Trace trace;
     StepStats* stats = nullptr;
+    bool overlap = false;
 
     template<class F> void timed(Profile::Stage stage, F work, bool on_device = true) const {
         if (!profile) return work();
@@ -70,9 +86,16 @@ struct Run {
             if (stats) stats->bytes += bytes;
         },false);
     }
-    void wait(Stream queue) const {
+    void wait(Stream queue) const { wait_for([&]{ sync(queue); }); }
+    void wait(const Fence& f) const {
+        wait_for([&] {
+            HY4_HIP(hipGetLastError());
+            HY4_HIP(hipEventSynchronize(f.event));
+        });
+    }
+    template<class F> void wait_for(F finish) const {
         auto start = Clock::now();
-        sync(queue);
+        finish();
         double us = elapsed(start);
         if (profile) profile->us[Profile::pcie_sync] += us;
         if (stats) { ++stats->waits; stats->wait_us += us; }
@@ -113,19 +136,23 @@ class Routing {
 public:
     Routing(Weights, PlacementFn, RouteFn);
     ~Routing();
+    void drain(Stream compute) noexcept;
     void apply(const Run&, int layer, const float* packet, float* merged,
                const std::function<void()>& shared);
 };
 
 class Memory {
     Weights w;
-    runtime::Engram io;
     std::unique_ptr<EngramReader> reader;
-    struct Site { float norm[dim]; };
+    struct Site { float norm[dim]; int offset; };
     std::map<int,Site> sites;
     int capacity;
     Floats features, key, value, delta;
     Pinned stage;
+    // Destroy first: callbacks use immutable sites and disjoint stage slices.
+    runtime::Engram io;
+    float* staging(bool overlap, int layer) const;
+    void features_for(const runtime::Rows&, float* dst) const;
 public:
     void prefetch(const Run&, const vector<int>& history);
     explicit Memory(Weights, int batch = max_batch, int first = 0, int end = layers);
