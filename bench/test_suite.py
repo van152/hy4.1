@@ -1,5 +1,7 @@
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from hashlib import sha256
@@ -12,6 +14,34 @@ from . import affinity, decode, parity, probes, prompts
 
 
 class GuardTests(unittest.TestCase):
+    def test_preflight(self):
+        with tempfile.TemporaryDirectory(dir=".") as tmp:
+            root = Path(tmp).resolve()
+            (root / "config.json").write_bytes(b"{}")
+            for name, code, state, args in [
+                ("binary", 2, "BLOCKED", ["decode", "--model", root, "--target", root / "missing"]),
+                ("model", 2, "BLOCKED", ["qa", "--model", root / "missing"]),
+                ("drift", 1, "FAIL", ["qa", "--model", root]),
+                ("ok", 0, "PASS", ["replay"]),
+            ]:
+                with self.subTest(name=name):
+                    folder = root / name
+                    proc = subprocess.run(
+                        [sys.executable, "-m", "bench", "--out", folder, *args],
+                        cwd=decode.ROOT,
+                        check=False,
+                        capture_output=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(proc.returncode, code, proc.stderr)
+                    self.assertEqual(json.loads((folder / "manifest.json").read_bytes())["mode"], args[0])
+                    lines = (folder / "results.jsonl").read_bytes().splitlines()
+                    self.assertEqual(len(lines), 1 if code else 6)
+                    for line in lines:
+                        row = json.loads(line)
+                        self.assertEqual(row["state"], state)
+                        self.assertEqual(row["mode"], "setup" if code else "ledger_replay")
+
     def test_affinity(self):
         self.assertEqual(affinity.safe_set({0, 6, 9, 11, 21, 23}), [0, 6])
         with self.assertRaises(RuntimeError):

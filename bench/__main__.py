@@ -6,6 +6,7 @@ import os
 import platform
 import subprocess
 import sys
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from functools import partial
 from hashlib import sha256
@@ -71,10 +72,14 @@ class Results:
         folder.mkdir(parents=True, exist_ok=False)
         self.folder = folder
         self.failed = self.blocked = 0
-        (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf8")
+        self.save_manifest(manifest)
         print(folder, file=sys.stderr)
 
-    def record(self, case_id, mode, run, **info):
+    def save_manifest(self, manifest):
+        (self.folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf8")
+
+    @contextmanager
+    def guard(self, case_id, mode, **info):
         from .decode import Mismatch
 
         row = dict(
@@ -90,16 +95,14 @@ class Results:
         )
         start = perf_counter()
         try:
-            metrics = run()
-            json.dumps(metrics, allow_nan=False)
-            row.update(
-                metrics=metrics,
-                stop=metrics.get("stop"),
-                output_ids_digest=metrics.get("output_ids_digest"),
-            )
-            if metrics.get("correct") is False:
-                raise ValueError("incorrect answer or non-stop finish")
-        except (FileNotFoundError, BlockingIOError, ConnectionError, TimeoutError) as exc:
+            yield row
+        except (
+            FileNotFoundError,
+            ModuleNotFoundError,
+            BlockingIOError,
+            ConnectionError,
+            TimeoutError,
+        ) as exc:
             row.update(state="BLOCKED", error=type(exc).__name__)
             if isinstance(exc, BlockingIOError):
                 row["error"] = str(exc)
@@ -122,10 +125,25 @@ class Results:
             if isinstance(exc, Mismatch):
                 row["first_diff"] = exc.index
             self.failed += 1
+        else:
+            if mode == "setup":
+                return  # A successful preflight is not an extra passing case.
         row["elapsed_s"] = perf_counter() - start
         with (self.folder / "results.jsonl").open("a", encoding="utf8") as f:
             f.write(json.dumps(row, allow_nan=False) + "\n")
         print(case_id, mode, row["state"], row["error"] or "", flush=True)
+
+    def record(self, case_id, mode, run, **info):
+        with self.guard(case_id, mode, **info) as row:
+            metrics = run()
+            json.dumps(metrics, allow_nan=False)
+            row.update(
+                metrics=metrics,
+                stop=metrics.get("stop"),
+                output_ids_digest=metrics.get("output_ids_digest"),
+            )
+            if metrics.get("correct") is False:
+                raise ValueError("incorrect answer or non-stop finish")
         return row["metrics"] if row["state"] == "PASS" else None
 
 
@@ -177,8 +195,6 @@ def run(args, out):
             )
         return
     if args.mode == "needle":
-        from contextlib import nullcontext
-
         target = (out.folder / "inputs.jsonl").open("x") if args.export else nullcontext()
         with target as export:
             for length in [args.length] if args.length else LENGTHS:
@@ -258,17 +274,22 @@ def main():
         "context": getattr(args, "context", None),
         "graph": os.environ.get("HY4_GRAPH") == "1",
     }
-    if args.mode == "decode":
-        manifest.update(
-            engine_sha256=sha256(args.target.read_bytes()).hexdigest(),
-            paired_order="serial,adaptive",
-            prefix="fresh",
-            watchdog_s=30,
-        )
-        if "HY4_RANKS" in os.environ:
-            manifest["ranks_sha256"] = sha256(Path(os.environ["HY4_RANKS"]).read_bytes()).hexdigest()
     out = Results(args.out or HERE / "out" / stamp, manifest)
-    run(args, out)
+    with out.guard(args.mode, "setup"):
+        if args.mode == "decode":
+            if not args.target.is_file():
+                raise BlockingIOError("missing target executable")
+            manifest.update(
+                engine_sha256=sha256(args.target.read_bytes()).hexdigest(),
+                paired_order="serial,adaptive",
+                prefix="fresh",
+                watchdog_s=30,
+            )
+            if "HY4_RANKS" in os.environ:
+                ranks = Path(os.environ["HY4_RANKS"])
+                manifest["ranks_sha256"] = sha256(ranks.read_bytes()).hexdigest()
+            out.save_manifest(manifest)
+        run(args, out)
     return 1 if out.failed else 2 if out.blocked else 0
 
 
