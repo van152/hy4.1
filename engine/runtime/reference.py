@@ -166,7 +166,7 @@ lut[[127, 255]] = np.nan
 
 def qdq(x, size):
     blocks = x.reshape(-1, size)
-    scale = np.maximum(abs(blocks).max(1, keepdims=True)/448, np.finfo(np.float32).tiny)
+    scale = np.maximum(abs(blocks).max(1, keepdims=True), 1e-12)/448
     v = np.clip(blocks/scale, -448, 448)
     step = np.exp2(np.maximum(np.frexp(v)[1]-4, -9)).astype(np.float32)
     return (np.rint(v/step)*step*scale).reshape(x.shape)

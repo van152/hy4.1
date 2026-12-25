@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # spec: adaptive generation. check/check8: paired serial reference vs adaptive/full.
-# bash engine/target/run.sh parity | bench [blocks] | speed [blocks] | decode N ID...
+# audit: paired serial pre/post-norm proposals. serve [capacity]: locked loopback smoke.
 set -euo pipefail
 cd "$(dirname "$0")"
 q=/mnt/z/aiproject/qwen4-infra2
@@ -13,8 +13,9 @@ oracle=/mnt/z/aiproject/hy4-infra/wt/L0-oracle-and-spec
 case ${1:-} in
     parity) [[ $# == 1 ]] ;;
     bench|speed) if [[ $# == 1 ]]; then set -- "$1" 1; fi ;;
-    decode|spec|check|check8) [[ $# -ge 3 ]] ;;
-    *) echo 'usage: bash run.sh parity | bench [blocks] | speed [blocks] | {decode|spec|check|check8} N ID...' >&2; exit 2 ;;
+    serve) [[ $# -le 2 ]] ;;
+    decode|spec|check|check8|audit) [[ $# -ge 3 ]] ;;
+    *) echo 'usage: bash run.sh parity | bench [blocks] | speed [blocks] | serve [capacity] | {decode|spec|check|check8|audit} N ID...' >&2; exit 2 ;;
 esac
 make -s -j4 >&2
 # Optional L5 train-only frequency placement. Allow a precomputed table
@@ -62,8 +63,19 @@ if [[ $1 == parity ]]; then
     echo "trace $dir" >&2
     set -- parity "$dir"
 fi
-python3 "$q/cache/gpu_lock.py" --owner L7-spec-e2e-and-sync-kill -- timeout 30s \
-    bash -c 'set -eu; guard locked; exec build/target "$@"' _ "$model" "$@"
+python3 "$q/cache/gpu_lock.py" --owner L10-dfly-al-audit-and-server -- timeout 30s \
+    bash -c '
+        set -eu
+        guard locked
+        if [[ $2 == serve ]]; then
+            if [[ -n ${HY4_RANKS:-} && $HY4_RANKS != /* ]]; then
+                export HY4_RANKS="$PWD/$HY4_RANKS"
+            fi
+            cd ../..
+            exec "${PYTHON:-python3}" -m engine.server --model "$1" --capacity "${3:-4096}"
+        fi
+        exec build/target "$@"
+    ' _ "$model" "$@"
 if [[ $1 == parity ]]; then
     "${PYTHON:-$oracle/.small/bin/python}" compare.py "$dir" "${GOLD:-$oracle/build-gold/full.npz}" "${EXTENDED:-}"
 fi

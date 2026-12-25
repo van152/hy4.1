@@ -1,0 +1,235 @@
+"""Bounded, loopback-only HTTP/1.1 service for a single target sequence."""
+import asyncio
+import json
+import time
+import uuid
+
+import h11
+
+from .codec import EOS, Invalid, loads, parse, require
+from .parser import OutputError, Parser
+
+MAX_HEAD = 16 << 10
+MAX_BODY = 1 << 20
+MAX_CONNECTIONS = 16
+
+
+def dump(obj):
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+
+
+def error(status, message):
+    kind = "invalid_request_error" if status < 500 else "server_error"
+    return {"error": {"message": message, "type": kind, "code": status, "param": None}}
+
+
+class TooLarge(Exception):
+    pass
+
+
+class HTTP:
+    def __init__(self, reader, writer):
+        self.reader, self.writer = reader, writer
+        self.conn = h11.Connection(h11.SERVER, max_incomplete_event_size=MAX_HEAD)
+        self.started = self.sse = False
+        self.last = 0
+
+    async def read(self):
+        body = bytearray()
+        request = None
+        while True:
+            event = self.conn.next_event()
+            if event is h11.NEED_DATA:
+                chunk = await self.reader.read(16384)
+                if not chunk:
+                    raise ConnectionError("Incomplete request")
+                self.conn.receive_data(chunk)
+            elif isinstance(event, h11.Request):
+                request = event
+                headers = dict(event.headers)
+                if len(event.target)+sum(len(k)+len(v)+4 for k, v in event.headers) > MAX_HEAD:
+                    raise TooLarge
+                if int(headers.get(b"content-length", 0)) > MAX_BODY:
+                    raise TooLarge
+                require(b"content-encoding" not in headers and b"expect" not in headers,
+                        "Unsupported encoding or Expect header")
+            elif isinstance(event, h11.Data):
+                if len(event.data)+len(body) > MAX_BODY:
+                    raise TooLarge
+                body.extend(event.data)
+            elif isinstance(event, h11.EndOfMessage):
+                return request, body
+            else:
+                raise Invalid("Expected one HTTP request")
+
+    def start(self, status, sse=False):
+        mime = b"text/event-stream" if sse else b"application/json"
+        headers = [(b"Content-Type", mime+b"; charset=utf-8"), (b"Connection", b"close"),
+                   (b"Cache-Control", b"no-cache")]
+        if sse:
+            headers.append((b"X-Accel-Buffering", b"no"))
+        self.started, self.sse = True, sse
+        self.writer.write(self.conn.send(h11.Response(status_code=status, headers=headers)))
+
+    async def send(self, data=b"", end=False):
+        if data:
+            self.writer.write(self.conn.send(h11.Data(data=data)))
+        if end:
+            self.writer.write(self.conn.send(h11.EndOfMessage()))
+        try:
+            await asyncio.wait_for(self.writer.drain(), 3)
+        except asyncio.TimeoutError as exc:
+            raise ConnectionError("Egress deadline") from exc
+        self.last = time.monotonic()
+
+    async def reply(self, status, obj):
+        if not self.started:
+            self.start(status)
+        if self.sse:
+            await self.send(b"data: "+dump(obj)+b"\n\n", end=True)
+        else:
+            await self.send(dump(obj), end=True)
+
+    async def probe(self):
+        if self.writer.is_closing() or self.reader.exception():
+            raise ConnectionError("Disconnected")
+        # A FIN might only be shutdown(SHUT_WR). Probe the write side using
+        # valid whitespace, not a token, before deciding to cancel.
+        eof = self.reader.at_eof()
+        if eof and not self.started:
+            self.start(200)
+        if eof or (self.sse and time.monotonic()-self.last >= 1):
+            await self.send(b": alive\n\n" if self.sse else b" ")
+
+
+async def complete(http, worker, codec, model, chat, prompt, reuse):
+    base = {"id": "chatcmpl-"+uuid.uuid4().hex, "created": int(time.time()), "model": model}
+    parser = Parser(chat)
+    count = cached = 0
+    finish = "length"
+
+    async def emit(delta, reason=None):
+        choice = {"index": 0, "delta": delta, "finish_reason": reason}
+        event = dict(base, object="chat.completion.chunk", choices=[choice])
+        await http.send(b"data: "+dump(event)+b"\n\n")
+
+    if chat.stream:
+        http.start(200, sse=True)
+        await emit({"role": "assistant"})
+
+    async def consume(hit, ids):
+        nonlocal count, cached, finish
+        cached = hit
+        await http.probe()
+        for token in ids:
+            count += 1
+            if token == EOS:
+                finish = "stop"
+                break
+            for delta in parser.feed(codec.piece(token)):
+                if chat.stream:
+                    await emit(delta)
+            if parser.stopped:
+                # Even a stop inside one accepted block retires the whole
+                # native tip. Never publish or bill its remaining tokens.
+                finish = "stop"
+                return False
+        return True
+
+    await worker.run(prompt, chat.limit, reuse, consume)
+    deltas, reason, message = parser.finish(finish)
+    reusable = not parser.stopped and (reason == "tool_calls" or parser.state in parser.text)
+    usage = {"prompt_tokens": len(prompt), "completion_tokens": count,
+             "total_tokens": len(prompt)+count, "prompt_tokens_details": {"cached_tokens": cached}}
+    if not chat.stream:
+        choice = {"index": 0, "message": message, "finish_reason": reason}
+        await http.reply(200, dict(base, object="chat.completion", choices=[choice], usage=usage))
+        return reusable
+    for delta in deltas:
+        await emit(delta)
+    await emit({}, reason)
+    if chat.usage:
+        event = dict(base, object="chat.completion.chunk", choices=[], usage=usage)
+        await http.send(b"data: "+dump(event)+b"\n\n")
+    await http.send(b"data: [DONE]\n\n", end=True)
+    return reusable
+
+
+class Service:
+    def __init__(self, worker, codec, model="Hy4.1-flash-INT4"):
+        self.worker, self.codec, self.model = worker, codec, model
+        self.active = False
+        self.domain = None
+        self.clients = set()
+
+    async def route(self, http):
+        request, body = await asyncio.wait_for(http.read(), 10)
+        path = request.target.split(b"?", 1)[0]
+        if request.method == b"GET" and path == b"/v1/models":
+            model = {"id": self.model, "object": "model", "owned_by": "tencent", "created": 0}
+            return await http.reply(200, {"object": "list", "data": [model]})
+        if request.method == b"GET" and path in (b"/health/live", b"/health/ready"):
+            ok = path == b"/health/live" or (self.worker.ready and not self.active)
+            return await http.reply(200 if ok else 503, {"ok": ok})
+        if path != b"/v1/chat/completions" or request.method != b"POST":
+            return await http.reply(404, error(404, "Unknown endpoint"))
+        if self.active:
+            return await http.reply(429, error(429, "One active sequence; retry later"))
+        if not self.worker.ready:
+            return await http.reply(503, error(503, "Target unavailable"))
+        headers = dict(request.headers)
+        mime = headers.get(b"content-type", b"application/json").split(b";", 1)[0]
+        require(mime.strip().lower() == b"application/json", "Expected application/json")
+        session = headers.get(b"x-hy-session")
+        require(not session or len(session) <= 128, "Session key too long")
+        self.active = True
+        try:
+            chat = parse(loads(body.decode("utf-8")), self.model)
+            prompt = await asyncio.to_thread(self.codec.encode, chat)
+            require(prompt and len(prompt)+chat.limit <= self.worker.capacity, "Context limit exceeded")
+            # Process-local fixed model, tokenizer, template, text positions
+            # and KV ABI. Only opt in within a trusted local session.
+            domain = (session, chat.effort) if session else None
+            reuse = domain is not None and domain == self.domain
+            # A native "done" is not yet a delivered assistant response.
+            # A failed final parse or write must leave the next turn cold.
+            self.domain = None
+            if await complete(http, self.worker, self.codec, self.model, chat, prompt, reuse):
+                self.domain = domain
+        finally:
+            self.active = False
+
+    async def connect(self, reader, writer):
+        if len(self.clients) >= MAX_CONNECTIONS:
+            writer.close()
+            return
+        self.clients.add(writer)
+        http = HTTP(reader, writer)
+        try:
+            try:
+                await self.route(http)
+            except TooLarge:
+                await http.reply(413, error(413, "Request too large"))
+            except (Invalid, UnicodeDecodeError, h11.RemoteProtocolError) as exc:
+                await http.reply(400, error(400, str(exc) if isinstance(exc, Invalid) else "Bad request"))
+            except OutputError:
+                await http.reply(502, error(502, "Malformed model output"))
+            except asyncio.TimeoutError:
+                status = 504 if http.started else 408
+                await http.reply(status, error(status, "Deadline exceeded"))
+            except (ValueError, RuntimeError, OSError) as exc:
+                if isinstance(exc, ConnectionError):
+                    raise
+                await http.reply(503, error(503, "Target unavailable"))
+        except (OSError, h11.ProtocolError):
+            pass  # Peer left. Worker.run drains before propagating a failed write.
+        finally:
+            self.clients.discard(writer)
+            writer.close()
+            try:
+                await asyncio.wait_for(writer.wait_closed(), 2)
+            except (OSError, asyncio.TimeoutError):
+                writer.transport.abort()
+
+    async def listen(self, port):
+        return await asyncio.start_server(self.connect, "127.0.0.1", port, limit=MAX_HEAD)

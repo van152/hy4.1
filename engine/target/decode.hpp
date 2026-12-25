@@ -1,0 +1,182 @@
+#pragma once
+
+#include "state.hpp"
+#include "../kernels/moe.hpp"
+#include "../runtime/hybrid.hpp"
+#include <chrono>
+#include <functional>
+
+namespace hy4::target {
+
+constexpr int eos = 120025;
+static_assert(max_batch == runtime::block);
+
+struct Round {
+    int position, anchor, committed;
+    runtime::Proposal draft{}, pre_norm{};
+    bool drafted = false, audited = false;
+    int suffix_order = 0, shared = 0, agreement = 0;
+    std::vector<int> predictions;
+    StepStats stats;
+    double forecast_bytes = 0, price = 0, draft_us = 0, readback_us = 0, verify_us, wall_us;
+};
+
+struct Generation {
+    std::vector<int> tokens;
+    std::vector<Round> rounds;
+    double prefill_us = 0, decode_us = 0;
+    bool cancelled = false;
+};
+
+using Draft = std::function<runtime::Proposal(int,const runtime::TargetPrefix&,double*)>;
+struct Options {
+    bool adaptive = true, pre_norm = false, audit = false;
+    // Called only after a complete append and rewind. Empty span = prefill
+    // checkpoint. Return false to drain without publishing this request's tip.
+    std::function<bool(const int*,int)> progress;
+};
+
+inline runtime::TargetPrefix prefix(const Capture& c, bool pre_norm = false) {
+    auto h = pre_norm ? c.collapsed : c.hidden;
+    if (!h || c.k < 1 || c.k > max_batch || c.length < c.k)
+        throw std::logic_error("no committed target row");
+    runtime::TargetPrefix p{h+(c.k-1)*runtime::width,c.length,{},{}};
+    for (size_t i = 0; i < runtime::shared_layers.size(); ++i) {
+        int l = runtime::shared_layers[i];
+        p.kv[i] = c.kv[l];
+        p.selected[i] = c.selected[l];
+    }
+    p.validate();
+    return p;
+}
+
+// Seed from short HOT runs. These are forecasts, not a calibrated latency
+// model. Learn unique host panels per *attempted* extra row, including rejects.
+// Estimate opportunity cost from committed throughput, excluding prefill.
+struct Forecast {
+    double one = 300, extra = 200, price = .017, draft_ms = 4;
+    void panels(size_t jobs, int rows) {
+        if (rows == 1) one = .75*one + .25*jobs;
+        else extra = .75*extra + .25*std::clamp((jobs-one)/(rows-1),0.,double(routes*41));
+    }
+    runtime::VerifyCost cost() const {
+        runtime::VerifyCost c(price,1);
+        c.draft_ms = draft_ms;
+        for (int i = 0; i < max_batch; ++i) {
+            c.cold_bytes[i] = (one+i*extra)*sizeof(Expert);
+            c.other_ms[i] = 6*i; // marginal non-panel work, shared fixed cost cancels
+        }
+        return c;
+    }
+    void observe(const Round& r) {
+        panels(r.stats.cold_jobs,int(r.predictions.size()));
+        if (r.drafted) draft_ms = .75*draft_ms + .25*r.draft_us/1000;
+        if (r.wall_us > 0)
+            price = .75*price + .25*std::clamp(1000*r.committed/r.wall_us,.001,.1);
+    }
+};
+
+inline int best(const float* row) {
+    auto p = std::max_element(row,row+runtime::vocab);
+    if (!std::isfinite(*p)) throw std::runtime_error("nonfinite target");
+    return int(p-row);
+}
+
+// Backend has already matched and retained a strict prefix of prompt. Replay
+// at least one row so the last logits, capture and recall are always fresh.
+template<class Backend>
+Generation drive(Backend& target, const std::vector<int>& prompt, int count,
+                 const Draft& draft, const Options& opt) {
+    if (prompt.empty() || count <= 0 || size_t(target.length()) >= prompt.size() ||
+        (opt.audit && !draft))
+        throw std::invalid_argument("expected uncached prompt tail and positive count");
+    using Clock = std::chrono::steady_clock;
+    auto us = [](Clock::time_point start) {
+        return std::chrono::duration<double,std::micro>(Clock::now()-start).count();
+    };
+    Generation result{};
+    auto& output = result.tokens;
+    output.reserve(count);
+    result.rounds.reserve(count-1);
+    auto publish = [&](int n) {
+        if (opt.progress && !opt.progress(output.data()+output.size()-n,n)) {
+            target.rewind(0);
+            result.cancelled = true;
+        }
+        return !result.cancelled;
+    };
+    Forecast forecast;
+    auto started = Clock::now();
+    for (size_t i = target.length(); i < prompt.size(); i += max_batch) {
+        auto end = std::min(prompt.size(),i+max_batch);
+        StepStats stats;
+        auto logits = target.append({prompt.begin()+i,prompt.begin()+end},nullptr,{},&stats);
+        forecast.panels(stats.cold_jobs,int(end-i));
+        if (end == prompt.size()) output.push_back(best(logits.data()+logits.size()-runtime::vocab));
+        if (!publish(int(output.size()))) return result;
+    }
+    runtime::SuffixIndex history;
+    history.reset(prompt.data(),int(prompt.size()));
+    result.prefill_us = us(started);
+    started = Clock::now();
+    while (int(output.size()) < count && output.back() != eos) {
+        auto begin = Clock::now();
+        auto& r = result.rounds.emplace_back();
+        r.position = target.length();
+        r.anchor = output.back();
+        int cap = std::min(max_batch,count-int(output.size()));
+        auto cost = forecast.cost();
+        auto propose = [&](int anchor) {
+            auto t = Clock::now();
+            r.drafted = true;
+            r.draft = draft(anchor,prefix(target.capture(),!opt.audit && opt.pre_norm),&r.readback_us);
+            r.draft_us = us(t);
+            return r.draft;
+        };
+        runtime::HybridPlan plan;
+        plan.ids[0] = r.anchor;
+        if (opt.audit) {
+            // Identical serial anchor, KV, position, precision and selection.
+            // No width censoring, and no extra target forward.
+            propose(r.anchor);
+            r.pre_norm = draft(r.anchor,prefix(target.capture(),true),nullptr);
+            r.audited = true;
+        } else if (draft && opt.adaptive) {
+            plan = runtime::hybrid(history,r.anchor,cost,propose,cap);
+        } else if (draft && cap > 1) {
+            auto d = propose(r.anchor);
+            for (int i = 0; i < cap-1; ++i) {
+                int id = d.ids[i];
+                if (unsigned(id) >= runtime::vocab || id == eos || id == runtime::pad ||
+                    id == 120120 || id == 120124) break;
+                plan.ids[plan.rows++] = id;
+            }
+        }
+        r.suffix_order = plan.order;
+        r.shared = plan.shared;
+        r.agreement = plan.agreement;
+        r.price = cost.tokens_per_ms;
+        r.forecast_bytes = cost.cold_bytes[plan.rows-1];
+        auto verify = Clock::now();
+        auto logits = target.append({plan.ids,plan.ids+plan.rows},nullptr,{},&r.stats);
+        for (int j = 0; j < plan.rows; ++j)
+            r.predictions.push_back(best(logits.data()+j*runtime::vocab));
+        r.verify_us = us(verify);
+
+        // Proposals exclude EOS. The last emitted argmax (correction or
+        // bonus) is the next pending anchor, not a cached input this round.
+        r.committed = 1+plan.accepted(r.predictions.data());
+        if (r.committed < plan.rows) target.rewind(r.position+r.committed);
+        history.append(plan.ids,r.committed);
+        output.insert(output.end(),r.predictions.begin(),r.predictions.begin()+r.committed);
+        if (target.length() != int(prompt.size()+output.size()-1) || target.length() != history.size())
+            throw std::logic_error("broken speculative prefix");
+        r.wall_us = us(begin);
+        forecast.observe(r);
+        if (!publish(r.committed)) break;
+    }
+    result.decode_us = us(started);
+    return result;
+}
+
+} // namespace hy4::target

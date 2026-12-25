@@ -1,14 +1,9 @@
 #pragma once
 
 #include "weights.hpp"
+#include "proposal.hpp"
 
 namespace hy4::runtime {
-
-constexpr int queries = block-1;
-struct Proposal {
-    int ids[queries];
-    float confidence[queries];
-};
 
 struct DraftResult {
     Proposal proposals;
@@ -22,13 +17,15 @@ public:
     explicit DFly(Weights&, Activations = Activations::dynamic_fp8);
     ~DFly();
 
-    // Greedy text decode on the binding GPU. target_hidden = [3072] device BF16 after
-    // target HC collapse, BEFORE target final norm. cache ends immediately
+    // Greedy text decode on the binding GPU. target_hidden = [3072] device BF16
+    // after model.norm, before DFly's own hnorm. Cache ends immediately
     // before anchor. Override position for a text continuation after mRoPE.
     // One request per instance; synchronizes stream once, after the last LC.
     using Marker = void (*)(const char*, hipStream_t);  // optional profiling only
     Proposal propose(int anchor, const BF* target_hidden, const Cache& cache,
                      hipStream_t stream = nullptr, int position = -1, Marker mark = nullptr);
+    Proposal propose(int anchor, const TargetPrefix&, hipStream_t stream = nullptr,
+                     double* readback_us = nullptr);
     // Graph-safe submission. Returned device result belongs to this instance;
     // inspect invalid before use. The caller must serialize reuse. A capture
     // binds all pointers, positions, the anchor, and the exact selection views.
