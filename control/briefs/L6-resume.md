@@ -1,0 +1,1 @@
+Continue from where you hit the step limit. Finish verifying your sub-3ms DFly2.1 7-query drafter (GPU0 & GPU1, 64 & 2048 history, 7/7 top-1 parity) + Suffix/adaptive-width selector on `oak-direct`, write `control/ledger/L6-dfly-sub3ms.json`, commit to `exp/L6-dfly-sub3ms`, and push to `origin`.

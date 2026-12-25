@@ -1,0 +1,1 @@
+Continue from where you hit the step limit. Finish verifying your sync-kill K=1 speedup + end-to-end DFly2.1 speculative decode parity, real `AL`, and net tok/s on `oak-direct`, write `control/ledger/L7-spec-e2e-and-sync-kill.json`, commit to `exp/L7-spec-e2e-and-sync-kill`, and push to `origin`.

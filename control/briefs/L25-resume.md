@@ -1,0 +1,1 @@
+Continue from where you hit the step limit. Make sure the verdict checker also rejects the 7+1 zero-qualifying-miss fixture and PowerShell is wired to the hardened entry (per R1-W16's note). Finish running `bench/offline_gate.py` + all negative tests, write `control/ledger/L25-recovery-hardening-and-gate.json`, and commit cleanly to `exp/L25-recovery-hardening-and-gate`.
