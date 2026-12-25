@@ -1,11 +1,19 @@
 #include "dfly.hpp"
 #include "draft_mla.hpp"
+#include <chrono>
 
 namespace hy4::runtime {
 namespace {
 using namespace ops;
 constexpr int mask = 120009, ff = 9216, dim = queries*width, rank = 128;
 const std::string prefix = "model.dfly_layers.";
+
+using Views = std::array<mla::History,shared_layers.size()>;
+
+__global__ void cast_hidden(const float* x, BF* y) {
+    int i = blockIdx.x*blockDim.x+threadIdx.x;
+    y[i] = bf(x[i]);
+}
 
 struct Output {
     Proposal proposals;
@@ -136,6 +144,7 @@ struct DFly::Impl {
     DeviceBuffer<BF> logits{queries*vocab}, delta{vocab};
     DeviceBuffer<float> qdq_buf{queries*ff};
     DeviceBuffer<Output> output{1};
+    DeviceBuffer<BF> collapsed{width};
 
     Impl(Weights& w, Activations mode) : lc(w), act(mode) {
         embed = static_cast<const BF*>(dense(w,"model.embed_tokens",vocab,width).weight);
@@ -151,7 +160,7 @@ struct DFly::Impl {
         head = fp8(w,prefix+"lm_head",vocab,width);
     }
 
-    void decode(Quant q, const Decoder& l, LayerView history, int pos) {
+    void decode(Quant q, const Decoder& l, mla::History history, int pos) {
         auto s = q.stream;
         normalize<<<queries,256,0,s>>>(hidden.ptr,l.input,x.ptr,width,width);
         project(s,l.q_a,x.ptr,a.ptr,queries);
@@ -172,9 +181,9 @@ struct DFly::Impl {
         add<<<dim/256,256,0,s>>>(hidden.ptr,x.ptr);
     }
 
-    Proposal run(int anchor, const BF* target, const Cache& cache, hipStream_t s, int pos) {
-        if (anchor < 0 || anchor >= vocab || !target || cache.device() != 0 ||
-            cache.active() || pos < 0 || pos > 1048576-queries)
+    Proposal run(int anchor, const BF* target, const Views& views, hipStream_t s, int pos,
+                 double* readback_us = nullptr) {
+        if (anchor < 0 || anchor >= vocab || !target || pos < 0 || pos > 1048576-queries)
             throw std::invalid_argument("draft input");
         Quant q{s,act == Activations::dynamic_fp8 ? qdq_buf.ptr : nullptr};
         HY4_HIP(hipMemsetAsync(output.ptr,0,sizeof(Output),s));
@@ -183,7 +192,7 @@ struct DFly::Impl {
         project(s,eh,x.ptr,a.ptr,1);
         fuse<<<dim/256,256,0,s>>>(anchor,embed,a.ptr,gate[0],gate[1],gate[2],hidden.ptr);
         for (int i = 0; i < 5; ++i)
-            decode(q,layers[i],cache.view(shared_layers[i]),pos);
+            decode(q,layers[i],views[i],pos);
         normalize<<<queries,256,0,s>>>(hidden.ptr,final_norm,hidden.ptr,width,width);
         q.draft(head,hidden.ptr,logits.ptr,true);
         for (int i = 0; i < queries; ++i) {
@@ -201,8 +210,11 @@ struct DFly::Impl {
         }
         HY4_HIP(hipGetLastError());
         Output result;
+        auto started = std::chrono::steady_clock::now();
         HY4_HIP(hipMemcpyAsync(&result,output.ptr,sizeof result,hipMemcpyDeviceToHost,s));
         HY4_HIP(hipStreamSynchronize(s));
+        if (readback_us) *readback_us = std::chrono::duration<double,std::micro>(
+            std::chrono::steady_clock::now()-started).count();
         if (result.invalid) throw std::runtime_error("invalid target index or nonfinite draft");
         return result.proposals;
     }
@@ -211,7 +223,25 @@ struct DFly::Impl {
 DFly::DFly(Weights& w, Activations act) : impl_(std::make_unique<Impl>(w,act)) {}
 DFly::~DFly() = default;
 Proposal DFly::propose(int anchor, const BF* target, const Cache& cache, hipStream_t s, int pos) {
-    return impl_->run(anchor,target,cache,s,pos == -1 ? cache.size() : pos);
+    if (cache.device() != 0 || cache.active()) throw std::invalid_argument("draft cache");
+    Views views{};
+    for (size_t i = 0; i < views.size(); ++i) {
+        auto v = cache.view(shared_layers[i]);
+        views[i] = {v.kv,nullptr,v.selected,v.end};
+    }
+    return impl_->run(anchor,target,views,s,pos == -1 ? cache.size() : pos);
+}
+Proposal DFly::propose(int anchor, const TargetPrefix& p, hipStream_t s, double* readback_us) {
+    if (!p.collapsed || p.length < 1 || p.length > 1048576-queries ||
+        anchor < 0 || anchor >= vocab) throw std::invalid_argument("draft prefix");
+    Views views{};
+    for (size_t i = 0; i < views.size(); ++i) {
+        if (!p.kv[i] || (p.length > topk && !p.selected[i]))
+            throw std::invalid_argument("missing target tap");
+        views[i] = {nullptr,p.kv[i],p.selected[i],p.length};
+    }
+    cast_hidden<<<width/256,256,0,s>>>(p.collapsed,impl_->collapsed.ptr);
+    return impl_->run(anchor,impl_->collapsed.ptr,views,s,p.length,readback_us);
 }
 const BF* DFly::normalized_hidden() const { return impl_->hidden.ptr; }
 const BF* DFly::logits() const { return impl_->logits.ptr; }

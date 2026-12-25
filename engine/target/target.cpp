@@ -25,10 +25,11 @@ struct Cache {
     int capacity, groups;
     int slot[layers];
     Floats kv, tokens, pooled, swa, dsa, group, scores;
-    Buffer<int> ids{2048};
+    Buffer<int> ids;
     explicit Cache(const Catalog& c, int n)
         : capacity(n), groups((n+3)/4), kv(layers*n*576), tokens(dsa_count*n*128),
-          pooled(dsa_count*groups*128), swa(n*64), dsa(n*64), group(groups*64), scores(groups) {
+          pooled(dsa_count*groups*128), swa(n*64), dsa(n*64), group(groups*64), scores(groups),
+          ids(n > 2048 ? dsa_count*batch*2048 : 1) {
         int sparse = 0;
         for (int i = 0; i < layers; ++i) {
             auto shape = c.at(prefix(i)+"self_attn.learnable_sink_param").shape;
@@ -41,6 +42,7 @@ struct Cache {
         angles(dsa.p,n,1,1.e7f);
         angles(group.p,groups,4,1.e7f);
     }
+    int* selection(int i, int b) const { return ids.p+(slot[i]*batch+b)*2048; }
     float* latent(int i) const { return kv.p+i*capacity*576; }
 };
 
@@ -150,11 +152,11 @@ struct Target::Impl {
             if (prune) r.timed(Profile::dsa_index,[&] {
                 select_keys(a.index_q.p+b*2048,a.factors.p+b*16,
                             cache.pooled.p+cache.slot[i]*cache.groups*128,length,
-                            cache.scores.p,cache.ids.p,r.s);
+                            cache.scores.p,cache.selection(i,b),r.s);
             });
             r.timed(sparse ? Profile::dsa_mla : Profile::swa_mla,[&] {
                 MLA job{kv_b,nullptr,a.q.p+b*size,a.gate.p+b*size,sink,
-                        prune ? cache.ids.p : nullptr,h,cache.capacity,length,
+                        prune ? cache.selection(i,b) : nullptr,h,cache.capacity,length,
                         a.absorbed.p,a.splits.p,a.context.p,a.attention.p+b*size,
                         cache.latent(i),sparse ? 2048 : 512};
                 mla(job,r.s);
@@ -250,8 +252,8 @@ int Target::length() const { return int(impl_->history.size()); }
 
 void Target::rewind(int n) {
     if (n < 0 || n > length()) throw std::out_of_range("rewind");
+    impl_->last = std::max(0,impl_->last-(length()-n));
     impl_->history.resize(n);
-    impl_->last = 0;
 }
 
 vector<float> Target::append(const vector<int>& ids, Profile* prof, Trace trace, StepStats* stats) {
@@ -268,6 +270,7 @@ vector<float> Target::append(const vector<int>& ids, Profile* prof, Trace trace,
     HY4_HIP(hipSetDevice(0));
     Run r{length(),int(ids.size()),impl_->queue.s,prof,std::move(trace),stats};
     impl_->history.insert(impl_->history.end(),ids.begin(),ids.end());
+    impl_->last = 0;
     try {
         auto result = impl_->forward(r,batch_ids);
         impl_->last = r.k;
@@ -281,7 +284,11 @@ vector<float> Target::append(const vector<int>& ids, Profile* prof, Trace trace,
 Capture Target::capture() const {
     if (!impl_->last) throw std::logic_error("no live target output");
     Capture result{impl_->a.mix.p,impl_->a.branch.p,{},length(),impl_->last};
-    for (int i = 0; i < layers; ++i) result.kv[i] = impl_->cache.latent(i);
+    for (int i = 0; i < layers; ++i) {
+        result.kv[i] = impl_->cache.latent(i);
+        if (length() > 2048 && impl_->cache.slot[i] >= 0)
+            result.selected[i] = impl_->cache.selection(i,result.k-1);
+    }
     return result;
 }
 } // namespace hy4::target

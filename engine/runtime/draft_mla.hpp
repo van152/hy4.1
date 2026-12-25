@@ -33,6 +33,13 @@ __global__ void absorb(const BF* q, const BF* w, float* out) {
 
 // The target selection may contain -1 holes. Preserve order and append
 // causal draft slots AFTER the valid history (not inside the 2048 cap).
+struct History {
+    const BF* kv;
+    const float* kv_f32;
+    const int* selected;
+    int end;
+};
+
 struct Selection {
     int ids[topk], n;
 };
@@ -41,7 +48,7 @@ __global__ void compact(const int* ids, int end, Selection* out, int* error) {
     int t = threadIdx.x, count = 0;
     int local[8];
     for (int i = 0; i < 8; ++i) {
-        int j = ids ? ids[8*t+i] : -1;
+        int j = ids ? ids[8*t+i] : (8*t+i < end ? 8*t+i : -1);
         if (j >= end || j < -1) atomicExch(error,1);
         if (j >= 0 && j < end) local[count++] = j;
     }
@@ -60,10 +67,18 @@ __global__ void compact(const int* ids, int end, Selection* out, int* error) {
 
 // Gather once per layer, rather than following a dependent sparse index
 // inside each of 7 queries x 32 heads x two attention passes.
-__global__ void gather(const BF* cache, const BF* temp, const Selection* sel, BF* rows) {
+__global__ void gather(History history, const BF* temp, const Selection* sel, BF* rows) {
     int i = blockIdx.x, d = threadIdx.x;
     if (i >= sel->n+queries || d >= kv_dim/8) return;
-    const BF* src = i < sel->n ? cache+sel->ids[i]*kv_dim : temp+(i-sel->n)*kv_dim;
+    if (i < sel->n && history.kv_f32) {
+        // The target keeps adjacent RoPE pairs and FP32 accumulators. Round
+        // only recalled keys, never overwrite or mirror speculative history.
+        auto src = history.kv_f32 + sel->ids[i]*kv_dim + d*8;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) rows[i*kv_dim+d*8+j] = bf(src[j]);
+        return;
+    }
+    const BF* src = i < sel->n ? history.kv+sel->ids[i]*kv_dim : temp+(i-sel->n)*kv_dim;
     reinterpret_cast<uint4*>(rows+i*kv_dim)[d] = reinterpret_cast<const uint4*>(src)[d];
 }
 
@@ -144,13 +159,13 @@ struct Scratch {
     DeviceBuffer<Selection> sel{1};
     DeviceBuffer<BF> rows{stride*kv_dim};
     DeviceBuffer<float> latent_state{queries*nh*latent}, prob{queries*nh*stride};
-    void attend(hipStream_t s, const LayerView& history, int pos, BF* q, BF* kv,
+    void attend(hipStream_t s, History history, int pos, BF* q, BF* kv,
                 const BF* w, const BF* sink, BF* gate, int* error) {
         auto* x = latent_state.ptr;
         compact<<<1,256,0,s>>>(history.selected,history.end,sel.ptr,error);
         rotate<<<queries*(nh+1),32,0,s>>>(q,kv,pos);
         absorb<<<dim3(latent/128,nh),128,0,s>>>(q,w,x);
-        gather<<<stride,128,0,s>>>(history.kv,kv,sel.ptr,rows.ptr);
+        gather<<<stride,128,0,s>>>(history,kv,sel.ptr,rows.ptr);
         scores<<<dim3((stride+7)/8,nh),256,0,s>>>(rows.ptr,sel.ptr,q,x,prob.ptr);
         softmax<<<queries*nh,256,0,s>>>(prob.ptr,sink,sel.ptr);
         mix<<<dim3(latent/128,nh),128,0,s>>>(rows.ptr,sel.ptr,prob.ptr,x);

@@ -34,6 +34,7 @@ struct Capture {
     const float *collapsed, *hidden; // [k,3072] before / after model.norm
     std::array<const float*,layers> kv; // [length,576] per layer
     int length, k;
+    std::array<const int*,layers> selected{}; // last row, null for dense prefix
 };
 
 class Target {
@@ -47,6 +48,7 @@ public:
     std::vector<float> append(const std::vector<int>& ids, Profile* = nullptr, Trace = {},
                               StepStats* = nullptr);
     int length() const;
+    // Keeping a nonempty prefix of the last append also trims its capture.
     void rewind(int length);
     Capture capture() const;
 private:

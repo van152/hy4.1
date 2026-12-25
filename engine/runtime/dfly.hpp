@@ -10,6 +10,15 @@ struct Proposal {
     float confidence[queries];
 };
 
+// Linear target prefix ending immediately before the anchor. Device pointers
+// in shared_layers order; selected[i] is null for an unpruned causal prefix.
+struct TargetPrefix {
+    const float* collapsed;
+    int length;
+    std::array<const float*,shared_layers.size()> kv;
+    std::array<const int*,shared_layers.size()> selected;
+};
+
 enum class Activations { dynamic_fp8, bf16 };
 
 class DFly {
@@ -23,6 +32,8 @@ public:
     // One request per instance; synchronizes stream once, after the last LC.
     Proposal propose(int anchor, const BF* target_hidden, const Cache& cache,
                      hipStream_t stream = nullptr, int position = -1);
+    Proposal propose(int anchor, const TargetPrefix&, hipStream_t stream = nullptr,
+                     double* readback_us = nullptr);
     const BF* normalized_hidden() const;  // [7,3072], for head-only parity
     const BF* logits() const;   // corrected device [7,vocab], until next call
 

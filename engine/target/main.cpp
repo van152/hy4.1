@@ -1,4 +1,5 @@
 #include "runtime.hpp"
+#include "spec.hpp"
 #include <atomic>
 #include <cmath>
 #include <fstream>
@@ -190,6 +191,47 @@ void exercise(Target& target, const vector<int>& prompt, int blocks, const Trace
     }
 }
 
+void report(const Generation& g, const string& mode) {
+    size_t cold = 0, copies = 0, waits = 0;
+    double cpu = 0, sync = 0;
+    for (const auto& r : g.rounds) {
+        cold += r.stats.cold_jobs*sizeof(Expert);
+        copies += r.stats.bytes;
+        waits += r.stats.waits;
+        cpu += r.stats.cpu_us;
+        sync += r.stats.wait_us;
+        if (mode == "serial") continue;
+        cout << R"({"pos":)" << r.position << R"(,"anchor":)" << r.anchor
+             << R"(,"width":)" << r.predictions.size() << R"(,"commit":)" << r.committed
+             << R"(,"pressure":)" << r.pressure << R"(,"draft_us":)" << r.draft_us
+             << R"(,"draft_readback_us":)" << r.readback_us
+             << R"(,"verify_us":)" << r.verify_us << R"(,"round_us":)" << r.wall_us
+             << R"(,"cold_bytes":)" << r.stats.cold_jobs*sizeof(Expert)
+             << R"(,"copy_bytes":)" << r.stats.bytes << R"(,"cpu_us":)" << r.stats.cpu_us
+             << R"(,"waits":)" << r.stats.waits << R"(,"sync_us":)" << r.stats.wait_us
+             << R"(,"aio_us":)" << r.stats.aio_wait_us << R"(,"target":)";
+        Measurement::print(r.predictions);
+        if (r.drafted) {
+            cout << R"(,"draft":)";
+            Measurement::print(vector<int>(std::begin(r.draft.ids),std::end(r.draft.ids)));
+            cout << R"(,"confidence":)";
+            Measurement::print(vector<float>(std::begin(r.draft.confidence),std::end(r.draft.confidence)));
+        }
+        cout << "}\n";
+    }
+    size_t decoded = g.tokens.size()-1;
+    cout << R"({"mode":")" << mode << R"(","rounds":)" << g.rounds.size()
+         << R"(,"decoded":)" << decoded << R"(,"prefill_us":)" << g.prefill_us
+         << R"(,"wall_us":)" << g.decode_us << R"(,"cpu_us":)" << cpu
+         << R"(,"sync_us":)" << sync << R"(,"waits":)" << waits
+         << R"(,"cold_bytes":)" << cold << R"(,"copy_bytes":)" << copies
+         << R"(,"tok_s":)" << (decoded ? 1e6*decoded/g.decode_us : 0.)
+         << R"(,"AL":)" << (decoded ? double(decoded)/g.rounds.size() : 0.)
+         << R"(,"tokens":)";
+    Measurement::print(g.tokens);
+    cout << "}\n";
+}
+
 int number(const char* text) {
     size_t end;
     int n = std::stoi(text,&end);
@@ -202,8 +244,9 @@ int main(int argc, char** argv) try {
     using namespace hy4;
     using namespace hy4::target;
     cout << std::unitbuf << std::setprecision(12);
-    if (argc < 4) throw std::invalid_argument("target MODEL parity DIR | bench BLOCKS | speed BLOCKS | decode N ID...");
+    if (argc < 4) throw std::invalid_argument("target MODEL parity DIR | bench BLOCKS | speed BLOCKS | {decode|spec|check|check8} N ID...");
     string mode = argv[2];
+    bool speculative = mode == "spec" || mode == "check" || mode == "check8";
     Trace trace;
     int count = 1;
     vector<int> prompt{802,8778,299,12749,341};
@@ -218,7 +261,7 @@ int main(int argc, char** argv) try {
     } else if ((mode == "bench" || mode == "speed") && argc == 4) {
         count = number(argv[3]);
         if (count < 1 || count > 8) throw std::invalid_argument("expected 1..8 blocks");
-    } else if (mode == "decode" && argc >= 5) {
+    } else if ((mode == "decode" || speculative) && argc >= 5) {
         count = number(argv[3]);
         prompt.clear();
         for (int i = 4; i < argc; ++i) {
@@ -238,7 +281,7 @@ int main(int argc, char** argv) try {
     Budget budget;
     budget.readers = 12;
     budget.omit_vision = true;
-    budget.omit_draft = true;
+    budget.omit_draft = !speculative;
     budget.gpu_overhead = 512*MiB;
     Model model(catalog,budget);
     auto& p = model.placement();
@@ -246,9 +289,26 @@ int main(int argc, char** argv) try {
          << ',' << p.gpu_experts[1] << ',' << experts-p.gpu_experts[0]-p.gpu_experts[1]
          << R"(],"payload_bytes":[)" << p.gpu_bytes[0] << ',' << p.gpu_bytes[1] << ',' << p.host_bytes
          << R"(],"capacity":)" << cap << "}\n";
-    affinity.restore();
     Target target(catalog,model,cap);
-    if (mode == "decode") {
+    affinity.restore();
+    if (speculative) {
+        HY4_HIP(hipSetDevice(0));
+        hy4::runtime::Weights w(catalog,&model);
+        hy4::runtime::DFly draft(w);
+        Generation reference{};
+        if (mode != "spec") {
+            reference = generate(target,prompt,count);
+            report(reference,"serial");
+            target.rewind(0);
+        }
+        auto result = generate(target,prompt,count,&draft,mode != "check8");
+        report(result,mode == "check8" ? "full" : "adaptive");
+        if (mode != "spec") {
+            if (reference.tokens != result.tokens)
+                throw std::runtime_error("speculative greedy mismatch");
+            cout << R"({"matched":)" << result.tokens.size() << "}\n";
+        }
+    } else if (mode == "decode") {
         vector<float> y;
         for (size_t i = 0; i < prompt.size(); i += max_batch) {
             auto end = std::min(prompt.size(),i+max_batch);

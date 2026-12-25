@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# spec: adaptive generation. check/check8: paired serial reference vs adaptive/full.
 # bash engine/target/run.sh parity | bench [blocks] | speed [blocks] | decode N ID...
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -12,8 +13,8 @@ oracle=/mnt/z/aiproject/hy4-infra/wt/L0-oracle-and-spec
 case ${1:-} in
     parity) [[ $# == 1 ]] ;;
     bench|speed) if [[ $# == 1 ]]; then set -- "$1" 1; fi ;;
-    decode) [[ $# -ge 3 ]] ;;
-    *) echo 'usage: bash run.sh parity | bench [blocks] | speed [blocks] | decode N ID...' >&2; exit 2 ;;
+    decode|spec|check|check8) [[ $# -ge 3 ]] ;;
+    *) echo 'usage: bash run.sh parity | bench [blocks] | speed [blocks] | {decode|spec|check|check8} N ID...' >&2; exit 2 ;;
 esac
 make -s -j4 >&2
 guard() {
