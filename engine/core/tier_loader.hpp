@@ -102,6 +102,7 @@ struct Budget {
     std::array<size_t, 2> gpu_reserve{768 * MiB, 768 * MiB};
     size_t host_reserve = 2 * GiB;
     unsigned readers = 8;
+    size_t host_limit = SIZE_MAX;  // cap inclusive of staging and reserve
 };
 
 struct Placement {
@@ -110,6 +111,9 @@ struct Placement {
     size_t host_bytes = 0;
     size_t ssd_bytes = 0;
 };
+
+// Dry run; Model repeats this check immediately before allocation.
+Placement plan_placement(const Catalog&, const Budget&);
 
 // Uses live HIP free memory and Linux MemAvailable, fails closed on pressure.
 // Construction materializes every resident byte or throws and releases all arenas.

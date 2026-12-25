@@ -30,7 +30,10 @@ void check_ram(size_t need, size_t reserve) {
                                  std::to_string(reserve/MiB) + " MiB reserve");
 }
 
-Placement plan(const Catalog& catalog, const Budget& budget) {
+}  // namespace
+
+Placement plan_placement(const Catalog& catalog, const Budget& budget) {
+    if (budget.readers == 0 || budget.readers > 32) throw std::invalid_argument("reader count");
     size_t hot = 0, moe = 0;
     Placement p;
     for (auto& [name, t] : catalog.tensors()) {
@@ -57,9 +60,14 @@ Placement plan(const Catalog& catalog, const Budget& budget) {
         left -= p.gpu_experts[d];
     }
     p.host_bytes = left*column;
-    check_ram(p.host_bytes + budget.readers*scratch_bytes, budget.host_reserve);
+    const size_t need = p.host_bytes + budget.readers*scratch_bytes;
+    if (budget.host_limit < budget.host_reserve || need > budget.host_limit-budget.host_reserve)
+        throw std::runtime_error("RAM cap exceeded; reduce context or workspace");
+    check_ram(need, budget.host_reserve);
     return p;
 }
+
+namespace {
 
 // One allocation per (shard, device) instead of per small tensor or a
 // multi-GiB HIP allocation. The anonymous host pool is never file-backed.
@@ -209,8 +217,7 @@ struct Model::Impl {
     std::map<std::string, Entry> entries;
 
     void load(const Catalog& catalog, Budget budget) {
-        if (budget.readers == 0 || budget.readers > 32) throw std::invalid_argument("reader count");
-        layout = plan(catalog, budget);
+        layout = plan_placement(catalog, budget);
         for (const auto& [name, t] : catalog.tensors()) {
             if (t.kind == Kind::engram) continue;
             auto& e = entries.emplace(name, Entry{t,{}}).first->second;
