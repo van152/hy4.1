@@ -5,6 +5,8 @@
 # Example: HY4_TOPOLOGY=B25 HY4_KV=bf16 HY4_VRAM_CASCADE=1 bash run.sh check8 12 802 8778
 # audit: paired serial pre/post-norm proposals. serve [capacity]: locked loopback smoke.
 # bash engine/target/run.sh parity | bench [blocks] | speed [blocks] | decode N ID...
+# HY4_MAX_BATCH=2 bash engine/target/run.sh serve 4096  # A0 no-draft, chunk=0
+# HY4_DFLY=1 or cascade forces C=1. HY4_PREFIX_MIB=0 disables the snapshot pool.
 # HY4_EXPERT_MAP=k1|k8 (live marginal slots), hot|block8 (fixed L8), prefix or file.
 # HY4_KV=fp32|bf16|q8_0 (default fp32 <=4096, bf16 above), HY4_CHUNK=0..1024
 # (default 0 <=4096, 128 above), HY4_COLD=split|cpu|stream. For a controlled
@@ -107,7 +109,9 @@ if [[ $1 == parity ]]; then
     echo "trace $dir" >&2
     set -- parity "$dir"
 fi
-python3 "$q/cache/gpu_lock.py" --owner L17-vram-cascade-and-b25 -- timeout 30s \
+owner=L17-vram-cascade-and-b25
+if [[ $1 == serve ]]; then owner=L22-prefix-tree-and-c2; fi
+python3 "$q/cache/gpu_lock.py" --owner "$owner" -- timeout 30s \
     bash -c '
         set -eu
         guard locked

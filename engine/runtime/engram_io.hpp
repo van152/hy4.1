@@ -18,7 +18,8 @@ public:
     ~Engram();
     // Single caller. One kernel AIO submission across all sites before
     // target compute. A discarded round is drained before buffer reuse.
-    EngramReader::Stats prefetch(History, const int* ids, int n);
+    // With a second history the two IDs are independent decode anchors.
+    EngramReader::Stats prefetch(History, const int* ids, int n, const History* second = nullptr);
     size_t poll_pending();
     const Rows& rows(int layer);  // waits only for this layer; valid until next prefetch
     std::array<Lookup,heads> hash(int layer, int token, History) const;

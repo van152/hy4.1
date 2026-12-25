@@ -1,7 +1,8 @@
 #include "measure.hpp"
 #include "layout.hpp"
 #include "spec.hpp"
-#include "../server/worker.hpp"
+#include "../server/limits.hpp"
+#include "../server/sessions.hpp"
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
@@ -271,7 +272,29 @@ int main(int argc, char** argv) try {
     }
     expert_policy(budget);
     Layout layout{cap,cfg.chunk,cfg.format};
-    layout.reserve(budget);
+    int width = 1;
+    size_t pages = 0;
+    runtime::PrefixTree::Sizes pool{};
+    if (worker) {
+        auto arg = std::getenv("HY4_PREFIX_MIB");
+        auto settings = server::Settings::parse(std::getenv("HY4_MAX_BATCH"),
+            std::getenv("HY4_DFLY"),screening,arg ? number(arg) : 256);
+        auto admission = server::admit(settings,layout,budget,[&](const Budget& b) {
+            try {
+                (void)plan_placement(catalog,b);
+                return true;
+            } catch (const std::runtime_error& e) {
+                std::cerr << "serve placement: " << e.what() << '\n';
+                return false;
+            }
+        });
+        budget = std::move(admission.budget);
+        width = admission.batch;
+        cfg.pair = width == 2;
+        pages = admission.pages;
+        pool = admission.bytes;
+        speculative = !budget.omit_draft;
+    } else layout.reserve(budget);
     Model model(catalog,budget);
     auto& p = model.placement();
     cout << R"({"load_s":)" << elapsed(start)/1e6 << R"(,"ranked":)" << !budget.expert_rank.empty();
@@ -282,6 +305,9 @@ int main(int argc, char** argv) try {
     if (topo == Topology::A0 && budget.expert_map.empty() && budget.expert_order.empty())
         cout << R"(,"experts":[)" << p.gpu_experts[0] << ',' << p.gpu_experts[1] << ','
              << experts-p.gpu_experts[0]-p.gpu_experts[1] << ']';
+    if (worker)
+        cout << R"(,"protocol":2,"max_batch":)" << width << R"(,"dfly":)" << speculative
+             << R"(,"prefix_bytes":[)" << pool[0] << ',' << pool[1] << ']';
     cout << R"(,"expert_slots":[)" << p.gpu_slots[0] << ',' << p.gpu_slots[1] << ','
          << moe_layers*experts-p.gpu_slots[0]-p.gpu_slots[1]
          << R"(],"payload_bytes":[)" << p.gpu_bytes[0] << ',' << p.gpu_bytes[1] << ',' << p.host_bytes
@@ -301,21 +327,44 @@ int main(int argc, char** argv) try {
         }
         if (available_ram() < 2*GiB) throw std::runtime_error("B25 RAM reserve exhausted");
     };
-    if (!speculative) check_headroom();
     affinity.restore();
+    if (worker) {
+        auto tree = target.prefix_tree(pages);
+        auto guard = [&] {
+            std::array<size_t,2> free{};
+            for (int d : {0,1}) {
+                auto info = gpu_info(d);
+                if (info.used > info.total) throw std::runtime_error("invalid VRAM sample");
+                free[d] = std::min(info.hip_free,info.total-info.used);
+            }
+            if (!server::safe_after_load(topo,available_ram(),free))
+                throw std::runtime_error("serve safety reserve exhausted");
+        };
+        if (cfg.pair) {
+            guard();
+            server::serve_pair(target,*tree,cap,std::cin,cout);
+        } else {
+            HY4_HIP(hipSetDevice(target.tail()));
+            std::unique_ptr<runtime::Weights> weights;
+            std::unique_ptr<runtime::DFly> draft;
+            if (speculative) {
+                weights = std::make_unique<runtime::Weights>(catalog,&model);
+                draft = std::make_unique<runtime::DFly>(*weights);
+            }
+            guard();
+            server::serve_serial(target,*tree,cap,[&](const vector<int>& ids, int n, Options opt) {
+                opt.cascade = screening;
+                return generate(target,ids,n,draft.get(),opt);
+            },std::cin,cout);
+        }
+        return 0;
+    }
+    if (!speculative) check_headroom();
     if (speculative) {
         HY4_HIP(hipSetDevice(target.tail()));
         hy4::runtime::Weights w(catalog,&model);
         hy4::runtime::DFly draft(w);
         check_headroom();
-        if (worker) {
-            hy4::server::serve(target,cap,[&](const vector<int>& ids, int n, const Options& opt) {
-                auto options = opt;
-                options.cascade = screening;
-                return generate(target,ids,n,&draft,options);
-            },std::cin,cout);
-            return 0;
-        }
         Options opt;
         opt.cascade = screening;
         opt.adaptive = mode != "check8";

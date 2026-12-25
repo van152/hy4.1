@@ -56,10 +56,19 @@ Memory::Memory(Weights weights, int batch, int first, int end, std::shared_ptr<r
     }
 }
 
-void Memory::prefetch(const Run& r, const vector<int>& history) {
-    runtime::History h;
-    for (int i = std::max(0,r.pos-2); i < r.pos; ++i) h.push(history[i]);
-    auto s = io->prefetch(h,history.data()+r.pos,r.k);
+void Memory::prefetch(const Run& r, const vector<int>& history, const vector<int>* peer) {
+    auto before = [](const vector<int>& ids, int pos) {
+        runtime::History h;
+        for (int i = std::max(0,pos-2); i < pos; ++i) h.push(ids[i]);
+        return h;
+    };
+    auto h = before(history,r.pos);
+    EngramReader::Stats s;
+    if (peer) {
+        int anchors[] = {history.back(),peer->back()};
+        auto second = before(*peer,int(peer->size())-1);
+        s = io->prefetch(h,anchors,r.k,&second);
+    } else s = io->prefetch(h,history.data()+r.pos,r.k);
     if (r.profile) {
         auto& a = r.profile->aio;
         a.rows += s.rows;

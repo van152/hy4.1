@@ -68,8 +68,8 @@ std::array<Lookup,heads> Engram::hash(int layer, int token, History history) con
     return out;
 }
 
-EngramReader::Stats Engram::prefetch(History history, const int* ids, int n) {
-    if (!ids || n < 1 || n > block) throw std::invalid_argument("Engram batch");
+EngramReader::Stats Engram::prefetch(History history, const int* ids, int n, const History* second) {
+    if (!ids || n < 1 || n > block || (second && n != 2)) throw std::invalid_argument("Engram batch");
     for (int i = 0; i < n; ++i) impl_->compress(ids[i]);
     std::array<Lookup,engram_layers.size()*block*heads> requests;
     static_assert(requests.size() <= EngramReader::max_batch);
@@ -83,7 +83,7 @@ EngramReader::Stats Engram::prefetch(History history, const int* ids, int n) {
         auto h = history;
         for (int j = 0; j < n; ++j) {
             if (live & (1u<<j)) {
-                auto token = hash(layer,ids[j],h);
+                auto token = hash(layer,ids[j],j && second ? *second : h);
                 std::copy(token.begin(),token.end(),requests.begin()+count);
                 count += heads;
             }

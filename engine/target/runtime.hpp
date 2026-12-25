@@ -134,7 +134,7 @@ class Memory {
     Floats features, key, value, delta;
     Pinned stage;
 public:
-    void prefetch(const Run&, const vector<int>& history);
+    void prefetch(const Run&, const vector<int>& history, const vector<int>* peer = nullptr);
     explicit Memory(Weights, int batch = max_batch, int first = 0, int end = layers,
                     std::shared_ptr<runtime::Engram> = {});
     // One outstanding producer per reader. apply() releases host staging

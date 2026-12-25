@@ -11,9 +11,23 @@ objects := build/target.o build/spec.o build/routing.o build/memory.o build/ops.
 .PHONY: all deps cpu-check
 all: build/target
 
-cpu-check: build/test_decode build/test_kv
+cpu-check: build/test_decode build/test_kv build/test_prefix build/test_sessions
 	./build/test_decode
 	./build/test_kv
+	./build/test_prefix
+	OMP_NUM_THREADS=2 ./build/test_sessions
+
+build/prefix_tree_cpu.o: ../runtime/prefix_tree.cpp | build
+	$(CXX) $(FLAGS) -MMD -MP -c $< -o $@
+
+build/panels_cpu.o: ../kernels/moe_avx2.cpp | build
+	$(CXX) $(FLAGS) -mavx2 -mfma -fopenmp -MMD -MP -c $< -o $@
+
+build/test_prefix: test_prefix.cpp build/prefix_tree_cpu.o | build
+	$(CXX) $(FLAGS) -MMD -MP $< build/prefix_tree_cpu.o -o $@
+
+build/test_sessions: test_sessions.cpp build/prefix_tree_cpu.o build/panels_cpu.o | build
+	$(CXX) $(FLAGS) -fopenmp -MMD -MP $< build/prefix_tree_cpu.o build/panels_cpu.o -o $@
 
 build/test_kv: test_kv.cpp layout.hpp ../kv.hpp ../core/expert_plan.hpp ../prefill/history.hpp | build
 	$(CXX) $(FLAGS) -MMD -MP $< -o $@

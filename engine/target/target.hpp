@@ -3,6 +3,7 @@
 #include "ops.hpp"
 #include "../prefill/plan.hpp"
 #include "state.hpp"
+#include "../runtime/prefix_tree.hpp"
 #include <functional>
 
 namespace hy4::target {
@@ -32,6 +33,7 @@ struct Config {
     KVFormat format = KVFormat::fp32;
     int chunk = 0;
     prefill::Policy policy = prefill::Policy::split;
+    bool pair = false;
 };
 
 class Target {
@@ -56,6 +58,16 @@ public:
     // Keeping a nonempty prefix of the last append also trims its capture.
     void rewind(int length);
     Capture capture() const;
+
+    // One owner, one stream/workspace. Switching the active slot consumes
+    // its capture; pair decode has no borrowed output and never runs DFly.
+    void select(int slot);
+    std::array<int,2> append_pair(std::array<int,2> anchors, StepStats* = nullptr);
+    const std::vector<int>& tokens() const;
+    runtime::PrefixTree::View prefix_view() const;
+    std::unique_ptr<runtime::PrefixTree> prefix_tree(size_t pages);
+    runtime::PrefixTree::Turn restore(runtime::PrefixTree&, const std::string& domain,
+                                      const std::vector<int>& prompt);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

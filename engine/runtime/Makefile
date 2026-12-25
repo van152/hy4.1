@@ -2,7 +2,7 @@ ROCM ?= /mnt/z/aiproject/qwen4-infra2/rocm102
 CPPFLAGS += -D__HIP_PLATFORM_AMD__ -isystem $(ROCM)/include
 CXXFLAGS += -O3 -std=c++17 -Wall -Wextra -pthread -MMD -MP
 LDLIBS += -L$(ROCM)/lib -lamdhip64 -l:libjansson.so.4 -pthread
-objects = build/cache.o build/weights.o build/engram.o build/residual.o build/dfly.o
+objects = build/cache.o build/prefix_tree.o build/weights.o build/engram.o build/residual.o build/dfly.o
 
 .PHONY: all core
 all: build/libhy4_runtime.a build/measure

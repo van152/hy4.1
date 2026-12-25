@@ -1,6 +1,10 @@
-"""Single-sequence greedy Hy4.1 text chat on 127.0.0.1. On oak-direct use
-bash engine/target/run.sh serve [capacity] for a guarded 30s smoke. Reuse
-requires the same trusted X-Hy-Session header and reasoning_effort.
+"""Greedy Hy4.1 text chat on 127.0.0.1. On oak-direct use
+bash engine/target/run.sh serve [capacity] for a guarded 30s smoke.
+HY4_MAX_BATCH=2 requests no-draft paired decode (A0, capacity <=4096,
+chunk=0). HY4_DFLY=1 or cascade forces serial; HY4_DFLY=0 disables draft.
+HY4_PREFIX_MIB=256 bounds shared snapshots, 0 disables. The loader may
+shrink the pool or fall back to one slot. Only trusted local clients with
+the same X-Hy-Session (sharing domain) and reasoning_effort reuse prefixes.
 """
 import argparse
 import asyncio
@@ -26,7 +30,7 @@ async def main():
     try:
         service = Service(worker, codec)
         async with await service.listen(args.port) as listener:
-            print("hy_v4 ready:", listener.sockets[0].getsockname(), flush=True)
+            print("hy_v4 ready:", listener.sockets[0].getsockname(), "slots:", worker.max_batch, flush=True)
             await listener.serve_forever()
     finally:
         await worker.close()

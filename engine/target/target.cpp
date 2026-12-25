@@ -1,5 +1,6 @@
 #include "../prefill/engine.hpp"
 #include <cmath>
+#include "decode.hpp"
 
 namespace hy4::target {
 namespace {
@@ -117,10 +118,10 @@ struct Stage {
 
     // Newly complete groups include a possibly partial group from a previous
     // append. On rewind, any group straddling the boundary is rebuilt on reuse.
-    void index(const Run& r, int i, const string& p) {
+    void index(const Run& r, int i, const string& p, Context& ctx, const float* mix) {
         int end = r.pos+r.k;
-        auto& state = *cache.layer[i];
-        auto next = state.index(r,w,p,a.mix.p,cache.group.p,a.keys.p);
+        auto& state = *ctx.layer[i];
+        auto next = state.index(r,w,p,mix,ctx.group.p,a.keys.p);
         if (r.trace && i < 3) {
             int first = r.pos/4, complete = end/4-first;
             if (complete) r.dump(tag(i)+"index_k",state.pooled.p+first*128,128,complete);
@@ -130,38 +131,40 @@ struct Stage {
         // unused queries, but keep advancing the compressed-key cache.
         if (end <= 2048 && !r.trace) return;
         w.linear(r,p+"query_projection",a.qa.p,a.index_q.p,2048,1024);
-        rotate(a.index_q.p,128,16,cache.dsa.p+r.pos*64,r.k,r.s);
-        w.linear(r,p+"head_weight_projection",a.mix.p,a.factors.p,16,width);
+        rotate(a.index_q.p,128,16,ctx.dsa.p+r.pos*64,r.k,r.s);
+        w.linear(r,p+"head_weight_projection",mix,a.factors.p,16,width);
         if (r.trace && i < 3) r.dump(tag(i)+"index_q",a.index_q.p,2048);
     }
 
-    void attention(const Run& r, int i, bool dynamic) {
-        auto& state = *cache.layer[i];
+    void attention(const Run& r, int i, bool dynamic, Context& ctx, int row = 0) {
+        auto mix = a.mix.p+row*width;
+        auto branch = a.branch.p+row*width;
+        auto& state = *ctx.layer[i];
         bool sparse = state.dsa;
         int h = sparse ? 32 : 64, size = h*256;
         auto p = prefix(i)+"self_attn.";
-        auto rot = (sparse ? cache.dsa.p : cache.swa.p)+r.pos*64;
+        auto rot = (sparse ? ctx.dsa.p : ctx.swa.p)+r.pos*64;
         auto kv = dynamic ? a.kv_row.p : state.project(r,a.kv_row.p);
         auto proj = sparse ? Profile::dsa_proj : Profile::swa_proj;
         r.timed(proj,[&] {
-            w.linear(r,p+"q_a_proj",a.mix.p,a.qa.p,1024,width);
+            w.linear(r,p+"q_a_proj",mix,a.qa.p,1024,width);
             rms(a.qa.p,w.bf(p+"q_a_layernorm.weight",1024),1024,1024,r.k,r.s);
             w.linear(r,p+"q_b_proj",a.qa.p,a.q.p,size,1024);
             if (!dynamic) rotate(a.q.p,256,h,rot,r.k,r.s);
-            w.linear(r,p+"kv_a_proj_with_mqa",a.mix.p,kv,576,width);
+            w.linear(r,p+"kv_a_proj_with_mqa",mix,kv,576,width);
             rms(kv,w.bf(p+"kv_a_layernorm.weight",512),512,576,r.k,r.s);
-            if (dynamic) swa_rope(a.q.p,kv,reinterpret_cast<float*>(state.data.p),cache.swa.p,a.position.p,r.s);
+            if (dynamic) swa_rope(a.q.p,kv,reinterpret_cast<float*>(state.data.p),ctx.swa.p,a.position.p,r.s);
             else {
                 rotate(kv,576,1,rot,r.k,r.s);
                 state.publish(r,kv);
             }
-            w.linear(r,p+"linear_gate",a.mix.p,a.gate.p,size,width);
+            w.linear(r,p+"linear_gate",mix,a.gate.p,size,width);
         });
         if (r.trace && i < 3) {
             r.dump(tag(i)+"q",a.q.p,size);
             r.dump(tag(i)+"kv_cache",kv,576);
         }
-        if (sparse) r.timed(Profile::dsa_index,[&] { index(r,i,p+"compressed_indexer."); });
+        if (sparse) r.timed(Profile::dsa_index,[&] { index(r,i,p+"compressed_indexer.",ctx,mix); });
         auto kv_b = w.bf(p+"kv_b_proj.weight",448*h*512);
         auto sink = w.fp(p+"learnable_sink_param",h);
         // One pair of K/V projection reads per block. At an eviction
@@ -185,10 +188,10 @@ struct Stage {
             });
         }
         r.timed(proj,[&] {
-            w.linear(r,p+"o_proj",a.attention.p,a.branch.p,width,size);
-            rms(a.branch.p,w.bf(p+"post_proj_norm.weight",width),width,width,r.k,r.s);
+            w.linear(r,p+"o_proj",a.attention.p,branch,width,size);
+            rms(branch,w.bf(p+"post_proj_norm.weight",width),width,width,r.k,r.s);
         });
-        if (r.trace && i < 3) r.dump(tag(i)+"attn_out",a.branch.p,width);
+        if (r.trace && i < 3) r.dump(tag(i)+"attn_out",branch,width);
     }
 
     void ffn(const Run& r, int i, bool screening) {
@@ -220,14 +223,22 @@ struct Stage {
         });
     }
 
-    HC pre_route(const Run& r, int i, bool dynamic) {
+    HC pre_route(const Run& r, int i, bool dynamic, Context* peer = nullptr) {
         auto p = prefix(i);
         HC hc{};
         r.timed(Profile::ihc,[&] {
             hc = hyper(r,p+"hc_attn_layer.hc_pre.hc_");
             rms(a.mix.p,w.bf(p+"input_layernorm.weight",width),width,width,r.k,r.s);
         });
-        attention(r,i,dynamic);
+        if (peer) {
+            // Only the attention subroutine sees per-request RoPE, KV,
+            // IndexPool and causal positions. Reuse scratch in stream order.
+            Run one = r;
+            one.k = 1;
+            attention(one,i,false,cache);
+            one.pos = int(peer->history.size())-1;
+            attention(one,i,false,*peer,1);
+        } else attention(r,i,dynamic,cache);
         r.timed(Profile::ihc,[&] {
             hc_post(hc,a.branch.p,a.streams.p,r.k,r.s);
             hc = hyper(r,p+"hc_mlp_layer.hc_pre.hc_");
@@ -240,11 +251,11 @@ struct Stage {
         return hc;
     }
 
-    void layer(const Run& r, int i, const vector<int>* history) {
+    void layer(const Run& r, int i, const vector<int>* history, Context* peer = nullptr) {
         if (history) memory.add(r,i,*history,a.streams.p);
         bool capture = history && graphs && r.k == 1 && !r.profile && !r.trace && !cache.layer[i]->dsa && cache.format == KVFormat::fp32 && cache.capacity <= 4096;
         auto hc = capture ? swa[i].run(r,[&] { return pre_route(r,i,true); })
-                          : pre_route(r,i,false);
+                          : pre_route(r,i,false,peer);
         ffn(r,i,!history);
         r.timed(Profile::ihc,[&] { hc_post(hc,a.branch.p,a.streams.p,r.k,r.s); });
         if (r.trace && i < 3) r.dump(tag(i)+"streams",a.streams.p,width*4);
@@ -293,6 +304,8 @@ struct Target::Impl {
     std::shared_ptr<runtime::Engram> io;
     Stage front;
     std::unique_ptr<Stage> back;
+    std::unique_ptr<Context> peer;
+    int slot = 0, restored[2]{};
     std::unique_ptr<Pinned> bounce;
     vector<int>& history;
     prefill::Stats counters;
@@ -305,6 +318,7 @@ struct Target::Impl {
         : routing(w,std::move(place),std::move(trace)), io(std::make_shared<runtime::Engram>(w.c)),
           front(w,n,cfg,0,tail_device(w.m.placement().topology) ? split_layer : layers,routing,io),
           history(front.cache.history), chunk(cfg.chunk) {
+        if (cfg.pair) peer = std::make_unique<Context>(w.c,n,0,cfg.format);
         if (front.end == split_layer) {
             back = std::make_unique<Stage>(Weights{w.c,w.m,1},n,cfg,split_layer,layers,routing,io);
             bounce = std::make_unique<Pinned>(batch*4*width*sizeof(float));
@@ -312,11 +326,11 @@ struct Target::Impl {
             w,front.cache,chunk,0,layers,cfg.policy,false,counters);
     }
 
-    vector<float> forward(Run r, Tokens ids, bool output) {
+    vector<float> forward(Run r, Tokens ids, bool output, Context* other = nullptr) {
         auto& t = tail();
         auto& a = t.a;
         const size_t initial = r.stats ? r.stats->data_legs : 0;
-        r.timed(Profile::engram_io,[&] { front.memory.prefetch(r,history); },false);
+        r.timed(Profile::engram_io,[&] { front.memory.prefetch(r,history,other ? &other->history : nullptr); },false);
         auto table = t.w.bf("model.embed_tokens.weight",vocab*width);
         r.timed(Profile::embed,[&] {
             if (back) {
@@ -325,7 +339,7 @@ struct Target::Impl {
                 expand_rows(front.a.rows.p,front.a.streams.p,r.k,r.s,r.pos,front.a.position.p);
             } else embed(table,ids,a.streams.p,r.k,r.s,r.pos,a.position.p);
         });
-        for (int i = 0; i < front.end; ++i) front.layer(r,i,&history);
+        for (int i = 0; i < front.end; ++i) front.layer(r,i,&history,other);
         if (back) {
             bridge(r,*bounce,front.a.streams.p,t,a.streams.p,r.k*4*width*sizeof(float));
             for (int i = t.first; i < t.end; ++i) t.layer(r,i,&history);
@@ -346,6 +360,9 @@ struct Target::Impl {
 Target::Target(const Catalog& c, const Model& m, int cap, PlacementFn p, RouteFn f, Config cfg) {
     if (cap < 1 || cap > 131072 || cfg.chunk < 0 || cfg.chunk > 1024)
         throw std::invalid_argument("expected context 1..131072, chunk 0..1024");
+    if (cfg.pair && (cap > 4096 || cfg.chunk || p || f ||
+                     m.placement().topology != Topology::A0))
+        throw std::invalid_argument("paired decode requires short A0 with no hooks or bulk workspace");
     if (cfg.chunk && (p || f)) throw std::invalid_argument("custom hooks require decode-only mode");
     DeviceGuard guard;
     HY4_HIP(hipSetDevice(0));
@@ -354,11 +371,116 @@ Target::Target(const Catalog& c, const Model& m, int cap, PlacementFn p, RouteFn
 Target::~Target() = default;
 int Target::tail() const { return impl_->tail().w.device; }
 void Target::enable_graphs(bool enabled) {
-    impl_->front.graphs = impl_->tail().graphs = enabled;
+    impl_->front.graphs = impl_->tail().graphs = enabled && !impl_->peer;
 }
 int Target::length() const { return int(impl_->history.size()); }
 
 int Target::chunk_size() const { return impl_->chunk; }
+
+void Target::select(int slot) {
+    auto& t = *impl_;
+    if (slot == t.slot) return;
+    if (!t.peer || (slot != 0 && slot != 1)) throw std::out_of_range("target slot");
+    ++*t.epoch;
+    t.last = 0;
+    auto& c = t.front.cache;
+    // The stage and history reference stay fixed. Angles are identical;
+    // swap only the independently writable parts, after stream retirement.
+    std::swap(c.layer,t.peer->layer);
+    c.history.swap(t.peer->history);
+    std::swap(c.high_water,t.peer->high_water);
+    t.slot = slot;
+}
+
+std::array<int,2> Target::append_pair(std::array<int,2> anchors, StepStats* stats) {
+    auto& t = *impl_;
+    if (!t.peer) throw std::logic_error("paired decode disabled");
+    select(0);
+    auto ids = checked(anchors.data(),2);
+    auto& a = t.front.cache;
+    auto& b = *t.peer;
+    if (length() >= a.capacity || int(b.history.size()) >= b.capacity)
+        throw std::out_of_range("paired context exhausted");
+    DeviceGuard guard;
+    HY4_HIP(hipSetDevice(0));
+    Run r{length(),2,t.front.queue.s,nullptr,{},stats};
+    ++*t.epoch;
+    t.last = 0;
+    a.history.push_back(anchors[0]);
+    b.history.push_back(anchors[1]);
+    try {
+        auto logits = t.forward(r,ids,true,&b);
+        a.high_water = std::max(a.high_water,length());
+        b.high_water = std::max(b.high_water,int(b.history.size()));
+        return {best(logits.data()),best(logits.data()+vocab)};
+    } catch (...) {
+        // A device failure is fatal to the owner; neither partial write
+        // can be passed off as a committed prefix.
+        rewind(0);
+        b.history.clear();
+        b.high_water = 0;
+        throw;
+    }
+}
+
+const vector<int>& Target::tokens() const { return impl_->history; }
+
+runtime::PrefixTree::View Target::prefix_view() const {
+    runtime::PrefixTree::View view;
+    view.high_water = impl_->front.cache.high_water;
+    for (int i = 0; i < layers; ++i) {
+        auto& stage = i < impl_->front.end ? impl_->front : impl_->tail();
+        auto& l = *stage.cache.layer[i];
+        view.state[i] = {l.data.p,reinterpret_cast<std::byte*>(l.pooled.p),
+                         reinterpret_cast<std::byte*>(l.tokens.p),l.rows,l.recent};
+    }
+    return view;
+}
+
+std::unique_ptr<runtime::PrefixTree> Target::prefix_tree(size_t pages) {
+    using Tree = runtime::PrefixTree;
+    DeviceGuard guard;
+    Tree::Layout layout{impl_->front.cache.format,impl_->front.w.m.placement().topology};
+    auto bytes = layout.page_bytes();
+    std::array<std::shared_ptr<Buffer<std::byte>>,2> pool;
+    std::array<std::byte*,2> arena{};
+    for (int d : {0,1}) {
+        if (!bytes[d] || !pages) continue;
+        if (pages > SIZE_MAX/bytes[d]) throw std::overflow_error("prefix capacity");
+        HY4_HIP(hipSetDevice(d));
+        pool[d] = std::make_shared<Buffer<std::byte>>(pages*bytes[d]);
+        arena[d] = pool[d]->p;
+    }
+    return std::make_unique<Tree>(layout,pages,arena,[this,pool](const vector<Tree::Copy>& ops) {
+        DeviceGuard guard;
+        for (int d : {0,1}) {
+            if (!pool[d]) continue;
+            HY4_HIP(hipSetDevice(d));
+            auto stream = (d ? impl_->tail() : impl_->front).queue.s;
+            try {
+                for (auto& op : ops) if (op.device == d)
+                    HY4_HIP(hipMemcpyAsync(op.dst,op.src,op.bytes,hipMemcpyDeviceToDevice,stream));
+                sync(stream);
+            } catch (...) {
+                // A failed enqueue may follow successful copies to this page.
+                (void)hipStreamSynchronize(stream);
+                throw;
+            }
+        }
+    });
+}
+
+runtime::PrefixTree::Turn Target::restore(runtime::PrefixTree& tree, const string& domain,
+                                          const vector<int>& prompt) {
+    if (prompt.size() > size_t(impl_->front.cache.capacity))
+        throw std::out_of_range("prefix context");
+    rewind(0);
+    auto turn = tree.restore(domain,prompt,prefix_view(),impl_->history);
+    impl_->front.cache.high_water = length();
+    impl_->restored[impl_->slot] = length();
+    return turn;
+}
+
 void Target::prefill(const vector<int>& ids) {
     if (!impl_->chunk || ids.empty() || int(ids.size()) > impl_->chunk ||
         ids.size()+length() > size_t(impl_->front.cache.capacity))
@@ -389,7 +511,9 @@ void Target::prefill(const vector<int>& ids) {
 
 bool Target::reusable(int n) const {
     auto& cache = impl_->front.cache;
-    return !n || cache.capacity <= 4096 || n >= cache.high_water-max_batch;
+    // Restore materializes the visible SWA window and current carry only.
+    return !n || (n >= impl_->restored[impl_->slot] &&
+                  (cache.capacity <= 4096 || n >= cache.high_water-max_batch));
 }
 
 void Target::rewind(int n) {
@@ -397,7 +521,10 @@ void Target::rewind(int n) {
     ++*impl_->epoch;
     impl_->last = std::max(0,impl_->last-(length()-n));
     impl_->history.resize(n);
-    if (!n) impl_->front.cache.high_water = 0;
+    if (!n) {
+        impl_->front.cache.high_water = 0;
+        impl_->restored[impl_->slot] = 0;
+    }
 }
 
 vector<float> Target::append(const vector<int>& ids, Profile* prof, Trace trace, StepStats* stats) {

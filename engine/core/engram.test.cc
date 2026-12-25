@@ -254,9 +254,34 @@ Stats round(const Catalog& c, Engram& e, History h, const int* ids, int n) {
     return s;
 }
 
+void paired(const Catalog& c, Engram& e) {
+    const int ids[] = {43,43};
+    const History first{17,89};
+    for (History peer : {History{},History{17,345},first}) {
+        const auto s = e.prefetch(first,ids,2,&peer);
+        Reference ref(c);
+        for (int l : engram_layers) {
+            const auto& pair = e.rows(l);
+            check(pair.n == 2 && pair.live == 3,"independent anchors");
+            for (int b : {0,1}) {
+                auto q = e.hash(l,ids[b],b ? peer : first);
+                for (size_t k = 0; k < heads; ++k) ref.compare(q[k],pair.data[b*heads+k]);
+            }
+        }
+        ref.verify(s);
+        check(s.rows == 128,"paired coverage");
+        if (peer.prev2 == first.prev2) {
+            check(2*s.pages == s.raw_pages,"shared Engram page union");
+            report("paired-same",s);
+        } else if (peer.prev == first.prev) report("paired-different-trigram",s);
+    }
+    rejects([&]{ e.prefetch(first,ids,1,&first); });
+}
+
 void rounds(const Catalog& c) {
     Engram e(c);
     rejects([&]{ e.rows(1); });
+    paired(c,e);
     int ids[] = {120000,17,43,89,173,345,691,1381};
     const size_t first[] = {4258903,8690649,2399484,6924139};
     for (int i = 0; i < 4; ++i)

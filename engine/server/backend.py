@@ -1,14 +1,17 @@
-"""One native model owner; at most one unacknowledged target block."""
+"""One native model owner; at most one unacknowledged block per slot."""
 import asyncio
 import json
 
 from .codec import EOS
+from .scheduler import Scheduler
 
 
 class Worker:
     def __init__(self, process, capacity):
         self.proc = process
         self.capacity = capacity
+        self.max_batch = 1
+        self.scheduler = None
         self.healthy = False
 
     @property
@@ -27,6 +30,17 @@ class Worker:
             self.chunk = info.get("chunk", 0)
             if type(self.chunk) is not int or not 0 <= self.chunk <= 1024:
                 raise RuntimeError("Bad prefill chunk")
+            version = info.get("protocol", 1)
+            if version == 2:
+                width = info["max_batch"]
+                if type(width) is not int or width not in (1, 2) or (
+                        width == 2 and (capacity > 4096 or self.chunk or info.get("dfly") != 0
+                                        or info.get("topology", "A0") != "A0")):
+                    raise RuntimeError("Unsafe worker configuration")
+                self.max_batch = width
+                self.scheduler = Scheduler(self, width)
+            elif version != 1:
+                raise RuntimeError("Unsupported worker protocol")
             self.healthy = True
             return self
         except BaseException:
@@ -59,6 +73,8 @@ class Worker:
         self.healthy = True
 
     async def run(self, prompt, limit, reuse, consume):
+        if self.scheduler:
+            raise RuntimeError("Protocol v2 requires a delivery callback")
         if not self.ready:
             raise RuntimeError("Target unavailable")
         # Fail closed until the native worker confirms a complete boundary.
