@@ -1,4 +1,5 @@
 #include "../prefill/engine.hpp"
+#include "readback.hpp"
 #include <cmath>
 
 namespace hy4::target {
@@ -298,26 +299,36 @@ struct Target::Impl {
     prefill::Stats counters;
     std::unique_ptr<prefill::Engine> bulk;
     std::shared_ptr<uint64_t> epoch = std::make_shared<uint64_t>(1);
+    std::unique_ptr<HeadReadback> readback;
+    bool overlap;
     int last = 0, chunk;
     Stage& tail() { return back ? *back : front; }
 
     Impl(Weights w, int n, PlacementFn place, RouteFn trace, Config cfg)
         : routing(w,std::move(place),std::move(trace)), io(std::make_shared<runtime::Engram>(w.c)),
           front(w,n,cfg,0,tail_device(w.m.placement().topology) ? split_layer : layers,routing,io),
-          history(front.cache.history), chunk(cfg.chunk) {
+          history(front.cache.history), overlap(cfg.overlap), chunk(cfg.chunk) {
         if (front.end == split_layer) {
             back = std::make_unique<Stage>(Weights{w.c,w.m,1},n,cfg,split_layer,layers,routing,io);
             bounce = std::make_unique<Pinned>(batch*4*width*sizeof(float));
         } else if (chunk) bulk = std::make_unique<prefill::Engine>(
             w,front.cache,chunk,0,layers,cfg.policy,false,counters);
+        HY4_HIP(hipSetDevice(tail().w.device));
+        readback = std::make_unique<HeadReadback>(cfg.greedy);
     }
 
-    vector<float> forward(Run r, Tokens ids, bool output) {
+    void drain() noexcept {
+        front.memory.drain();
+        routing.drain(front.queue.s,back ? back->queue.s : nullptr);
+    }
+
+    vector<float> forward(Run r, Tokens ids, bool output, vector<int>* predictions = nullptr) {
+        r.overlap = overlap && !r.profile;
         front.cache.bind(r);
         auto& t = tail();
         auto& a = t.a;
         const size_t initial = r.stats ? r.stats->data_legs : 0;
-        r.timed(Profile::engram_io,[&] { front.memory.prefetch(r,history); },false);
+        r.timed(Profile::engram_io,[&] { front.memory.prefetch(r,history,back ? &back->memory : nullptr); },false);
         auto table = t.w.bf("model.embed_tokens.weight",vocab*width);
         r.timed(Profile::embed,[&] {
             if (back) {
@@ -338,14 +349,7 @@ struct Target::Impl {
         }
         if (!output) { r.wait(r.s); return {}; }
         t.head(r);
-        vector<float> logits(r.k*vocab);
-        r.copy(logits.data(),a.logits.p,logits.size()*sizeof(float),hipMemcpyDeviceToHost,r.s);
-        r.wait(r.s);
-        // Check every row before publishing a trace, capture or history.
-        StepStats unused;
-        (r.stats ? *r.stats : unused).classify(logits.data(),r.k);
-        if (r.trace) r.trace("logits",logits.data(),logits.size()*sizeof(float));
-        return logits;
+        return readback->read(r,a.logits.p,predictions);
     }
 };
 
@@ -420,6 +424,7 @@ vector<float> Target::prefill(const vector<int>& ids, bool final) {
         front.cache.high_water = std::max(front.cache.high_water,length());
         return logits;
     } catch (...) {
+        if (impl_->back) impl_->drain();
         rewind(0);
         throw;
     }
@@ -442,6 +447,18 @@ void Target::rewind(int n) {
 }
 
 vector<float> Target::append(const vector<int>& ids, Profile* prof, Trace trace, StepStats* stats) {
+    return append_impl(ids,prof,std::move(trace),stats,nullptr);
+}
+
+vector<int> Target::greedy(const vector<int>& ids, StepStats* stats) {
+    vector<int> result;
+    result.reserve(max_batch);
+    append_impl(ids,nullptr,{},stats,&result);
+    return result;
+}
+
+vector<float> Target::append_impl(const vector<int>& ids, Profile* prof, Trace trace,
+                                  StepStats* stats, vector<int>* predictions) {
     auto& cache = impl_->front.cache;
     if (ids.empty() || ids.size() > max_batch || ids.size()+length() > size_t(cache.capacity))
         throw std::out_of_range("target batch or capacity");
@@ -455,11 +472,13 @@ vector<float> Target::append(const vector<int>& ids, Profile* prof, Trace trace,
     ++*impl_->epoch;
     impl_->last = 0;
     try {
-        auto result = impl_->forward(r,batch_ids,true);
+        auto result = impl_->forward(r,batch_ids,true,predictions);
         cache.high_water = std::max(cache.high_water,length());
         impl_->last = r.k;
         return result;
     } catch (...) {
+        // Retire all consumers of pinned data before reusing a failed append.
+        impl_->drain();
         // A failed stream may have dirtied ring slots. Do not reuse this prefix.
         rewind(0);
         throw;

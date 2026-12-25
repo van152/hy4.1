@@ -4,6 +4,7 @@
 #include "../core/hip_util.hpp"
 #include <chrono>
 #include <cstring>
+#include <future>
 
 namespace hy4::target {
 using Clock = std::chrono::steady_clock;
@@ -24,6 +25,21 @@ struct Queue {
     }
     Queue(const Queue&) = delete;
     ~Queue() { (void)hipSetDevice(device); (void)hipStreamDestroy(s); }
+};
+
+// Device-local dependency only. A host wait is needed for routing and
+// peer bounce, not to join independent GPU0 streams.
+struct Fence {
+    int device;
+    hipEvent_t event;
+    Fence() {
+        HY4_HIP(hipGetDevice(&device));
+        HY4_HIP(hipEventCreateWithFlags(&event,hipEventDisableTiming));
+    }
+    Fence(const Fence&) = delete;
+    ~Fence() { (void)hipSetDevice(device); (void)hipEventDestroy(event); }
+    void record(Stream s) const { HY4_HIP(hipEventRecord(event,s)); }
+    void join(Stream s) const { HY4_HIP(hipStreamWaitEvent(s,event,0)); }
 };
 
 template<class T> struct Buffer {
@@ -55,6 +71,7 @@ struct Run {
     Profile* profile;
     Trace trace;
     StepStats* stats = nullptr;
+    bool overlap = false;
     int image_start = 0, image_end = 0;
 
     template<class F> void timed(Profile::Stage stage, F work, bool on_device = true) const {
@@ -76,9 +93,16 @@ struct Run {
             }
         },false);
     }
-    void wait(Stream queue) const {
+    void wait(Stream queue) const { wait_for([&]{ sync(queue); }); }
+    void wait(const Fence& f) const {
+        wait_for([&] {
+            HY4_HIP(hipGetLastError());
+            HY4_HIP(hipEventSynchronize(f.event));
+        });
+    }
+    template<class F> void wait_for(F finish) const {
         auto start = Clock::now();
-        sync(queue);
+        finish();
         double us = elapsed(start);
         if (profile) profile->us[Profile::pcie_sync] += us;
         if (stats) { ++stats->waits; stats->wait_us += us; }
@@ -121,6 +145,7 @@ public:
     Routing(Weights, PlacementFn, RouteFn);
     ~Routing();
     void screen(const Run&, int layer, const float* packet, float* merged);
+    void drain(Stream compute, Stream tail = nullptr) noexcept;
     void apply(const Run&, int layer, const float* packet, float* merged,
                const std::function<void()>& shared);
 };
@@ -129,13 +154,22 @@ class Memory {
     Weights w;
     std::shared_ptr<runtime::Engram> io;
     std::unique_ptr<EngramReader> reader;
-    struct Site { float norm[dim]; };
+    struct Site {
+        float norm[dim];
+        int offset;
+        std::future<void> ready;
+    };
     std::map<int,Site> sites;
     int capacity;
     Floats features, key, value, delta;
     Pinned stage;
+    // One consumer of the four-site AIO round, even with a B25 tail.
+    std::future<void> producer;
+    float* staging(bool overlap, int layer) const;
+    void features_for(const runtime::Rows&, float* dst) const;
 public:
-    void prefetch(const Run&, const vector<int>& history);
+    void prefetch(const Run&, const vector<int>& history, Memory* tail = nullptr);
+    void drain() noexcept { if (producer.valid()) producer.wait(); }
     explicit Memory(Weights, int batch = max_batch, int first = 0, int end = layers,
                     std::shared_ptr<runtime::Engram> = {});
     // One outstanding producer per reader. apply() releases host staging

@@ -332,14 +332,20 @@ Placement plan_placement(const Catalog& catalog, const Budget& budget) {
     } else if (active) {
         size_t left = count;
         for (int d : {0,1}) {
-            p.gpu_experts[d] = std::min(budget.expert_limit[d],std::min(left,room[d]/slot)/active);
-            p.gpu_slots[d] = p.gpu_experts[d]*active;
+            size_t slots = std::min({left,room[d]/slot,
+                                     active*std::min<size_t>(experts,budget.expert_limit[d])});
+            p.gpu_experts[d] = slots/active;
+            p.gpu_slots[d] = budget.partial_stripes ? slots : p.gpu_experts[d]*active;
             left -= p.gpu_slots[d];
         }
         for (int l = first; l < end; ++l) {
             auto& row = p.owner[l-1];
-            auto it = std::fill_n(row.begin(),p.gpu_experts[0],0);
-            it = std::fill_n(it,p.gpu_experts[1],1);
+            // Continue the same rank-major stripe across the device cut.
+            // A partial final column never costs more than one slot/layer.
+            size_t index = l-first;
+            auto prefix = [&](size_t n) { return n/active + (index < n%active); };
+            auto it = std::fill_n(row.begin(),prefix(p.gpu_slots[0]),0);
+            it = std::fill_n(it,prefix(p.gpu_slots[0]+p.gpu_slots[1])-prefix(p.gpu_slots[0]),1);
             std::fill(it,row.end(),host);
             if (!budget.expert_rank.empty()) {
                 const auto physical = row;

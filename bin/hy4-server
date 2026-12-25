@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+source "$root/control/launch.sh"
+model=${MODEL:-/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4}
+port=8080
+capacity=4096
+while (( $# )); do
+    case $1 in
+        -h|--help)
+            cat <<'HELP'
+Usage: hy4-server [--model DIR] [--port 8080] [--capacity 4096]
+Loopback Chat and Messages on oak-direct. One sequence, no authentication.
+Prebuilt smoke only: 9 safe cores, shared GPU lock, 30s including load.
+MODEL defaults to /mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4; PYTHON to python3.
+HELP
+            exit 0 ;;
+        --version) exec git -C "$root" rev-parse HEAD ;;
+        --model) model=${2:-}; [[ -n $model ]] || usage_error 'missing model' ;;
+        --port) port=${2:-}; number "$port" 65535 || usage_error 'bad port' ;;
+        --capacity) capacity=${2:-}; number "$capacity" 131072 && (( capacity >= 2 )) || usage_error 'bad capacity' ;;
+        *) usage_error "unknown option: $1" ;;
+    esac
+    shift 2
+done
+[[ $model == /* ]] || model="$PWD/$model"
+cd "$root"
+launch "$model" "${PYTHON:-python3}" -m engine.server --model "$model" \
+    --target "$root/engine/target/build/target" --port "$port" --capacity "$capacity"

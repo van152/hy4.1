@@ -2,7 +2,7 @@
 # Exercise the real PowerShell orchestrator. No native Git/SSH calls.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$branch = 'exp/L20-grand-unification-v2'
+$branch = 'exp/L23-l18-merge-and-packaging'
 $oid = 'a' * 40
 $ref = "refs/heads/$branch"
 $steps = [Collections.Generic.List[string]]::new()
@@ -39,6 +39,7 @@ function ssh {
     $body = $input -join "`n"
     if ($args -notcontains 'oak-direct' -or !$body.Contains("sha='$oid'") -or
         !$body.Contains("/wt/$branchName/build/recovery/") -or
+        !$body.Contains("# frozen ${oid}:control/oak_scope.sh") -or
         !$body.Contains("# frozen ${oid}:control/recover_oak.sh")) { throw 'bad SSH payload' }
     if ($body -match '(?m)^health$') { $stage = 'health' }
     elseif ($body -match '(?m)^suite$') { $stage = 'suite' }
@@ -61,7 +62,7 @@ foreach ($case in 'plan','main','duplicate','branch','dirty','health','dry','mis
         'plan'      { '', '' }
         'main'      { '', 'Only reviewed exp/' }
         'duplicate' { '', 'Duplicate ref' }
-        'branch'    { '', 'Not in the L20 worktree' }
+        'branch'    { '', 'Not in the L23 worktree' }
         'dirty'     { '', 'Dirty worktree' }
         'health'    { 'health', 'collect logs and verify CPU isolation failed' }
         'dry'       { 'health,dry', 'git push --atomic --dry-run' }

@@ -1,0 +1,28 @@
+# User unit TEMPLATE ONLY. DISABLED until live verification passes on this boot.
+# No [Install], no restart. Even manual starts require an operator-created
+# marker in the per-boot user runtime directory. This is a 30s smoke, not 24/7.
+# Review paths, effective CPU/memory controllers, GPU access and logs first.
+[Unit]
+Description=Hy4 loopback server (guarded commissioning smoke)
+ConditionPathExists=%t/hy4-live-verified
+ConditionPathIsMountPoint=/mnt/z
+
+[Service]
+Type=exec
+WorkingDirectory=/mnt/z/aiproject/hy4-infra/wt/L23-l18-merge-and-packaging
+Environment=PYTHON=/mnt/z/aiproject/hy4-infra/wt/L0-oracle-and-spec/.small/bin/python
+Environment=HY4_SAFE_CORES=9 HY4_TOPOLOGY=A0 HY4_VRAM_CASCADE=0 HY4_LC_BEAM=1
+Environment=HY4_GREEDY=host HY4_OVERLAP=0 HY4_KV=fp32
+ExecStart=/mnt/z/aiproject/hy4-infra/wt/L23-l18-merge-and-packaging/bin/hy4-server --port 8080 --capacity 4096
+AllowedCPUs=0-8,12-20
+MemoryAccounting=yes
+MemoryHigh=56G
+MemoryMax=57G
+MemorySwapMax=0
+OOMPolicy=kill
+KillMode=control-group
+TimeoutStopSec=15s
+NoNewPrivileges=yes
+UMask=0077
+LimitCORE=0
+Restart=no

@@ -77,3 +77,8 @@ Record disproven hypotheses and dead ends here with exact measurements so nobody
 ## L20 — placement caps are not admission (offline)
 
 - The B25 32K W4 slot calculation passes a lower bound for both BF16 and Q8_0. The full loader rejects both at 57 GiB once the padded arena, runtime, page tables, metadata and workers are included. Even A0 4K FP32 service has only 8,738,592 B of budget slack with two empty simulated 16 GiB cards, 8 pinned credits and the 192 MiB runtime charge. Keep the live checks; do not infer a hardware fit from slot counts. See the [L20 ledger](control/ledger/L20-grand-unification-v2.json).
+
+## L18 — missing joins and noisy A/B (offline)
+
+- Dropping the GPU0 hot-complete join failed the delayed-copy fixture with `shard not joined`. The router D2H fence publishes inputs, **not** the later local expert output. Join both local hot and return H2D before consuming the merged shard.
+- Separate Windows runs were not a stable speed baseline. Even with balanced triples, unchanged W4 K8/U115 moved from 85.52 to 345.08 ms between 24- and 54-round 10-thread batches. The latter's U128 median paired HYCB/W4 was 1.017. Keep stock W4; do not extrapolate to oak. See the [L18 ledger](control/ledger/L18-device-greedy-and-overlap.json).

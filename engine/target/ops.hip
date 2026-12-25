@@ -5,6 +5,38 @@
 
 namespace hy4::target {
 namespace {
+// Eight independent logical subwaves on both Wave32 and Wave64.
+__device__ GreedyKey wave_max(GreedyKey key) {
+    #pragma unroll
+    for (int d = 16; d; d >>= 1) {
+        auto other = __shfl_down(static_cast<unsigned long long>(key),d,32);
+        if (other > key) key = other;
+    }
+    return key;
+}
+
+template<bool Final>
+__global__ void greedy_reduce(const float* logits, const GreedyKey* tiles, GreedyKey* out) {
+    __shared__ GreedyKey partial[8];
+    int row = blockIdx.y, t = threadIdx.x;
+    GreedyKey key = 0;
+    if constexpr (Final) {
+        if (t < greedy_tiles) key = tiles[row*greedy_tiles+t];
+    } else {
+        for (int id = blockIdx.x*256+t; id < vocab; id += 256*greedy_tiles) {
+            auto k = greedy_key(__float_as_uint(logits[row*vocab+id]),id);
+            if (k > key) key = k;
+        }
+    }
+    key = wave_max(key);
+    if (!(t%32)) partial[t/32] = key;
+    __syncthreads();
+    if (t < 32) {
+        key = wave_max(t < 8 ? partial[t] : 0);
+        if (!t) out[row*gridDim.x+blockIdx.x] = key;
+    }
+}
+
 __global__ void lookup(BF table, Tokens ids, float* streams, int pos, int* position,
                        const float* image, int first) {
     if (position && !blockIdx.x && !blockIdx.y && !threadIdx.x) *position = pos;
@@ -150,6 +182,12 @@ __global__ void add_memory(float* streams, float* delta, const float* key, const
     }
 }
 } // namespace
+
+void greedy_reduce_rows(const float* logits, GreedyKey* tiles, GreedyKey* out, int k, Stream s) {
+    static_assert(greedy_tiles <= 256 && sizeof(GreedyKey)*max_batch < 256);
+    greedy_reduce<false><<<dim3(greedy_tiles,k),256,0,s>>>(logits,nullptr,tiles);
+    greedy_reduce<true><<<dim3(1,k),256,0,s>>>(nullptr,tiles,out);
+}
 
 void lookup_rows(BF table, Tokens ids, uint16_t* rows, int k, Stream s, int pos, int* position) {
     gather<<<dim3(width/256,k),256,0,s>>>(table,ids,rows,pos,position);

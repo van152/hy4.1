@@ -4,7 +4,10 @@
 # HY4_VRAM_CASCADE=1: full DFly -> local hot screen -> exact surviving prefix.
 # Example: HY4_TOPOLOGY=B25 HY4_KV=bf16 HY4_VRAM_CASCADE=1 bash run.sh check8 12 802 8778
 # audit: paired serial pre/post-norm proposals. serve [capacity]: locked loopback smoke.
+# HY4_GREEDY=device (8 B/row) | host (default, full logits) | check (both,
+# identical head). speed checks IDs only; parity/bench always replay full logits.
 # bash engine/target/run.sh parity | bench [blocks] | speed [blocks] | decode N ID...
+# HY4_OVERLAP=1 to overlap events (default 0); fenced bench always uses that order.
 # HY4_EXPERT_MAP=k1|k8 (live marginal slots), hot|block8 (fixed L8), prefix or file.
 # HY4_KV=fp32|bf16|q8_0 (default fp32 <=4096, bf16 above), HY4_CHUNK=0..1024
 # (default 0 <=4096, 128 above), HY4_COLD=split|cpu|stream. For a controlled
@@ -24,15 +27,17 @@ export HY4_SAFE_CORES=${HY4_SAFE_CORES:-10}
 model=${MODEL:-/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4}
 oracle=/mnt/z/aiproject/hy4-infra/wt/L0-oracle-and-spec
 case ${1:-} in
-    parity|beam) [[ $# == 1 ]] ;;
+    parity|beam|greedy-test) [[ $# == 1 ]] ;;
     bench|speed) if [[ $# == 1 ]]; then set -- "$1" 1; fi ;;
     serve) [[ $# -le 2 ]] ;;
     decode|spec|check|check8|audit) [[ $# -ge 3 ]] ;;
-    *) echo 'usage: bash run.sh parity | beam | bench [blocks] | speed [blocks] | serve [capacity] | {decode|spec|check|check8|audit} N ID...' >&2; exit 2 ;;
+    *) echo 'usage: bash run.sh parity | beam | greedy-test | bench [blocks] | speed [blocks] | serve [capacity] | {decode|spec|check|check8|audit} N ID...' >&2; exit 2 ;;
 esac
 if [[ $1 == beam ]]; then
     make -s build/safe >&2
     make -s -j4 -C ../runtime build/measure >&2
+elif [[ $1 == greedy-test ]]; then
+    make -s -j4 build/safe build/test_greedy_gpu >&2
 else
     make -s -j4 >&2
 fi
@@ -84,10 +89,11 @@ if [[ $1 == parity ]]; then
     echo "trace $dir" >&2
     set -- parity "$dir"
 fi
-python3 "$q/cache/gpu_lock.py" --owner L20-grand-unification-v2 -- timeout 30s \
+python3 "$q/cache/gpu_lock.py" --owner L23-l18-merge-and-packaging -- timeout 30s \
     bash -c '
         set -eu
         idle || exit 75
+        if [[ $2 == greedy-test ]]; then exec build/safe build/test_greedy_gpu; fi
         if [[ $2 == beam ]]; then
             exec build/safe ../runtime/build/measure beam "$1"
         fi

@@ -5,7 +5,7 @@ base=/mnt/z/aiproject/hy4-infra
 repo=$base/hy4-infra.git
 q=/mnt/z/aiproject/qwen4-infra2
 mountpoint -q /mnt/z || { echo 'NVMe mount unavailable' >&2; exit 1; }
-[[ -d $repo && $run == "$base"/wt/L20-grand-unification-v2/build/recovery/* ]]
+[[ -d $repo && $run == "$base"/wt/L23-l18-merge-and-packaging/build/recovery/* ]]
 case $cores in
     9) mask=0-8,12-20 ;;
     10) mask=0-8,10,12-20,22 ;;
@@ -70,33 +70,6 @@ collect() {
     done | tee siblings
 }
 
-# Use an existing restricted cgroup or request a transient user scope.
-# Neither taskset alone nor a successful systemd-run without readback suffices.
-scope_ok() {
-    local cg dir high limit
-    cg=$(awk -F: '$1=="0" {print $3}' /proc/self/cgroup)
-    dir=/sys/fs/cgroup$cg
-    [[ -n $cg && $(<"$dir/cpuset.cpus.effective") == "$1" &&
-       $(<"$dir/memory.swap.max") == 0 && -r $dir/memory.peak && -r $dir/memory.events ]] || return 1
-    high=$(<"$dir/memory.high")
-    limit=$(<"$dir/memory.max")
-    [[ $high =~ ^[0-9]+$ && $limit =~ ^[0-9]+$ ]] &&
-        (( 0 < high && high < limit && limit <= 57*1024*1024*1024 ))
-}
-export -f scope_ok
-pinned() {
-    local -a scope=()
-    if ! scope_ok "$mask"; then
-        scope=(systemd-run --user --scope --quiet -p "AllowedCPUs=$mask"
-               -p MemoryHigh=56G -p MemoryMax=57G -p MemorySwapMax=0 --)
-    fi
-    "${scope[@]}" taskset -c "$mask" bash -euc '
-        scope_ok "$1" || { echo "Missing verified CPU/memory scope" >&2; exit 1; }
-        shift
-        exec "$@"
-    ' _ "$mask" "$@"
-}
-
 health() {
     pinned c++ -std=c++17 -O2 cpu_affinity.launch.cc -o safe
     pinned c++ -std=c++17 -O2 -mavx2 -mfma -fopenmp cpu_affinity.test.cc -o test-affinity
@@ -111,7 +84,7 @@ suite() {
     cd "$run"
     [[ $(<boot) == "$(< /proc/sys/kernel/random/boot_id)" ]]
     kernel_log before-suite
-    [[ $(git --git-dir="$repo" rev-parse refs/heads/exp/L20-grand-unification-v2) == "$sha" ]]
+    [[ $(git --git-dir="$repo" rev-parse refs/heads/exp/L23-l18-merge-and-packaging) == "$sha" ]]
     local src
     src="$(dirname "$run")/src-$sha"
     exec 8>"$src.lock"
@@ -124,6 +97,7 @@ suite() {
     git rev-parse HEAD > "$run/commit.txt"
     export MODEL=/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4
     export GOLD="$base/wt/L0-oracle-and-spec/build-gold/full.npz" PYTHON=$py
+    export HY4_GREEDY=check HY4_OVERLAP=1
     export HY4_GRAPH=0 HY4_LC_BEAM=1 HY4_LC_LEAF_SWAP=0 HY4_PRE_NORM=0
     export HY4_TOPOLOGY=A0 HY4_VRAM_CASCADE=0 HY4_CHUNK=0 HY4_KV=fp32 HY4_EXPERT_MAP=k1
     unset HY4_RANKS HOT HY4_EXPERT_ORDER HY4_COLD HY4_BASE_SLOTS HY4_REINVEST HY4_LOAD_SYNC HSA_ENABLE_SDMA EXTENDED
@@ -137,6 +111,7 @@ suite() {
     pinned "$run/loader" | tee "$run/loader.log"
     [[ $(grep -c 'policies=5 PASS$' "$run/loader.log") == 5 &&
        $(grep -c '^rejected and drained ' "$run/loader.log") == 7 ]]
+    pinned make -C engine/core check-engram
     pinned make -C engine/target cpu-check 2>&1 | tee "$run/cpu.log"
     grep -Fx 'L9->L10 44 handoffs PASS' "$run/cpu.log"
     grep -Fx 'cascade 64 cases, 28 rollback cases, 224 first-round rows pruned PASS' "$run/cpu.log"
@@ -163,6 +138,8 @@ suite() {
     # run.sh is the sole GPU lock owner. Both idle checks, 30s timeout
     # (including load), ordered comparison and native serial parity are fatal.
     local en=(48 25 3477 341 269 8778 299 12749 2472 32 25)
+    pinned bash engine/target/run.sh greedy-test 2>&1 | tee "$run/greedy.log"
+    for d in 0 1; do grep -Fx "GPU$d greedy vs host PASS" "$run/greedy.log"; done
     smoke parity parity
     HY4_TOPOLOGY=B25 smoke parity-B25 parity
     kernel_log "$run/beam.before"
@@ -192,7 +169,7 @@ suite() {
         done
     done
     pinned "$py" -m control.verify_recovery "$run" "$cores" matrix | tee "$run/matrix.metrics"
-    smoke speed speed 1
+    smoke speed speed 1 # same-head replay in check mode
 }
 
 smoke() {

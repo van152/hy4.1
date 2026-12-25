@@ -24,12 +24,13 @@ def check(path, mode, cores, topology, cascade, chunk, beam, swap, fusion, promp
     (peak,) = [e for e in events if "vram_peak_bytes" in e]
     expected = dict(cores=cores, topology=topology, vram_cascade=cascade, chunk=chunk,
                     lc_beam=beam, leaf_swap=swap, kv="fp32", full_prefill=True, vision=True,
-                    async_load=1, ring_slots=8)
+                    async_load=1, ring_slots=8, greedy="check", overlap=1)
     for key, value in expected.items():
         if type(load[key]) is not type(value) or load[key] != value:
             raise ValueError(f"wrong {key}: {load[key]!r}, expected {value!r}")
     if (cores not in (9, 10) or topology not in ("A0", "B25")
             or not 0 < counter(load["host_charge"]) <= load["host_limit"] == 57 * GIB
+            or counter(load["host_slack"]) != load["host_limit"] - load["host_charge"]
             or not 0 < counter(load["load_jobs"]) <= counter(load["load_spans"])
             or duration(load["load_s"]) <= 0 or counter(peak["samples"]) == 0
             or len(peak["vram_peak_bytes"]) != 2 or not all(map(counter, peak["vram_peak_bytes"]))
@@ -38,6 +39,10 @@ def check(path, mode, cores, topology, cascade, chunk, beam, swap, fusion, promp
     if mode in ("parity", "speed"):
         if one(events, "top1_matches") != 8 or duration(one(events, "replay_max")) > 0.01:
             raise ValueError("K8 replay divergence")
+        # The same K=8 rows must traverse both the exact host and packet paths.
+        (verify,) = [e for e in events if e.get("mode") == "verify_k8"]
+        if counter(verify["head_bytes"]) != 8 * (120832 * 4 + 8):
+            raise ValueError("missing full logits or greedy packet")
         if mode == "parity":
             for key, n in (("logits", 5), ("incremental", 5), ("verify_vs_greedy", 8)):
                 m = one(events, key)

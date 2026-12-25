@@ -88,7 +88,7 @@ struct Fake {
             default: return eos;
         }
     }
-    std::vector<float> append(std::vector<int> block, void*, int, StepStats* stats) {
+    std::vector<int> greedy(std::vector<int> block, StepStats* stats) {
         k = int(block.size());
         if (next_rows) {
             check(k == next_rows,"exact append must see only the surviving prefix");
@@ -96,14 +96,14 @@ struct Fake {
             next_rows = 0;
         }
         check(k > 0 && k <= max_batch,"bad width");
-        std::vector<float> rows(k*runtime::vocab);
+        std::vector<int> rows(k);
         for (int i = 0; i < k; ++i) {
             ids.push_back(block[i]);
             int id = chat ? greeting(block[i]) : next(block[i]);
-            rows[i*runtime::vocab+id] = 1;
+            rows[i] = id;
         }
         stats->cold_jobs += 300+extra_jobs*(k-1);
-        stats->classify(rows.data(),k);
+        std::copy(rows.begin(),rows.end(),stats->top1.begin());
         return rows;
     }
 };
