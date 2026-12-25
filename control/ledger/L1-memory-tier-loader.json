@@ -1,0 +1,51 @@
+{
+  "lane": "L1-memory-tier-loader", "branch": "exp/L1-memory-tier-loader",
+  "code_commit": "e4037c48dd0a8ece33e545c915e57153c8a4a75d",
+  "status": "PASS placement and sampled byte parity; no decode or KV allocation",
+  "host": "oak-direct", "load_run": "2026-12-25T23:13:26+08:00",
+  "environment": "Linux 7.3.0-11-generic; ntfs3 RAID0; 62159 MiB RAM; swap 0; GCC 15.3; ROCm 10.2",
+  "reproduce": "bash engine/core/run_l1.sh bus && bash engine/core/run_l1.sh load",
+  "model": {
+    "path": "/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4",
+    "index_sha256": "4521c936396e13e5a8a681cb42ee20471b7a83f7c8cca2398816829a1f4533a1",
+    "shards": 132, "tensors": 2213, "packed_int4_g128": 86, "fp8_block128": 154,
+    "bytes": {"total": 215391551556, "hot_including_engram_projections": 12059259972, "moe_with_scales": 76611059712, "ssd_four_bf16_tables": 126721231872}
+  },
+  "placement": {
+    "policy": "GPU0 hot; contiguous expert IDs GPU0/GPU1/anonymous RAM in each of 41 layers, scales colocated; O_DIRECT, 8 x (4 MiB + 4 KiB) portable pinned staging",
+    "experts_per_layer_gpu0_gpu1_host": [26, 101, 385],
+    "payload_bytes_gpu0_gpu1_host": [15949665348, 15112728576, 57607925760],
+    "load_s": 21.7059, "proc_read_bytes": 88764579840, "resident_payload_GBps": 4.0851,
+    "load_verify_release_s": 24.7129, "major_faults_delta": 5,
+    "resident_tensors_checked": 2209, "byte_windows_vs_shards": 6205,
+    "checks": "All expert IDs accounted; split boundaries, host expert round trips to both cards, impossible RAM budget and invalid row rejection, release checks passed"
+  },
+  "physical": {
+    "gpu_order": ["RX 9070 XT 0000:25:00.0", "Radeon VII 0000:2f:00.0"],
+    "sampling_ms": 50, "samples": 453,
+    "sysfs_vram_bytes": {
+      "total": [17095983104,17163091968], "baseline": [60018688,892379136],
+      "loaded": [16269832192,16300363776], "sampled_peak": [16269897728,16300429312], "after_model_dtor": [123871232,1081344000]
+    },
+    "process_KiB": {"rss_loaded": 56451248, "rss_peak": 56484132, "rss_after_model_dtor": 194984},
+    "MemAvailable_MiB": {"before": 58464, "loaded": 3902, "min_sampled": 3733, "released": 58910}
+  },
+  "engram": {
+    "method": "Linux direct AIO, 192 B per BF16 row, aligned 4/8 KiB reads; seeded random head-local rows, batch wall time including scatter, model resident",
+    "zero_based_layers": [1,11,21,31], "heads_per_table": 16,
+    "batch_rows_reps_p50_us_p95_us_p99_us_read_bytes": [
+      [1, 1024, 100.41, 142.741, 175.581, 4358144],
+      [16, 512, 259.881, 323.882, 367.772, 35069952],
+      [64, 256, 611.153, 711.834, 767.205, 70307840]
+    ],
+    "cachestat_4KiB_pages": {"pre_load": 726, "post_verify": 18, "sampled_peak": 726, "pre_gather": 18, "post_gather": 18},
+    "oracle": "256/256 rows equal buffered pread after cache measurement: first, last, page-crossing, random per head",
+    "variability": "Separate lookup run: 64-row p50/p95 3222.1/6645.96 us; RAID read activity 374 MiB/s observed shortly afterwards, not a controlled contention experiment"
+  },
+  "bandwidth": {
+    "units": "decimal GB/s of payload, wall clock",
+    "ddr4": {"threads": 12, "MiB_per_pass": 768, "passes": 8, "read_sum": 46.4443, "memcpy_one_way": 20.2017},
+    "pcie": {"pinned_MiB": 64, "reps_after_warmup": 16, "H2D": [6.5056,14.1751], "D2H": [6.5624,14.2759], "roundtrip_memcmp": true}
+  },
+  "next": "Budget KV/workspace against measured physical headroom; overlap CPU-resident expert execution with GPU work rather than streaming all selected weights to GPU0."
+}
