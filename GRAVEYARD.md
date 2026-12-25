@@ -63,3 +63,8 @@ Record disproven hypotheses and dead ends here with exact measurements so nobody
 ## L13 — rollback and physical budgets (offline)
 
 - A bare 512-row SWA ring overwrites live rows when a whole tile is published before attention. The negative control fails; 512 + max(8, chunk) passes 32K handoff and full/partial rejection. The 128K reference allocation is not a fit guarantee: 16,030 host panels plus reader buffers, staging and reserve require 63,015,174,144 B available at chunk 128, more than 57 GiB. Never add the 720 MiB back to free VRAM after already reducing the KV reserve. See the [L13 ledger](control/ledger/L13-grand-unification-v1.json).
+
+## L18 — missing joins and noisy A/B (offline)
+
+- Dropping the GPU0 hot-complete join failed the delayed-copy fixture with `shard not joined`. The router D2H fence publishes inputs, **not** the later local expert output. Join both local hot and return H2D before consuming the merged shard.
+- Separate Windows runs were not a stable speed baseline. Even with balanced triples, unchanged W4 K8/U115 moved from 85.52 to 345.08 ms between 24- and 54-round 10-thread batches. The latter's U128 median paired HYCB/W4 was 1.017. Keep stock W4; do not extrapolate to oak. See the [L18 ledger](control/ledger/L18-device-greedy-and-overlap.json).
