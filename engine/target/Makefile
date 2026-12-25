@@ -14,11 +14,12 @@ all: build/target
 cpu-check: build/test_decode
 	./build/test_decode
 
-build/test_decode: test_decode.cpp decode.hpp state.hpp ../server/worker.hpp ../runtime/proposal.hpp ../runtime/hybrid.hpp ../runtime/cache.hpp ../kernels/moe.hpp | build
+build/test_decode: test_decode.cpp decode.hpp state.hpp ../server/worker.hpp ../vision/span.hpp ../vision/vit_hip.hpp ../runtime/proposal.hpp ../runtime/hybrid.hpp ../runtime/cache.hpp ../kernels/moe.hpp | build
 	$(CXX) $(FLAGS) -MMD -MP $< -o $@
 
 # Delegate dependency checks to the component builds.
 deps:
+	$(MAKE) -C ../vision build/vit_hip.o
 	$(MAKE) -C ../runtime build/libhy4_runtime.a
 	$(MAKE) -C ../core build/libhy4_tier.a
 	$(MAKE) -C ../kernels $(patsubst ../kernels/%,%,$(kernels))
@@ -29,14 +30,14 @@ build:
 build/%.o: %.cpp | build
 	$(CXX) $(CPU) -c $< -o $@
 
-build/ops.o: ops.hip ops.hpp ../geometry.hpp $(wildcard ../kernels/*.hpp) | build
+build/ops.o: ops.hip ops.hpp ../geometry.hpp ../vision/span.hpp ../vision/vit_hip.hpp $(wildcard ../kernels/*.hpp) | build
 	hipcc $(FLAGS) $(ARCH) -c $< -o $@
 
 build/libtarget.a: $(objects)
 	$(AR) rcs $@ $^
 
 build/target: build/main.o build/libtarget.a deps
-	hipcc $(ARCH) build/main.o build/libtarget.a $(kernels) ../runtime/build/libhy4_runtime.a ../core/build/libhy4_tier.a \
+	hipcc $(ARCH) build/main.o build/libtarget.a ../vision/build/vit_hip.o $(kernels) ../runtime/build/libhy4_runtime.a ../core/build/libhy4_tier.a \
 	    -lgomp -l:libjansson.so.4 -pthread -o $@
 
 -include $(wildcard build/*.d)

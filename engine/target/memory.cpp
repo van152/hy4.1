@@ -63,10 +63,12 @@ void Memory::add(const Run& r, int layer, const vector<int>& history, float* str
     const Site& site = it->second;
     const size_t count = r.k*heads;
     auto start = Clock::now();
-    const auto& rows = io.rows(layer).data;
+    const auto& gathered = io.rows(layer);
+    const auto& rows = gathered.data;
     double us = elapsed(start);
     if (r.profile) r.profile->us[Profile::engram_io] += us;
     if (r.stats) r.stats->aio_wait_us += us;
+    if (!gathered.live && !r.trace) return;
     auto z = reinterpret_cast<float*>(stage.data());
     r.timed(Profile::engram_compute,[&] {
         for (size_t i = 0; i < count; ++i)
@@ -98,7 +100,7 @@ void Memory::add(const Run& r, int layer, const vector<int>& history, float* str
             w.linear(r,p+"key_projs."+j,features.p,key.p,width,dim,true);
             rms(key.p,w.bf(p+"norm_key."+j+".weight",width),width,width,r.k,r.s,FLT_EPSILON);
             inject(streams,delta.p,key.p,value.p,w.bf(p+"norm_query."+j+".weight",width),
-                   w.bf(p+"unified_per_hc_scales."+j,width),i,r.k,r.s);
+                   w.bf(p+"unified_per_hc_scales."+j,width),i,r.k,r.s,gathered.live);
         }
     });
     if (layer == 1) r.dump("L1.engram_delta",delta.p,4*width);

@@ -1,4 +1,6 @@
-"""Text-only OpenAI subset. The checkpoint owns both BPE and chat framing."""
+"""Greedy OpenAI subset. The checkpoint owns both BPE and chat framing."""
+import base64
+import binascii
 import json
 import math
 import re
@@ -55,7 +57,26 @@ def fields(obj, allowed):
         raise Invalid("Unsupported field: " + min(extra)[:80])
 
 
-def messages(raw):
+def image_bytes(part):
+    fields(part, "type image_url")
+    image = part.get("image_url")
+    fields(image, "url detail")
+    require(image.get("detail", "auto") == "auto", "Unsupported image detail")
+    url = image.get("url")
+    require(isinstance(url, str), "Expected an image data URL")
+    prefix, _, payload = url.partition(",")
+    magic = {"data:image/png;base64": b"\x89PNG\r\n\x1a\n",
+             "data:image/jpeg;base64": b"\xff\xd8\xff"}
+    require(prefix in magic and 0 < len(payload) <= (1 << 20), "Expected inline PNG/JPEG")
+    try:
+        data = base64.b64decode(payload, validate=True)
+    except (ValueError, binascii.Error) as exc:
+        raise Invalid("Invalid image base64") from exc
+    require(data.startswith(magic[prefix]), "Image format mismatch")
+    return data
+
+
+def messages(raw, images):
     require(isinstance(raw, list) and 0 < len(raw) <= 256, "Expected 1..256 messages")
     pending = set()
     for i, m in enumerate(raw):
@@ -77,10 +98,21 @@ def messages(raw):
             require(not pending, "Missing tool response")
         content = m.get("content")
         if isinstance(content, list):
+            media = False
             for part in content:
-                fields(part, "type text")
-                require(part.get("type") == "text" and isinstance(part.get("text"), str),
-                        "Only text parts are supported")
+                require(isinstance(part, dict), "Invalid content part")
+                if part.get("type") == "image_url":
+                    require(role == "user" and not images, "Only one user image is supported")
+                    images.append(image_bytes(part))
+                    part.clear()
+                    part["type"] = "image_url"  # template marker, not pixels or URL text
+                    media = True
+                else:
+                    fields(part, "type text")
+                    require(part.get("type") == "text" and isinstance(part.get("text"), str),
+                            "Invalid text part")
+            if media:
+                continue
             m["content"] = content = "".join(p["text"] for p in content)
         if role == "assistant":
             for k in ("reasoning", "reasoning_content"):
@@ -119,6 +151,7 @@ class Chat:
     stops: tuple
     stream: bool
     usage: bool
+    image: bytes | None = None
 
     @property
     def effort(self):
@@ -178,9 +211,10 @@ def parse(data, model):
         schemas[name] = schema
     if choice == "none":
         tools, schemas = [], {}
+    images = []
     template = dict(kwargs, reasoning_effort=effort, tools=tools,
-                    messages=messages(data.get("messages")), add_generation_prompt=True)
-    return Chat(template, schemas, limit, tuple(stops), stream, usage)
+                    messages=messages(data.get("messages"), images), add_generation_prompt=True)
+    return Chat(template, schemas, limit, tuple(stops), stream, usage, images[0] if images else None)
 
 
 def byte_alphabet():
@@ -225,8 +259,9 @@ class HyCodec:
         require(text.endswith(expected), "Missing Hy generation prompt")
         encoded = self.tokenizer.encode(text, add_special_tokens=False)
         ids = list(getattr(encoded, "ids", encoded))
-        require(ids and all(0 <= t < 120832 and t not in (120002, 120120, 120124) for t in ids),
+        require(ids and all(0 <= t < 120832 and t not in (120002, 120124) for t in ids),
                 "Unsupported text token")
+        require(ids.count(120120) == int(chat.image is not None), "Unexpected image marker")
         return ids
 
     def piece(self, token):

@@ -1,6 +1,7 @@
 #pragma once
 #include "../core/tier_loader.hpp"
 #include "ops.hpp"
+#include "../vision/span.hpp"
 #include "state.hpp"
 #include <functional>
 
@@ -35,6 +36,9 @@ public:
     // A profile, if provided, accumulates synchronized wall intervals.
     std::vector<float> append(const std::vector<int>& ids, Profile* = nullptr, Trace = {},
                               StepStats* = nullptr);
+    // Bind one cold sequence. rewind(0) retires features and restores text angles.
+    void set_image(vision::Span, std::vector<float> features);
+    bool has_image() const;
     int length() const;
     // Keeping a nonempty prefix of the last append also trims its capture.
     void rewind(int length);

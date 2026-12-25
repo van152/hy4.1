@@ -294,6 +294,57 @@ class HTTPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(last["usage"]["prompt_tokens_details"]["cached_tokens"], 0)
         self.assertTrue(worker.ready)
 
+    @unittest.skipUnless(os.getenv("HY4_TEST_MODEL") and os.getenv("HY4_TEST_CPU"),
+                         "Optional tokenizer, CPU worker and image dependencies")
+    async def test_image_pipe(self):
+        import base64
+        import io
+        import torch
+        from PIL import Image
+
+        torch.set_num_threads(4)
+        model = os.environ["HY4_TEST_MODEL"]
+        fixture = Path(os.environ["HY4_TEST_CPU"]).resolve()
+        worker = await Worker.launch([str(fixture), model, "serve-v0", "256"], 256)
+        self.addAsyncCleanup(worker.close)
+        self.app.worker = worker
+        self.app.codec = await asyncio.to_thread(HyCodec, model)
+
+        def photo(color):
+            stream = io.BytesIO()
+            Image.new("RGB", (96, 64), color).save(stream, format="PNG")
+            url = "data:image/png;base64," + base64.b64encode(stream.getvalue()).decode()
+            return {"type": "image_url", "image_url": {"url": url}}
+
+        def body(*parts, limit=10):
+            content = [dict(type="text", text="Describe"), *parts, dict(type="text", text=".")]
+            return request(messages=[dict(role="user", content=content)], max_tokens=limit)
+
+        for invalid in (body(photo("red"), photo("blue")), body(photo("red"), limit=250),
+                        body(dict(type="image_url", image_url=dict(url="http://localhost"))),
+                        body(dict(type="image_url", image_url=dict(url="data:image/png;base64,!")))):
+            self.assertEqual((await self.send(invalid))[0], 400)
+        async def cancel(hit, ids):
+            self.assertEqual((hit, ids), (0, []))
+            return False
+
+        # The worker must drain before accepting another frame.
+        pixels = torch.zeros(24, 3, 16, 16).numpy()
+        await worker.run([120118]+[120120]*8+[120119], 1, False, cancel, media=((4, 6), pixels))
+        self.assertTrue(worker.ready)
+        # A refused lease must leave the pipe at a clean boundary.
+        self.assertEqual((await self.send(body(photo("black"))))[0], 503)
+        self.assertTrue(worker.ready)
+        for color in ("red", "blue"):
+            status, _, raw = await self.send(body(photo(color)), session="same")
+            self.assertEqual(status, 200, raw)
+            usage = json.loads(raw)["usage"]
+            self.assertEqual(usage["prompt_tokens_details"]["cached_tokens"], 0)
+            self.assertIsNone(self.app.domain)
+        status, _, raw = await self.send(request(max_tokens=10), session="same")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["usage"]["prompt_tokens_details"]["cached_tokens"], 0)
+
     async def test_invalid_worker_retires_pipe(self):
         peer = """print('{"capacity":4096}')
 print('ready 4096')

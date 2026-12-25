@@ -1,6 +1,6 @@
-"""Single-sequence greedy Hy4.1 text chat on 127.0.0.1. On oak-direct use
-bash engine/target/run.sh serve [capacity] for a guarded 30s smoke. Reuse
-requires the same trusted X-Hy-Session header and reasoning_effort.
+"""Single-sequence greedy Hy4.1 chat on 127.0.0.1. For guarded smoke tests use
+bash engine/target/run.sh serve [capacity] (text) or bash engine/vision/run.sh
+0 serve (one inline image). Only text turns can reuse a trusted X-Hy-Session.
 """
 import argparse
 import asyncio
@@ -17,11 +17,21 @@ async def main():
     p.add_argument("--target", type=Path, default=Path(__file__).resolve().parents[1]/"target/build/target")
     p.add_argument("--port", type=int, default=8080)
     p.add_argument("--capacity", type=int, default=4096)
+    p.add_argument("--vision-device", type=int, choices=(0, 1),
+                   help="enable one inline PNG/JPEG image_url (1 MiB total JSON; requires CPU torch, Pillow, numpy)")
     args = p.parse_args()
-    if not 2 <= args.capacity <= 4096:
-        p.error("capacity must be 2..4096")
+    mode = "serve"
+    maximum = 4096
+    if args.vision_device is not None:
+        import torch
+
+        torch.set_num_threads(4)
+        mode = f"serve-v{args.vision_device}"
+        maximum = 4608
+    if not 2 <= args.capacity <= maximum:
+        p.error(f"capacity must be 2..{maximum}")
     codec = HyCodec(args.model)
-    worker = await Worker.launch([str(args.target.resolve()), str(args.model), "serve", str(args.capacity)],
+    worker = await Worker.launch([str(args.target.resolve()), str(args.model), mode, str(args.capacity)],
                                  args.capacity)
     try:
         service = Service(worker, codec)

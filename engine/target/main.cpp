@@ -1,6 +1,7 @@
 #include "runtime.hpp"
 #include "spec.hpp"
 #include "../server/worker.hpp"
+#include "../vision/stream.hpp"
 #include <atomic>
 #include <cstdlib>
 #include <cmath>
@@ -254,9 +255,10 @@ int main(int argc, char** argv) try {
     using namespace hy4;
     using namespace hy4::target;
     cout << std::unitbuf << std::setprecision(12);
-    if (argc < 4) throw std::invalid_argument("target MODEL parity DIR | bench BLOCKS | speed BLOCKS | serve CAP | {decode|spec|check|check8|audit} N ID...");
+    if (argc < 4) throw std::invalid_argument("target MODEL parity DIR | bench BLOCKS | speed BLOCKS | {serve|serve-v0|serve-v1} CAP | {decode|spec|check|check8|audit} N ID...");
     string mode = argv[2];
-    bool worker = mode == "serve";
+    int vit = mode == "serve-v0" ? 0 : mode == "serve-v1" ? 1 : -1;
+    bool worker = mode == "serve" || vit >= 0;
     bool speculative = worker || mode == "spec" || mode == "check" || mode == "check8" || mode == "audit";
     Trace trace;
     int count = 1;
@@ -274,7 +276,7 @@ int main(int argc, char** argv) try {
         if (count < 1 || count > 8) throw std::invalid_argument("expected 1..8 blocks");
     } else if (worker && argc == 4) {
         count = number(argv[3]);
-        if (count < 2 || count > 4096) throw std::invalid_argument("expected capacity 2..4096");
+        if (count < 2 || count > (vit >= 0 ? 4608 : 4096)) throw std::invalid_argument("worker capacity");
     } else if (!worker && (mode == "decode" || speculative) && argc >= 5) {
         count = number(argv[3]);
         prompt.clear();
@@ -296,7 +298,9 @@ int main(int argc, char** argv) try {
     budget.readers = 12;
     budget.omit_vision = true;
     budget.omit_draft = !speculative;
-    budget.gpu_overhead = 512*MiB;
+    budget.gpu_overhead = vit >= 0 ? 640*MiB : 512*MiB;
+    // Charge the transient lease at admission, never migrate live experts.
+    if (vit >= 0) budget.gpu_reserve[vit] += vision::limit;
     if (const char* path = std::getenv("HY4_RANKS")) {
         std::ifstream file(path);
         for (int l = 1; l < layers; ++l)
@@ -310,7 +314,7 @@ int main(int argc, char** argv) try {
          << !budget.expert_rank.empty() << R"(,"experts":[)" << p.gpu_experts[0]
          << ',' << p.gpu_experts[1] << ',' << experts-p.gpu_experts[0]-p.gpu_experts[1]
          << R"(],"payload_bytes":[)" << p.gpu_bytes[0] << ',' << p.gpu_bytes[1] << ',' << p.host_bytes
-         << R"(],"capacity":)" << cap << "}\n";
+         << R"(],"vision":)" << (vit >= 0) << R"(,"capacity":)" << cap << "}\n";
     Target target(catalog,model,cap);
     if (const char* graphs = std::getenv("HY4_GRAPH")) target.enable_graphs(string(graphs) == "1");
     affinity.restore();
@@ -319,9 +323,18 @@ int main(int argc, char** argv) try {
         hy4::runtime::Weights w(catalog,&model);
         hy4::runtime::DFly draft(w);
         if (worker) {
+            server::Attach attach;
+            if (vit >= 0) attach = [&](vision::Span span, const float* patches,
+                                       const server::Progress& progress) {
+                auto features = vision::encode(catalog,vit,span.grid,patches,progress);
+                if (features.empty()) return false;
+                target.set_image(span,std::move(features));
+                return true;
+            };
             hy4::server::serve(target,cap,[&](const vector<int>& ids, int n, const Options& opt) {
-                return generate(target,ids,n,&draft,opt);
-            },std::cin,cout);
+                // The draft has text-only rotation tables.
+                return generate(target,ids,n,target.has_image() ? nullptr : &draft,opt);
+            },std::cin,cout,attach);
             return 0;
         }
         Options opt;

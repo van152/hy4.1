@@ -1,1 +1,1 @@
-"""Single-image Hy4.1 CPU tower. Geometry is usable without importing torch."""
+"""Single-image Hy4.1 CPU and HIP towers. Geometry is usable without importing torch."""

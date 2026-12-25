@@ -102,7 +102,19 @@ class HTTP:
             await self.send(b": alive\n\n" if self.sse else b" ")
 
 
-async def complete(http, worker, codec, model, chat, prompt, reuse):
+def prepare_image(data, ids, capacity, limit):
+    from PIL import Image
+    from engine.vision.image import preprocess, patchify
+
+    try:
+        plan, patches = patchify(preprocess(data))
+        slots = plan.expand(ids, capacity=capacity, reserve=limit)
+    except (ValueError, OSError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise Invalid("Bad image, placeholder or insufficient context") from exc
+    return slots.ids, (plan.grid_thw[1:], patches.contiguous().numpy())
+
+
+async def complete(http, worker, codec, model, chat, prompt, reuse, media=None):
     base = {"id": "chatcmpl-"+uuid.uuid4().hex, "created": int(time.time()), "model": model}
     parser = Parser(chat)
     count = cached = 0
@@ -136,7 +148,10 @@ async def complete(http, worker, codec, model, chat, prompt, reuse):
                 return False
         return True
 
-    await worker.run(prompt, chat.limit, reuse, consume)
+    if media is None:
+        await worker.run(prompt, chat.limit, reuse, consume)
+    else:
+        await worker.run(prompt, chat.limit, False, consume, media=media)
     deltas, reason, message = parser.finish(finish)
     reusable = not parser.stopped and (reason == "tool_calls" or parser.state in parser.text)
     usage = {"prompt_tokens": len(prompt), "completion_tokens": count,
@@ -185,16 +200,22 @@ class Service:
         self.active = True
         try:
             chat = parse(loads(body.decode("utf-8")), self.model)
+            media = None
+            if chat.image is not None:
+                require(getattr(self.worker, "vision", False), "Image support not enabled")
             prompt = await asyncio.to_thread(self.codec.encode, chat)
+            if chat.image is not None:
+                prompt, media = await asyncio.to_thread(prepare_image, chat.image, prompt,
+                                                        self.worker.capacity, chat.limit)
             require(prompt and len(prompt)+chat.limit <= self.worker.capacity, "Context limit exceeded")
             # Process-local fixed model, tokenizer, template, text positions
             # and KV ABI. Only opt in within a trusted local session.
-            domain = (session, chat.effort) if session else None
+            domain = (session, chat.effort) if session and media is None else None
             reuse = domain is not None and domain == self.domain
             # A native "done" is not yet a delivered assistant response.
             # A failed final parse or write must leave the next turn cold.
             self.domain = None
-            if await complete(http, self.worker, self.codec, self.model, chat, prompt, reuse):
+            if await complete(http, self.worker, self.codec, self.model, chat, prompt, reuse, media):
                 self.domain = domain
         finally:
             self.active = False

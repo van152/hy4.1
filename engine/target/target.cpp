@@ -9,13 +9,14 @@ constexpr int dsa_count = 12;
 string prefix(int i) { return "model.layers."+to_string(i)+"."; }
 string tag(int i) { return "L"+to_string(i)+"."; }
 
-void angles(float* dst, int count, int stride, float theta) {
+void angles(float* dst, int count, int stride, float theta, vision::Span image) {
     vector<float> table(count*64);
     for (int j = 0; j < 32; ++j) {
         float inv = 1.f/std::pow(theta,j/32.f);
         for (int i = 0; i < count; ++i) {
-            table[i*64+j] = std::cos((i*stride)*inv);
-            table[i*64+32+j] = std::sin((i*stride)*inv);
+            float angle = image.position(i*stride,j)*inv;
+            table[i*64+j] = std::cos(angle);
+            table[i*64+32+j] = std::sin(angle);
         }
     }
     upload(dst,table.data(),table.size()*sizeof(float));
@@ -38,9 +39,12 @@ struct Cache {
             slot[i] = shape[0] == 32 ? sparse++ : -1;
         }
         if (sparse != dsa_count) throw std::runtime_error("wrong DSA configuration");
-        angles(swa.p,n,1,1.e4f);
-        angles(dsa.p,n,1,1.e7f);
-        angles(group.p,groups,4,1.e7f);
+        positions({});
+    }
+    void positions(vision::Span image) {
+        angles(swa.p,capacity,1,1.e4f,image);
+        angles(dsa.p,capacity,1,1.e7f,image);
+        angles(group.p,groups,4,1.e7f,image);
     }
     int* selection(int i, int b) const { return ids.p+(slot[i]*batch+b)*2048; }
     float* latent(int i) const { return kv.p+i*capacity*576; }
@@ -126,6 +130,8 @@ struct Target::Impl {
     Memory memory;
     Routing routing;
     vector<int> history;
+    vision::Span image{};
+    vector<float> features;
     int last = 0;
     bool graphs = false;
     Segment swa[layers];
@@ -282,7 +288,15 @@ struct Target::Impl {
     vector<float> forward(const Run& r, Tokens ids) {
         r.timed(Profile::engram_io,[&] { memory.prefetch(r,history); },false);
         r.timed(Profile::embed,[&] {
-            embed(w.bf("model.embed_tokens.weight",vocab*width),ids,a.streams.p,r.k,r.s,r.pos,a.position.p);
+            // mix is otherwise dead until the first HC collapse. Stage only
+            // this append's overlapping feature rows, once for all four streams.
+            int first = std::max(r.pos,image.begin);
+            int end = std::min(r.pos+r.k,image.begin+image.grid.rows());
+            if (first < end)
+                r.copy(a.mix.p+(first-r.pos)*width,features.data()+(first-image.begin)*width,
+                       (end-first)*width*sizeof(float),hipMemcpyHostToDevice,r.s);
+            embed(w.bf("model.embed_tokens.weight",vocab*width),ids,a.streams.p,r.k,r.s,
+                  r.pos,a.position.p,a.mix.p);
         });
         for (int i = 0; i < layers; ++i) layer(r,i);
         r.timed(Profile::ihc,[&] {
@@ -304,7 +318,7 @@ struct Target::Impl {
 };
 
 Target::Target(const Catalog& c, const Model& m, int cap, PlacementFn p, RouteFn f) {
-    if (cap < 1 || cap > 4096) throw std::invalid_argument("capacity must be 1..4096");
+    if (cap < 1 || cap > 4608) throw std::invalid_argument("capacity must be 1..4608");
     DeviceGuard guard;
     impl_ = std::make_unique<Impl>(Weights{c,m},cap,std::move(p),std::move(f));
 }
@@ -312,10 +326,31 @@ Target::~Target() = default;
 void Target::enable_graphs(bool enabled) { impl_->graphs = enabled; }
 int Target::length() const { return int(impl_->history.size()); }
 
+bool Target::has_image() const { return !impl_->features.empty(); }
+
+void Target::set_image(vision::Span image, vector<float> features) {
+    if (length() || has_image() || !image.grid.valid() || image.begin < 1 ||
+        image.begin >= impl_->cache.capacity-image.grid.rows() ||
+        features.size() != size_t(image.grid.rows())*width)
+        throw std::invalid_argument("invalid image attachment");
+    DeviceGuard guard;
+    HY4_HIP(hipSetDevice(0));
+    impl_->cache.positions(image);
+    impl_->image = image;
+    impl_->features = std::move(features);
+}
+
 void Target::rewind(int n) {
     if (n < 0 || n > length()) throw std::out_of_range("rewind");
     impl_->last = std::max(0,impl_->last-(length()-n));
     impl_->history.resize(n);
+    if (!n && has_image()) {
+        DeviceGuard guard;
+        HY4_HIP(hipSetDevice(0));
+        impl_->cache.positions({});
+        impl_->image = {};
+        vector<float>().swap(impl_->features);
+    }
 }
 
 vector<float> Target::append(const vector<int>& ids, Profile* prof, Trace trace, StepStats* stats) {
@@ -324,8 +359,9 @@ vector<float> Target::append(const vector<int>& ids, Profile* prof, Trace trace,
     Tokens batch_ids{};
     for (size_t i = 0; i < ids.size(); ++i) {
         int id = ids[i];
-        if (id < 0 || id >= vocab || id == 120002 || id == 120120 || id == 120124)
-            throw std::invalid_argument("expected unpadded text IDs");
+        if (id < 0 || id >= vocab || id == 120002 || id == 120124 ||
+            (id == vision::pad_id) != impl_->image.contains(length()+int(i)))
+            throw std::invalid_argument("invalid token or image span");
         batch_ids.id[i] = id;
     }
     DeviceGuard guard;

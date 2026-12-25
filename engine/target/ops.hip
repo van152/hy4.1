@@ -1,13 +1,15 @@
 #include "../kernels/device.hpp"
 #include "ops.hpp"
+#include "../vision/span.hpp"
 #include <cfloat>
 
 namespace hy4::target {
 namespace {
-__global__ void lookup(BF table, Tokens ids, float* streams, int pos, int* position) {
+__global__ void lookup(BF table, Tokens ids, float* streams, int pos, int* position,
+           const float* media) {
     if (!blockIdx.x && !blockIdx.y && !threadIdx.x) *position = pos;
     int b = blockIdx.y, i = blockIdx.x*256+threadIdx.x;
-    float x = bf(table[ids.id[b]*width+i]);
+    float x = ids.id[b] == vision::pad_id ? media[b*width+i] : bf(table[ids.id[b]*width+i]);
     for (int j = 0; j < 4; ++j) streams[(b*4+j)*width+i] = x;
 }
 
@@ -92,7 +94,12 @@ __global__ void activate(float* gate, const float* up) {
 }
 
 __global__ void add_memory(float* streams, float* delta, const float* key, const float* value,
-                           BF query_norm, BF scale, int branch) {
+                           BF query_norm, BF scale, int branch, unsigned live) {
+    if (!(live & (1u << blockIdx.x))) {
+        for (int i = threadIdx.x; i < width; i += 256)
+            delta[(blockIdx.x*4+branch)*width+i] = 0;
+        return;
+    }
     auto x = streams+(blockIdx.x*4+branch)*width;
     auto out = delta+(blockIdx.x*4+branch)*width;
     int base = blockIdx.x*width;
@@ -112,8 +119,9 @@ __global__ void add_memory(float* streams, float* delta, const float* key, const
 }
 } // namespace
 
-void embed(BF table, Tokens ids, float* streams, int k, Stream s, int pos, int* position) {
-    lookup<<<dim3(width/256,k),256,0,s>>>(table,ids,streams,pos,position);
+void embed(BF table, Tokens ids, float* streams, int k, Stream s, int pos, int* position,
+           const float* media) {
+    lookup<<<dim3(width/256,k),256,0,s>>>(table,ids,streams,pos,position,media);
 }
 void swa_rope(float* q, const float* kv, float* cache, const float* angles,
               const int* position, Stream s) {
@@ -134,7 +142,7 @@ void swiglu(float* gate, const float* up, int elements, Stream s) {
     activate<<<elements/256,256,0,s>>>(gate,up);
 }
 void inject(float* streams, float* delta, const float* key, const float* value,
-            BF norm, BF scale, int branch, int k, Stream s) {
-    add_memory<<<k,256,0,s>>>(streams,delta,key,value,norm,scale,branch);
+            BF norm, BF scale, int branch, int k, Stream s, unsigned live) {
+    add_memory<<<k,256,0,s>>>(streams,delta,key,value,norm,scale,branch,live);
 }
 } // namespace hy4::target

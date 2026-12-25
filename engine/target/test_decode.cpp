@@ -1,6 +1,10 @@
 // c++ -std=c++17 -O2 -Wall -Wextra test_decode.cpp -o build/test_decode
 #include "../server/worker.hpp"
 #include <iostream>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 using namespace hy4;
 using namespace hy4::target;
@@ -60,7 +64,29 @@ struct Fake {
     }
 };
 
+void image_positions() {
+    using namespace vision;
+    auto s = Span::parse({4,6},{7,start_id,pad_id,pad_id,pad_id,pad_id,
+                                pad_id,pad_id,pad_id,pad_id,end_id,8});
+    check(s.begin == 2 && s.contains(9) && !s.contains(10),"media extent");
+    for (int j = 0; j < 32; ++j) {
+        int axis = j < 30 ? j%3 : 0;
+        check(s.position(9,j) == (axis == 0 ? 2 : axis == 1 ? 3 : 5),"newline position");
+        check(s.position(1,j) == 1 && s.position(10,j) == 6 && s.position(11,j) == 7,"text delta");
+    }
+    std::vector<int> ids(4162,pad_id);
+    ids.front() = start_id;
+    ids.back() = end_id;
+    s = Span::parse({128,128},ids);
+    check(s.position(4160,28) == 64 && s.position(4160,29) == 65 &&
+          s.position(4161,0) == 66 && s.position(4162,31) == 67,"2K axes");
+    ids[123] = 7;
+    try { Span::parse({128,128},ids); throw std::runtime_error("accepted bad PAD"); }
+    catch (const std::invalid_argument&) {}
+}
+
 void run() {
+    image_positions();
     Fake f;
     int calls = 0;
     bool wrong = true;
@@ -161,11 +187,28 @@ void run() {
 } // namespace
 
 int main(int argc, char** argv) try {
-    if (argc == 4 && std::string(argv[2]) == "serve") {
+    bool media = argc == 4 && std::string(argv[2]) == "serve-v0";
+    if (media || (argc == 4 && std::string(argv[2]) == "serve")) {
+#ifdef _WIN32
+        if (media) _setmode(_fileno(stdin),_O_BINARY);
+#endif
         Fake f;
         f.chat = true;
         int cap = std::stoi(argv[3]);
-        std::cout << "{\"capacity\":" << cap << "}" << std::endl;
+        std::cout << "{\"capacity\":" << cap << ",\"vision\":" << media << "}" << std::endl;
+        int images = 0;
+        server::Attach attach;
+        if (media) attach = [&](vision::Span s, const float* pixels, const server::Progress& proceed) {
+            if (!proceed()) return false;
+            check(s.grid.h == 4 && s.grid.w == 6 && !f.length(),"not a cold 64x96 image");
+            if (pixels[0] < 0 && pixels[512] < 0) return false; // admission failure
+            float red = images++ == 0 ? 1.f : -1.f;
+            for (int i = 0; i < 24*768; ++i) {
+                int c = i%768/256;
+                check(pixels[i] == (c == 0 ? red : c == 1 ? -1.f : -red),"bad image pipe");
+            }
+            return true;
+        };
         Draft draft = [](int anchor, const runtime::TargetPrefix&, double*) {
             runtime::Proposal d{};
             for (int i = 0; i < 7; ++i) {
@@ -176,7 +219,7 @@ int main(int argc, char** argv) try {
         };
         server::serve(f,cap,[&](const auto& p, int n, const Options& o) {
             return drive(f,p,n,draft,o);
-        },std::cin,std::cout);
+        },std::cin,std::cout,attach);
         return 0;
     }
     run();

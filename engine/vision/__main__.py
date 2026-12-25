@@ -19,7 +19,8 @@ def main():
     p.add_argument("--out", type=Path, required=True)
     source = p.add_mutually_exclusive_group(required=True)
     source.add_argument("--image", type=Path)
-    source.add_argument("--fixture", action="store_true")
+    source.add_argument("--fixture", nargs="?", const="64x96", choices=("64x96", "256x288"))
+    p.add_argument("--hip-device", type=int, choices=(0, 1), help="use make -C engine/vision HIP library")
     args = p.parse_args()
     if args.out.suffix != ".npz":
         p.error("expected --out FILE.npz")
@@ -28,18 +29,26 @@ def main():
     torch.set_float32_matmul_precision("highest")
     begin = perf_counter()
     if args.fixture:
-        pixels = torch.from_numpy(np.linspace(-1, 1, 64 * 96 * 3, dtype=np.float32).reshape(64, 96, 3))
+        h, w = map(int, args.fixture.split("x"))
+        pixels = torch.from_numpy(np.linspace(-1, 1, h * w * 3, dtype=np.float32).reshape(h, w, 3))
     else:
         with args.image.open("rb") as f:
             pixels = preprocess(f.read(MAX_BYTES + 1))
     ready = perf_counter()
     trace = {}
-    x = Tower(reader(args.model)).encode(pixels, trace=trace if args.fixture else None)
+    if args.hip_device is None:
+        tower = Tower(reader(args.model))
+    else:
+        from .hip import HipTower
+
+        tower = HipTower(reader(args.model), args.hip_device)
+    x = tower.encode(pixels, trace=trace if args.fixture else None)
     done = perf_counter()
     trace["image_features"] = x
     arrays = {k: v.contiguous().numpy() for k, v in trace.items()}
     metadata = {
         "profile": "f32",
+        "hip_device": args.hip_device,
         "threads": 4,
         "layers": 27,
         "result": "image_features",
