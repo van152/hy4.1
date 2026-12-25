@@ -1,5 +1,6 @@
 #include "dfly.hpp"
 #include "draft_mla.hpp"
+#include "draft_lc.hpp"
 
 namespace hy4::runtime {
 namespace {
@@ -7,10 +8,7 @@ using namespace ops;
 constexpr int mask = 120009, ff = 9216, dim = queries*width, rank = 128;
 const std::string prefix = "model.dfly_layers.";
 
-struct Output {
-    Proposal proposals;
-    int invalid;
-};
+using Output = DraftResult;
 
 __global__ void normalize(const BF* x, const BF* gamma, BF* out, int n, int stride) {
     x += blockIdx.x*stride;
@@ -64,19 +62,30 @@ __global__ void confidence(const BF* h, const BF* low, const BF* w, const BF* bi
 }
 
 // Keep the dependency chain on-device. Deterministic lowest-id tie break.
-__global__ void correct(BF* logits, const BF* delta, Output* result, int slot) {
+constexpr int tiles = 256;
+__global__ void correct(BF* logits, const BF* delta, Output* result, int* indices) {
     int best = 0;
     float peak = -INFINITY;
-    for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
-        float v = round_bf(fp(logits[i])+fp(delta[i]));
-        if (!isfinite(v)) atomicExch(&result->invalid,1);
-        logits[i] = bf(v);
+    for (int i = blockIdx.x*blockDim.x+threadIdx.x; i < vocab; i += blockDim.x*tiles) {
+        float v = fp(logits[i]);
+        if (delta) {
+            v = round_bf(v+fp(delta[i]));
+            if (!isfinite(v)) atomicExch(&result->invalid,1);
+            logits[i] = bf(v);
+        }
         if (v > peak) { best = i; peak = v; }
     }
     float maximum = reduce<true>(peak);
     // If a slot is invalid, still use an in-bounds ID until the error is returned.
     float neg = reduce<true>(peak == maximum ? -float(best) : -float(vocab));
-    if (!threadIdx.x) result->proposals.ids[slot] = int(-neg);
+    if (!threadIdx.x) indices[blockIdx.x] = int(-neg);
+}
+
+__global__ void select_id(const BF* logits, const int* indices, Output* result, int slot) {
+    int id = indices[threadIdx.x];
+    float x = fp(logits[id]), peak = reduce<true>(x);
+    float neg = reduce<true>(x == peak ? -float(id) : -float(vocab));
+    if (!threadIdx.x) result->proposals.ids[slot] = neg == -float(vocab) ? 0 : int(-neg);
 }
 
 struct Decoder {
@@ -135,10 +144,15 @@ struct DFly::Impl {
     mla::Scratch scratch;
     DeviceBuffer<BF> hidden{dim}, x{dim}, a{queries*ff}, b{queries*ff}, kv{queries*kv_dim};
     DeviceBuffer<BF> logits{queries*vocab}, delta{vocab};
-    DeviceBuffer<float> qdq_buf{queries*ff};
+    DeviceBuffer<float> qdq_buf{queries*ff+64};
+    DeviceBuffer<int> best{tiles};
     DeviceBuffer<Output> output{1};
 
     Impl(Weights& w, Activations mode) : lc(w), act(mode), device(w.device()) {
+        hipDeviceProp_t props{};
+        HY4_HIP(hipGetDeviceProperties(&props,device));
+        if (std::string(props.gcnArchName).find(device ? "gfx906" : "gfx1201") != 0)
+            throw std::invalid_argument("unexpected DFly architecture");
         embed = static_cast<const BF*>(dense(w,"model.embed_tokens",vocab,width).weight);
         auto p = prefix+"mtp_fusion.";
         enorm = w.bf(p+"enorm.weight",width);
@@ -155,37 +169,42 @@ struct DFly::Impl {
     void decode(Quant q, const Decoder& l, LayerView history, int pos, Marker mark) {
         auto s = q.stream;
         normalize<<<queries,256,0,s>>>(hidden.ptr,l.input,x.ptr,width,width);
-        project(s,l.q_a,x.ptr,a.ptr,queries);
+        if (q.native && q.buf) {
+            mm16<8><<<l.q_a.n/16,256,0,s>>>(l.q_a,x.ptr,a.ptr);
+            mm16<8><<<l.kv_a.n/16,256,0,s>>>(l.kv_a,x.ptr,kv.ptr);
+        } else {
+            tile_mm<1,true><<<l.q_a.n/4,128,0,s>>>(l.q_a,x.ptr,a.ptr);
+            tile_mm<1,true><<<l.kv_a.n/4,128,0,s>>>(l.kv_a,x.ptr,kv.ptr);
+        }
         normalize<<<queries,256,0,s>>>(a.ptr,l.q_norm,a.ptr,1024,1024);
         q.draft(l.q_b,a.ptr,b.ptr);
-        project(s,l.kv_a,x.ptr,kv.ptr,queries);
         normalize<<<queries,256,0,s>>>(kv.ptr,l.kv_norm,kv.ptr,512,kv_dim);
         q.draft(l.gate,x.ptr,a.ptr);
         if (mark) mark("QKV+gate",s);
-        scratch.attend(s,history,pos,b.ptr,kv.ptr,l.kv_b,l.sink,a.ptr,&output.ptr->invalid);
-        if (mark) mark("MLA",s);
+        scratch.attend(s,history,pos,b.ptr,kv.ptr,l.kv_b,l.sink,a.ptr,&output.ptr->invalid,mark);
+        if (mark) mark("values",s);
         q.draft(l.o,a.ptr,x.ptr);
         normalize<<<queries,256,0,s>>>(x.ptr,l.attn_norm,x.ptr,width,width);
         add<<<dim/256,256,0,s>>>(hidden.ptr,x.ptr);
         normalize<<<queries,256,0,s>>>(hidden.ptr,l.post,x.ptr,width,width);
         if (mark) mark("O+norm",s);
         q.draft(l.ff_gate,x.ptr,a.ptr);
-        q.draft(l.up,x.ptr,b.ptr);
+        q.draft(l.up,x.ptr,b.ptr,false,true);
         swiglu<<<queries*ff/256,256,0,s>>>(a.ptr,b.ptr);
         q.draft(l.down,a.ptr,x.ptr);
         add<<<dim/256,256,0,s>>>(hidden.ptr,x.ptr);
         if (mark) mark("FFN",s);
     }
 
-    Proposal run(int anchor, const BF* target, const Cache& cache, hipStream_t s, int pos, Marker mark) {
+    void run(int anchor, const BF* target, const Cache& cache, hipStream_t s, int pos, Marker mark) {
         if (anchor < 0 || anchor >= vocab || !target || cache.device() != device ||
             cache.active() || pos < 0 || pos > 1048576-queries)
             throw std::invalid_argument("draft input");
-        Quant q{s,act == Activations::dynamic_fp8 ? qdq_buf.ptr : nullptr};
+        Quant q{s,act == Activations::dynamic_fp8 ? qdq_buf.ptr : nullptr,device == 0};
         HY4_HIP(hipMemsetAsync(output.ptr,0,sizeof(Output),s));
         normalize<<<1,256,0,s>>>(embed+anchor*width,enorm,x.ptr,width,width);
         normalize<<<1,256,0,s>>>(target,hnorm,x.ptr+width,width,width);
-        project(s,eh,x.ptr,a.ptr,1);
+        fusion_mm<<<width/4,128,0,s>>>(eh,x.ptr,a.ptr);
         fuse<<<dim/256,256,0,s>>>(anchor,embed,a.ptr,gate[0],gate[1],gate[2],hidden.ptr);
         if (mark) mark("fusion",s);
         for (int i = 0; i < 5; ++i)
@@ -197,17 +216,33 @@ struct DFly::Impl {
             auto* h = hidden.ptr+i*width;
             normalize<<<1,256,0,s>>>(h,lc.hn,x.ptr,width,width);
             previous_embed<<<1,256,0,s>>>(embed,lc.en,x.ptr+width,anchor,output.ptr,i);
-            q.lc(lc.gate,x.ptr,a.ptr);
-            q.lc(lc.up,x.ptr,b.ptr);
-            swiglu<<<width/256,256,0,s>>>(a.ptr,b.ptr);
-            q.lc(lc.down,a.ptr,x.ptr);
-            scale_low<<<1,rank,0,s>>>(x.ptr,lc.scales,i);
-            q.lc(lc.out,x.ptr,delta.ptr);
+            if (q.buf) {
+                auto* vec = reinterpret_cast<float4*>(q.buf);
+                token_qdq<2*width,512><<<1,512,0,s>>>(x.ptr,q.buf);
+                lc_gate<<<width/4,128,0,s>>>(lc.gate,lc.up,vec,a.ptr);
+                if (mark) mark("LC_gate",s);
+                token_qdq<width,512><<<1,512,0,s>>>(a.ptr,q.buf);
+                lc_down<<<rank,128,0,s>>>(lc.down,vec,x.ptr,lc.scales,i);
+                if (mark) mark("LC_down",s);
+                token_qdq<rank,128><<<1,128,0,s>>>(x.ptr,q.buf);
+                lc_out<<<vocab/32,128,0,s>>>(lc.out,vec,logits.ptr+i*vocab,&output.ptr->invalid);
+            } else {
+                q.lc_bf16(lc.gate,x.ptr,a.ptr);
+                q.lc_bf16(lc.up,x.ptr,b.ptr);
+                swiglu<<<width/256,256,0,s>>>(a.ptr,b.ptr);
+                q.lc_bf16(lc.down,a.ptr,x.ptr);
+                scale_low<<<1,rank,0,s>>>(x.ptr,lc.scales,i);
+                q.lc_bf16(lc.out,x.ptr,delta.ptr);
+            }
             confidence<<<1,256,0,s>>>(h,x.ptr,lc.w_conf,lc.bias,output.ptr,i);
-            correct<<<1,512,0,s>>>(logits.ptr+i*vocab,delta.ptr,output.ptr,i);
+            correct<<<tiles,256,0,s>>>(logits.ptr+i*vocab,q.buf ? nullptr : delta.ptr,output.ptr,best.ptr);
+            select_id<<<1,tiles,0,s>>>(logits.ptr+i*vocab,best.ptr,output.ptr,i);
+            if (mark) mark("LC_out",s);
         }
-        if (mark) mark("LC",s);
         HY4_HIP(hipGetLastError());
+    }
+
+    Proposal collect(hipStream_t s) {
         Output result;
         HY4_HIP(hipMemcpyAsync(&result,output.ptr,sizeof result,hipMemcpyDeviceToHost,s));
         HY4_HIP(hipStreamSynchronize(s));
@@ -219,7 +254,16 @@ struct DFly::Impl {
 DFly::DFly(Weights& w, Activations act) : impl_(std::make_unique<Impl>(w,act)) {}
 DFly::~DFly() = default;
 Proposal DFly::propose(int anchor, const BF* target, const Cache& cache, hipStream_t s, int pos, Marker mark) {
-    return impl_->run(anchor,target,cache,s,pos == -1 ? cache.size() : pos,mark);
+    enqueue(anchor,target,cache,s,pos,mark);
+    return collect(s);
+}
+const DraftResult* DFly::enqueue(int anchor, const BF* target, const Cache& cache,
+                                 hipStream_t s, int pos, Marker mark) {
+    impl_->run(anchor,target,cache,s,pos == -1 ? cache.size() : pos,mark);
+    return impl_->output.ptr;
+}
+Proposal DFly::collect(hipStream_t s) {
+    return impl_->collect(s);
 }
 const BF* DFly::normalized_hidden() const { return impl_->hidden.ptr; }
 const BF* DFly::logits() const { return impl_->logits.ptr; }

@@ -327,6 +327,32 @@ void profile(DFly& draft, const BF* h, Cache& cache) {
     std::cout << std::endl;
 }
 
+// Fixed inputs only. No graph can be replayed after the target advances
+// without rebinding the anchor, selected views, position and target pointer.
+void graph_measure(DFly& d, const BF* h, Cache& c, const Proposal& p) {
+    hipStream_t s;
+    hipGraph_t graph;
+    hipGraphExec_t exec;
+    HY4_HIP(hipStreamCreateWithFlags(&s,hipStreamNonBlocking));
+    HY4_HIP(hipStreamBeginCapture(s,hipStreamCaptureModeThreadLocal));
+    d.enqueue(120000,h,c,s);
+    HY4_HIP(hipStreamEndCapture(s,&graph));
+    HY4_HIP(hipGraphInstantiate(&exec,graph,nullptr,nullptr,0));
+    std::vector<double> times;
+    for (int i = -3; i < 32; ++i) {
+        auto start = Clock::now();
+        HY4_HIP(hipGraphLaunch(exec,s));
+        auto next = d.collect(s);
+        double t = us(start);
+        check(!std::memcmp(&next,&p,sizeof p),"graph != eager");
+        if (i >= 0) times.push_back(t);
+    }
+    report("fixed graph through D2H",times);
+    HY4_HIP(hipGraphExecDestroy(exec));
+    HY4_HIP(hipGraphDestroy(graph));
+    HY4_HIP(hipStreamDestroy(s));
+}
+
 void dfly_measure(const Catalog& cat) {
     int device;
     HY4_HIP(hipGetDevice(&device));
@@ -376,7 +402,10 @@ void dfly_measure(const Catalog& cat) {
                 if (i >= 0) times.push_back(t);
             }
             report("fuse through D2H",times);
-            if (d == &draft) profile(*d,hidden.ptr,c);
+            if (d == &draft) {
+                profile(*d,hidden.ptr,c);
+                graph_measure(*d,hidden.ptr,c,p);
+            }
         }
         check(c.size() == n && !c.active(),"draft modified target state");
         for (int l : shared_layers) {

@@ -10,6 +10,11 @@ struct Proposal {
     float confidence[queries];
 };
 
+struct DraftResult {
+    Proposal proposals;
+    int invalid;
+};
+
 enum class Activations { dynamic_fp8, bf16 };
 
 class DFly {
@@ -24,6 +29,12 @@ public:
     using Marker = void (*)(const char*, hipStream_t);  // optional profiling only
     Proposal propose(int anchor, const BF* target_hidden, const Cache& cache,
                      hipStream_t stream = nullptr, int position = -1, Marker mark = nullptr);
+    // Graph-safe submission. Returned device result belongs to this instance;
+    // inspect invalid before use. The caller must serialize reuse. A capture
+    // binds all pointers, positions, the anchor, and the exact selection views.
+    const DraftResult* enqueue(int anchor, const BF* target_hidden, const Cache& cache,
+                               hipStream_t stream, int position = -1, Marker mark = nullptr);
+    Proposal collect(hipStream_t stream);
     const BF* normalized_hidden() const;  // [7,3072], for head-only parity
     const BF* logits() const;   // corrected device [7,vocab], until next call
 
