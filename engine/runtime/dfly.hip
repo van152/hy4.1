@@ -93,12 +93,9 @@ __global__ void correct(BF* logits, const BF* delta, Output* result, int* indice
     int best = 0;
     float peak = -INFINITY;
     for (int i = blockIdx.x*blockDim.x+threadIdx.x; i < vocab; i += blockDim.x*tiles) {
-        float v = fp(logits[i]);
-        if (delta) {
-            v = round_bf(v+fp(delta[i]));
-            if (!isfinite(v)) atomicExch(&result->invalid,1);
-            logits[i] = bf(v);
-        }
+        float v = round_bf(fp(logits[i])+fp(delta[i]));
+        if (!isfinite(v)) atomicExch(&result->invalid,1);
+        logits[i] = bf(v);
         if (v > peak) { best = i; peak = v; }
     }
     float maximum = reduce<true>(peak);
@@ -221,7 +218,9 @@ struct DFly::Impl {
     }
 
     void run(int anchor, const BF* target, const Cache& cache, hipStream_t s, int pos, Marker mark) {
-        if (anchor < 0 || anchor >= vocab || !target || cache.device() != device ||
+        int current;
+        HY4_HIP(hipGetDevice(&current));
+        if (anchor < 0 || anchor >= vocab || !target || current != device || cache.device() != device ||
             cache.active() || pos < 0 || pos > 1048576-queries)
             throw std::invalid_argument("draft input");
         Quant q{s,act == Activations::dynamic_fp8 ? qdq_buf.ptr : nullptr,device == 0,scratch.partial.ptr};

@@ -291,7 +291,7 @@ if __name__ == "__main__":
     if "dfly" not in sys.argv[2:]:
         engram(False)
         engram(True)
-        draft("A16")
     else:
         draft("A8", 2048)
     draft("A8")
+    draft("A16")

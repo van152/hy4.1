@@ -5,7 +5,7 @@
 
 namespace hy4::runtime::ops {
 
-// GPU0 (gfx1201). All reductions accumulate in FP32, with explicit
+// gfx1201 and gfx906. All reductions accumulate in FP32, with explicit
 // round-to-nearest-even where the serving graph stores BF16.
 __device__ inline float fp(BF x) { return __uint_as_float(unsigned(x)<<16); }
 __device__ inline BF bf(float x) {

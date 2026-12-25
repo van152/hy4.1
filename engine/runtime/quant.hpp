@@ -176,7 +176,9 @@ using H4 = _Float16 __attribute__((ext_vector_type(4)));
 __device__ inline H2 unpack_pair(unsigned w) {
     unsigned pair = (w&255) | ((w&0xff00)<<8);
     unsigned h = ((pair&0x007f007f)<<7) | ((pair&0x00800080)<<8);
-    return __builtin_bit_cast(H2,h);
+    // E4M3FN reserves both signs of 0x7f for NaN.
+    unsigned nan = ((pair&0x007f007f)+0x00010001)&0x00800080;
+    return __builtin_bit_cast(H2,h|((nan>>7)*0x7c00));
 }
 
 __global__ void half_input(const BF* x, _Float16* out, float* scales) {
@@ -192,7 +194,8 @@ __global__ void dot_mm(Linear a, const H4* __restrict__ x, const float* scales, 
 #if defined(__gfx906__)
     int row = (blockIdx.x*4+threadIdx.x/32)*R, lane = threadIdx.x%32;
     float sums[R][queries]{};
-    int groups = a.k/128;
+    constexpr int groups = width/128;
+    #pragma unroll 1
     for (int g = 0; g < groups; ++g) {
         float s = fp(a.scales[(row/128)*groups+g]);
         H2 w[R][2];

@@ -72,8 +72,9 @@ __global__ void compact(const int* ids, int end, Selection* out, int* error) {
 // inside each of 7 queries x 32 heads x two attention passes.
 __global__ void gather(const BF* cache, const BF* temp, const Selection* sel, BF* rows) {
     int i = blockIdx.x, d = threadIdx.x;
-    if (i >= sel->n+queries || d >= kv_dim/8) return;
-    const BF* src = i < sel->n ? cache+sel->ids[i]*kv_dim : temp+(i-sel->n)*kv_dim;
+    // The score kernel fetches four keys at a time, masking tail stores.
+    if (i >= (sel->n+queries+3)/4*4 || d >= kv_dim/8) return;
+    const BF* src = i < sel->n ? cache+sel->ids[i]*kv_dim : temp+min(i-sel->n,queries-1)*kv_dim;
     reinterpret_cast<uint4*>(rows+i*kv_dim)[d] = reinterpret_cast<const uint4*>(src)[d];
 }
 
