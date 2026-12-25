@@ -414,7 +414,59 @@ void hybrid_smoke(DFly& draft, const BF* h, const Cache& cache) {
     std::cout << "hybrid DFly miss rows " << p.rows << " cold-only " << cold.rows << std::endl;
 }
 
-void dfly_measure(const Catalog& cat) {
+// Synthetic prefix, real weights. Compare the *entire* corrected control
+// surface, not just the argmax. Never include this in draft timings.
+void beam_check(Weights& w, DFly& greedy, const BF* h, const Cache& c) {
+    const auto ref = greedy.propose(120000,h,c);
+    std::vector<BF> logits(queries*vocab), actual(logits.size());
+    auto read = [](DFly& d, std::vector<BF>& out) {
+        HY4_HIP(hipMemcpy(out.data(),d.logits(),out.size()*sizeof(BF),hipMemcpyDeviceToHost));
+    };
+    read(greedy,logits);
+    auto value = [&](int i) {
+        uint32_t bits = uint32_t(logits[i])<<16;
+        float x;
+        std::memcpy(&x,&bits,sizeof x);
+        return x;
+    };
+    // Independent full-vocabulary denominator; exclude specials only from
+    // selection. Slot zero has a single parent for every beam width.
+    int first = -1, second = -1;
+    for (int i = 0; i < vocab; ++i) {
+        if (!SuffixIndex::text(i)) continue;
+        if (first < 0 || value(i) > value(first)) {
+            second = first;
+            first = i;
+        } else if (second < 0 || value(i) > value(second)) second = i;
+    }
+    double sum = 0;
+    for (int i = 0; i < vocab; ++i) sum += std::exp(double(value(i))-value(ref.ids[0]));
+    double logp = double(value(first))-value(ref.ids[0])-std::log(sum);
+    for (int b : {2,4}) {
+        DFly trial(w,Activations::dynamic_fp8,b);
+        const auto p = trial.propose(120000,h,c);
+        read(trial,actual);
+        check(p.beam == b && logits == actual &&
+              !std::memcmp(p.ids,ref.ids,sizeof p.ids) &&
+              !std::memcmp(p.confidence,ref.confidence,sizeof p.confidence),"greedy control changed");
+        const auto& root = p.winner[0];
+        check(root.ids[0] == first && root.sibling[0] == second &&
+              std::abs(root.logp-logp) < 1.e-4,"LC shortlist or logsumexp");
+        for (int v = 2; v <= block; ++v) {
+            HybridPlan plan;
+            plan.rows = v;
+            plan.rerank(p);
+            check(p.winner[v-2].logp <= (v == 2 ? 0.f : p.winner[v-3].logp),
+                  "increasing beam mass");
+        }
+        auto repeat = trial.propose(120000,h,c);
+        check(!std::memcmp(&repeat,&p,sizeof p),"nondeterministic beam");
+        std::cout << "LC control exact ctx=" << c.size() << " B=" << b
+                  << " logits=" << logits.size() << " ids+confidence=" << queries << '\n';
+    }
+}
+
+void dfly_measure(const Catalog& cat, bool beam_only = false) {
     int device;
     HY4_HIP(hipGetDevice(&device));
     hipDeviceProp_t props{};
@@ -430,6 +482,11 @@ void dfly_measure(const Catalog& cat) {
     for (int n : {64,2048}) {
         Cache c(n+block,device);
         synthetic_prefix(c,n);
+        if (beam_only) {
+            beam_check(w,draft,hidden.ptr,c);
+            check(c.size() == n && !c.active(),"beam modified target state");
+            continue;
+        }
         for (DFly* d : {&draft,&control}) {
             if (n > 64 && d == &control) continue;
             std::string name = d == &draft ? "A8" : "A16";
@@ -528,7 +585,7 @@ int main(int argc, char** argv) try {
     HY4_HIP(hipSetDevice(second ? 1 : 0));
     Catalog c(argv[2]);
     if (mode == "plan") plans(c,requested_ctx());
-    else if (mode == "dfly") dfly_measure(c);
+    else if (mode == "dfly" || mode == "beam") dfly_measure(c,mode == "beam");
     else if (mode == "engram") engram_measure(c);
     else if (mode == "load") live_load(c,requested_ctx());
     else throw std::invalid_argument("mode");

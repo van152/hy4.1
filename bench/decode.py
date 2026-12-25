@@ -77,25 +77,45 @@ def analyze(serial, spec, rounds, prompt_len, cap):
     for r in rounds:
         target, draft = r["target"], r.get("draft")
         width = counter(r["width"])
+        budget = counter(r.get("budget", width))
+        slot, sibling, hit = r.get("leaf_slot", -1), r.get("sibling", -1), r.get("leaf_hit", 0)
+        beam = r.get("beam", 1)
         if (
-            not 1 <= width <= min(8, cap - progress - 1)
+            type(slot) is not int or type(sibling) is not int or hit not in (0, 1)
+            or beam not in (1, 2, 4)
+            or not 1 <= width <= budget <= min(8, cap - progress - 1)
+            or (slot == -1 and (sibling != -1 or hit or width != budget))
+            or (slot != -1 and (slot not in (0, 1) or slot >= budget - 2 or beam == 1
+                                or not draft or not 0 <= sibling < 120000 or width != budget - 1 + hit))
+        ):
+            raise ValueError("invalid beam or verifier budget")
+        # A live sibling adds one prediction after the committed main prefix.
+        # Dead siblings never reach the verifier or count towards Q.
+        q = width - 1
+        primary = q - hit
+        submitted = draft if draft is not None else r.get("suffix", [])
+        if (
+            len(submitted) < primary
             or width != len(target)
             or r["pos"] != prompt_len + progress
             or r["anchor"] != tokens[progress]
-            or (width > 1 and not draft)
+            or (draft is None and len(submitted) != primary)
             or (draft is not None and len(draft) != 7)
         ):
             raise ValueError("inconsistent round position, anchor or verification width")
-        q = width - 1  # Q sent for validation; generated but censored slots are separate
         if any(type(i) is not int or not 0 <= i < 120832 for i in target) or any(
             type(i) is not int or not 0 <= i < 120832 or i in (EOS, 120002, 120120, 120124)
-            for i in (draft or [])[:q]
+            for i in submitted[:primary]
         ):
             raise ValueError("invalid target or submitted proposal")
         accepted = 0
-        while accepted < q and target[accepted] != EOS and draft[accepted] == target[accepted]:
+        while accepted < primary and submitted[accepted] == target[accepted]:
             accepted += 1
-        c = accepted + 1  # L7 never submits EOS as a draft
+        if slot != -1:
+            if submitted[slot] == sibling or hit != (accepted == slot and target[slot] == sibling):
+                raise ValueError("inconsistent sibling verification")
+            accepted += hit
+        c = accepted + 1
         if c != r["commit"] or tokens[progress + 1 : progress + 1 + c] != target[:c]:
             raise ValueError("commit does not follow the verified prefix")
         progress += c
@@ -108,7 +128,11 @@ def analyze(serial, spec, rounds, prompt_len, cap):
             "C": c,
             "draft_slots": 7 if draft is not None else 0,
             "cold_bytes": r["cold_bytes"],
-            "rejected_at": accepted if accepted < q and target[accepted] != EOS else None,
+            "beam": beam,
+            "budget": budget,
+            "leaf_slot": slot,
+            "leaf_hit": hit,
+            "rejected_at": accepted if accepted < primary and not hit and target[accepted] != EOS else None,
             "eos": tokens[progress] == EOS,
         }
         for k in ("draft_us", "verify_us", "round_us", "sync_us"):
@@ -171,7 +195,7 @@ def aggregate(results):
 def parse(lines, prompt_len, cap, exit_code=0):
     events = [json.loads(line) for line in lines if line.strip().startswith("{")]
     (serial,) = [e for e in events if e.get("mode") == "serial"]
-    (spec,) = [e for e in events if e.get("mode") == "adaptive"]
+    (spec,) = [e for e in events if e.get("mode") in ("adaptive", "full")]
     result = analyze(serial, spec, [e for e in events if "commit" in e], prompt_len, cap)
     if exit_code or [e["matched"] for e in events if "matched" in e] != [len(spec["tokens"])]:
         raise ValueError("target failed or missing matched count")

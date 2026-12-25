@@ -154,6 +154,25 @@ class DecodeTests(unittest.TestCase):
         }.items():
             self.assertEqual(stats[key], value)
 
+    def test_same_budget_tree(self):
+        rows = sample()
+        tree = rows[1]
+        tree.update(beam=2, budget=3, leaf_slot=0, sibling=2, leaf_hit=1,
+                    draft=[41, 3, 0, 0, 0, 0, 0])
+        row = self.parse(rows)["dfly"]["trace"][0]
+        self.assertEqual((row["V_exec"], row["A"], row["C"], row["leaf_hit"]), (3, 1, 2, 1))
+        for change in (dict(beam=1), dict(budget=4), dict(sibling=3), dict(leaf_slot=1),
+                       dict(leaf_hit=0), dict(sibling=41)):
+            with self.assertRaises(ValueError):
+                self.parse([rows[0], dict(tree, **change), *rows[2:]])
+        # No live sibling: only the primary prefix ran (V-1).
+        tree.update(draft=[2, 3, 0, 0, 0, 0, 0], sibling=41, leaf_hit=0,
+                    width=2, target=[2, 3])
+        self.assertEqual(self.parse(rows)["dfly"]["trace"][0]["Q"], 1)
+        tree.pop("draft")
+        tree.update(beam=1, budget=2, leaf_slot=-1, sibling=-1, suffix=[2])
+        self.assertEqual(self.parse(rows)["dfly"]["trace"][0]["draft_slots"], 0)
+
     def test_bad_trace(self):
         for index, change in [
             (1, {"commit": 3}),

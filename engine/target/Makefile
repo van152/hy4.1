@@ -9,7 +9,11 @@ kernels := $(addprefix ../kernels/build/,fp8.o ihc.o indexer.o mla.o moe.o moe_a
 objects := build/target.o build/spec.o build/routing.o build/memory.o build/ops.o
 
 .PHONY: all deps cpu-check
-all: build/target
+all: build/target build/safe
+
+# Must run before the exec of libgomp-linked binaries.
+build/safe: ../core/cpu_affinity.launch.cc ../core/cpu_affinity.hpp | build
+	$(CXX) $(FLAGS) $< -o $@
 
 cpu-check: build/test_decode
 	./build/test_decode

@@ -298,6 +298,9 @@ struct Target::Impl {
         vector<float> logits(r.k*vocab);
         r.copy(logits.data(),a.logits.p,logits.size()*sizeof(float),hipMemcpyDeviceToHost,r.s);
         r.wait(r.s);
+        // Check every row before publishing a trace, capture or history.
+        StepStats unused;
+        (r.stats ? *r.stats : unused).classify(logits.data(),r.k);
         if (r.trace) r.trace("logits",logits.data(),logits.size()*sizeof(float));
         return logits;
     }

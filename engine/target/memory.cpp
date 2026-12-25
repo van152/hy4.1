@@ -21,6 +21,7 @@ void feature(const Row& raw, const float* norm, float* out) {
     float peak = 1.e-12f;
     for (int i = 0; i < columns; ++i) {
         out[i] = widen(bits[i]);
+        if (!std::isfinite(out[i])) throw std::runtime_error("nonfinite Engram row");
         peak = std::max(peak,std::abs(out[i]));
     }
     float scale = peak/448.f, ss = 0;

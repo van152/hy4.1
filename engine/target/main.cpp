@@ -8,8 +8,7 @@
 #include <iomanip>
 #include <iostream>
 #include <numeric>
-#include <omp.h>
-#include <sched.h>
+#include "../core/cpu_affinity.hpp"
 #include <sys/resource.h>
 #include <thread>
 
@@ -18,25 +17,19 @@ using namespace hy4;
 using namespace hy4::target;
 using std::cout;
 
-// libgomp binds the initial thread before main. Otherwise all std::thread
-// readers inherit one physical core. Only use CPUs in the OpenMP places.
-class LoadAffinity {
-    cpu_set_t initial{};
-public:
-    LoadAffinity() {
-        if (sched_getaffinity(0,sizeof(initial),&initial)) throw std::runtime_error("getaffinity");
-        cpu_set_t readers = initial;
-        for (int p = 0; p < omp_get_num_places(); ++p) {
-            vector<int> cpus(omp_get_place_num_procs(p));
-            omp_get_place_proc_ids(p,cpus.data());
-            for (int cpu : cpus) CPU_SET(cpu,&readers);
-        }
-        if (sched_setaffinity(0,sizeof(readers),&readers)) throw std::runtime_error("reader affinity");
+// The loader already charges alignment, staging, metadata, page tables,
+// reader stacks and the 2 GiB reserve. Also reserve space for the live
+// target: OMP + Engram + telemetry stacks, pinned packets, routing buffers,
+// returned logits, trace/replay vectors and per-request state (cap <= 4096).
+void ready(const Budget& budget, const Placement& placement) {
+    if (placement.host_charge > budget.host_limit || available_ram() < budget.host_reserve)
+        throw std::runtime_error("target host budget exhausted");
+    for (int d : {0,1}) {
+        const auto g = gpu_info(d);
+        if (std::min(g.hip_free,g.total-g.used) < budget.gpu_reserve[d])
+            throw std::runtime_error("target runtime VRAM reserve exhausted on "+g.name);
     }
-    void restore() const {
-        if (sched_setaffinity(0,sizeof(initial),&initial)) throw std::runtime_error("decode affinity");
-    }
-};
+}
 
 class Monitor {
     string paths[2];
@@ -92,12 +85,7 @@ struct Measurement {
     vector<float> run(Target& t, const vector<int>& ids, Trace trace = {}) {
         auto start = Clock::now();
         auto result = t.append(ids,profile && !trace ? &p : nullptr,trace,&stats);
-        for (size_t i = 0; i < ids.size(); ++i) {
-            auto row = result.data()+i*vocab;
-            auto best = std::max_element(row,row+vocab);
-            if (!std::isfinite(*best)) throw std::runtime_error("nonfinite output");
-            predictions.push_back(int(best-row));
-        }
+        predictions.insert(predictions.end(),stats.top1.begin(),stats.top1.begin()+ids.size());
         calls.push_back(elapsed(start));
         return result;
     }
@@ -207,6 +195,9 @@ void report(const Generation& g, const string& mode) {
         if (mode == "serial") continue;
         cout << R"({"pos":)" << r.position << R"(,"anchor":)" << r.anchor
              << R"(,"width":)" << r.predictions.size() << R"(,"commit":)" << r.committed
+             << R"(,"budget":)" << r.budget << R"(,"beam":)" << r.beam
+             << R"(,"leaf_slot":)" << r.leaf_slot << R"(,"sibling":)" << r.sibling
+             << R"(,"leaf_hit":)" << r.leaf_hit
              << R"(,"suffix_order":)" << r.suffix_order << R"(,"shared":)" << r.shared
              << R"(,"agreement":)" << r.agreement << R"(,"price":)" << r.price
              << R"(,"forecast_bytes":)" << r.forecast_bytes << R"(,"draft_us":)" << r.draft_us
@@ -222,10 +213,17 @@ void report(const Generation& g, const string& mode) {
             Measurement::print(vector<int>(std::begin(r.pre_norm.ids),std::end(r.pre_norm.ids)));
         }
         if (r.drafted) {
+            if (r.beam > 1) {
+                cout << R"(,"greedy":)";
+                Measurement::print(vector<int>(std::begin(r.greedy.ids),std::end(r.greedy.ids)));
+            }
             cout << R"(,"draft":)";
             Measurement::print(vector<int>(std::begin(r.draft.ids),std::end(r.draft.ids)));
             cout << R"(,"confidence":)";
             Measurement::print(vector<float>(std::begin(r.draft.confidence),std::end(r.draft.confidence)));
+        } else if (r.budget > 1) {
+            cout << R"(,"suffix":)";
+            Measurement::print(vector<int>(r.draft.ids,r.draft.ids+r.budget-1));
         }
         cout << "}\n";
     }
@@ -288,12 +286,22 @@ int main(int argc, char** argv) try {
             throw std::invalid_argument("invalid decode length");
     } else throw std::invalid_argument("bad target arguments");
     int cap = worker ? count : std::max(512,int(prompt.size())+count);
-    LoadAffinity affinity;
+    const char* size = std::getenv("HY4_LC_BEAM");
+    const char* swap = std::getenv("HY4_LC_LEAF_SWAP");
+    int beam = size ? number(size) : 1;
+    int leaf = swap ? number(swap) : 0;
+    if ((beam != 1 && beam != 2 && beam != 4) || (leaf && (leaf != 1 || beam == 1)))
+        throw std::invalid_argument("HY4_LC_BEAM=1|2|4; HY4_LC_LEAF_SWAP=1 requires beam 2/4");
+    const auto cores = affinity::startup();
     Catalog catalog(argv[1]);
     Monitor monitor;
     auto start = Clock::now();
     Budget budget;
-    budget.readers = 12;
+    static_assert(host_ceiling == 57*GiB);
+    budget.host_limit = 57*GiB;
+    budget.host_reserve = 2*GiB;
+    budget.extra_host_bytes = 192*MiB;
+    budget.readers = cores.count;
     budget.omit_vision = true;
     budget.omit_draft = !speculative;
     budget.gpu_overhead = 512*MiB;
@@ -310,21 +318,27 @@ int main(int argc, char** argv) try {
          << !budget.expert_rank.empty() << R"(,"experts":[)" << p.gpu_experts[0]
          << ',' << p.gpu_experts[1] << ',' << experts-p.gpu_experts[0]-p.gpu_experts[1]
          << R"(],"payload_bytes":[)" << p.gpu_bytes[0] << ',' << p.gpu_bytes[1] << ',' << p.host_bytes
-         << R"(],"capacity":)" << cap << "}\n";
+         << R"(],"host_limit":)" << budget.host_limit << R"(,"host_charge":)" << p.host_charge
+         << R"(,"cores":)" << cores.count << R"(,"lc_beam":)" << beam
+         << R"(,"leaf_swap":)" << leaf << R"(,"capacity":)" << cap << "}\n";
     Target target(catalog,model,cap);
     if (const char* graphs = std::getenv("HY4_GRAPH")) target.enable_graphs(string(graphs) == "1");
-    affinity.restore();
+    affinity::verify_openmp(cores);
+    if (!speculative) ready(budget,p);
     if (speculative) {
         HY4_HIP(hipSetDevice(0));
         hy4::runtime::Weights w(catalog,&model);
-        hy4::runtime::DFly draft(w);
+        hy4::runtime::DFly draft(w,hy4::runtime::Activations::dynamic_fp8,beam);
+        ready(budget,p);
         if (worker) {
-            hy4::server::serve(target,cap,[&](const vector<int>& ids, int n, const Options& opt) {
+            hy4::server::serve(target,cap,[&](const vector<int>& ids, int n, Options opt) {
+                opt.leaf_swap = leaf;
                 return generate(target,ids,n,&draft,opt);
             },std::cin,cout);
             return 0;
         }
         Options opt;
+        opt.leaf_swap = leaf;
         opt.adaptive = mode != "check8";
         opt.audit = mode == "audit";
         if (const char* input = std::getenv("HY4_PRE_NORM")) opt.pre_norm = string(input) == "1";
@@ -348,17 +362,18 @@ int main(int argc, char** argv) try {
             cout << R"({"matched":)" << result.tokens.size() << "}\n";
         }
     } else if (mode == "decode") {
-        vector<float> y;
+        StepStats stats;
+        int id = 0;
         for (size_t i = 0; i < prompt.size(); i += max_batch) {
             auto end = std::min(prompt.size(),i+max_batch);
-            y = target.append(vector<int>(prompt.begin()+i,prompt.begin()+end));
+            target.append(vector<int>(prompt.begin()+i,prompt.begin()+end),nullptr,{},&stats);
+            id = stats.top1[end-i-1];
         }
         for (int i = 0; i < count; ++i) {
-            auto row = y.end()-vocab;
-            int id = int(std::max_element(row,y.end())-row);
             cout << R"({"token":)" << id << "}\n";
             if (id == 120025 || i+1 == count) break;
-            y = target.append({id});
+            target.append({id},nullptr,{},&stats);
+            id = stats.top1[0];
         }
     } else exercise(target,prompt,count,trace,mode == "bench");
     monitor.report();

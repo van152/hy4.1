@@ -8,7 +8,7 @@ import numpy as np
 
 
 def metrics(actual, expected, ranks=False):
-    if actual.shape != expected.shape or not np.isfinite(actual).all():
+    if actual.shape != expected.shape or not (np.isfinite(actual).all() and np.isfinite(expected).all()):
         raise ValueError("wrong shape or nonfinite values")
     diff = np.abs(actual.astype(np.float64) - expected)
     result = dict(n=diff.size, max_abs=float(diff.max()), mean_abs=float(diff.mean()),
@@ -85,7 +85,7 @@ def compare(directory, npz, extended=None):
             raise ValueError(f"{key}: relative L2 above 5e-4")
         if "top1" in stat:
             rows = stat["n"] // shape[1]
-            if stat["max_abs"] > 0.01 or min(stat["top1"], stat["top5_set"]) != rows:
+            if stat["max_abs"] > 0.01 or min(stat["top1"], stat["top5_set"], stat["top5_ordered"]) != rows:
                 raise ValueError(f"{key}: failed logits check")
 
 

@@ -7,17 +7,23 @@ q=/mnt/z/aiproject/qwen4-infra2
 export PATH="$q/rocm102/bin:$PATH"
 export LD_LIBRARY_PATH="$q/rocm102/lib:${LD_LIBRARY_PATH:-}"
 export CCACHE_DIR=/mnt/z/aiproject/hy4-infra/cache/ccache
-export OMP_NUM_THREADS=12 OMP_PLACES=cores OMP_PROC_BIND=close
+# build/safe verifies topology and the effective mask before libgomp starts.
+export HY4_SAFE_CORES=${HY4_SAFE_CORES:-10}
 model=${MODEL:-/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4}
 oracle=/mnt/z/aiproject/hy4-infra/wt/L0-oracle-and-spec
 case ${1:-} in
-    parity) [[ $# == 1 ]] ;;
+    parity|beam) [[ $# == 1 ]] ;;
     bench|speed) if [[ $# == 1 ]]; then set -- "$1" 1; fi ;;
     serve) [[ $# -le 2 ]] ;;
     decode|spec|check|check8|audit) [[ $# -ge 3 ]] ;;
-    *) echo 'usage: bash run.sh parity | bench [blocks] | speed [blocks] | serve [capacity] | {decode|spec|check|check8|audit} N ID...' >&2; exit 2 ;;
+    *) echo 'usage: bash run.sh parity | beam | bench [blocks] | speed [blocks] | serve [capacity] | {decode|spec|check|check8|audit} N ID...' >&2; exit 2 ;;
 esac
-make -s -j4 >&2
+if [[ $1 == beam ]]; then
+    make -s build/safe >&2
+    make -s -j4 -C ../runtime build/measure >&2
+else
+    make -s -j4 >&2
+fi
 # Optional L5 train-only frequency placement. Allow a precomputed table
 # for deployments without the L5 git object and the oracle's NumPy venv.
 if [[ ${HOT:-0} == 1 && -z ${HY4_RANKS:-} ]]; then
@@ -63,18 +69,21 @@ if [[ $1 == parity ]]; then
     echo "trace $dir" >&2
     set -- parity "$dir"
 fi
-python3 "$q/cache/gpu_lock.py" --owner L10-dfly-al-audit-and-server -- timeout 30s \
+python3 "$q/cache/gpu_lock.py" --owner L15-lc-beam-and-audit-fixes -- timeout 30s \
     bash -c '
         set -eu
         guard locked
+        if [[ $2 == beam ]]; then
+            exec build/safe ../runtime/build/measure beam "$1"
+        fi
         if [[ $2 == serve ]]; then
             if [[ -n ${HY4_RANKS:-} && $HY4_RANKS != /* ]]; then
                 export HY4_RANKS="$PWD/$HY4_RANKS"
             fi
             cd ../..
-            exec "${PYTHON:-python3}" -m engine.server --model "$1" --capacity "${3:-4096}"
+            exec engine/target/build/safe "${PYTHON:-python3}" -m engine.server --model "$1" --capacity "${3:-4096}"
         fi
-        exec build/target "$@"
+        exec build/safe build/target "$@"
     ' _ "$model" "$@"
 if [[ $1 == parity ]]; then
     "${PYTHON:-$oracle/.small/bin/python}" compare.py "$dir" "${GOLD:-$oracle/build-gold/full.npz}" "${EXTENDED:-}"

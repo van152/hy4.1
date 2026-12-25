@@ -150,11 +150,15 @@ __global__ void attend_dot(const BF* w, const float* x, const BF* q,
     }
 }
 
-__global__ void softmax(float* prob, const BF* sink, const Selection* sel) {
+__global__ void softmax(float* prob, const BF* sink, const Selection* sel, int* error) {
     int task = blockIdx.x, n = sel->n+task/nh+1;
     float* p = prob + task*stride;
     float zero = fp(sink[task%nh]), peak = zero;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) peak = fmaxf(peak,p[i]);
+    if (!threadIdx.x && !isfinite(zero)) atomicExch(error,1);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        if (!isfinite(p[i])) atomicExch(error,1);
+        peak = fmaxf(peak,p[i]);
+    }
     peak = reduce<true>(peak);
     float sum = 0.f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
@@ -180,7 +184,8 @@ __global__ void mix(const BF* rows, const Selection* sel, const float* prob, flo
     for (int i = 0; i < n; ++i) {
         float v = fp(rows[(start+i)*kv_dim+d]);
         #pragma unroll
-        for (int m = 0; m < queries; ++m) y[m] += prob[(m*nh+h)*stride+start+i]*v;
+        for (int m = 0; m < queries; ++m)
+            if (start+i <= sel->n+m) y[m] += prob[(m*nh+h)*stride+start+i]*v;
     }
     #pragma unroll
     for (int m = 0; m < queries; ++m)
@@ -210,7 +215,7 @@ struct Scratch {
         if (mark) mark("absorb",s);
         attend_dot<false,4><<<dim3((stride+15)/16,nh),128,0,s>>>(
             rows.ptr,x,q,sel.ptr,prob.ptr,nullptr);
-        softmax<<<queries*nh,256,0,s>>>(prob.ptr,sink,sel.ptr);
+        softmax<<<queries*nh,256,0,s>>>(prob.ptr,sink,sel.ptr,error);
         if (mark) mark("score",s);
         mix<<<dim3(latent/128,nh,splits),128,0,s>>>(rows.ptr,sel.ptr,prob.ptr,partial.ptr);
         merge<<<states/256,256,0,s>>>(sel.ptr,partial.ptr,x);

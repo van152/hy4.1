@@ -55,9 +55,10 @@ __global__ void peaks(const BF* input, float* parts) {
     if (!threadIdx.x) parts[blockIdx.x] = peak;
 }
 
-__global__ void quantize(const BF* input, float* out, const float* parts, int count) {
+__global__ void quantize(const BF* input, float* out, const float* parts, int count, int* invalid) {
     int i = blockIdx.x*blockDim.x+threadIdx.x;
     float x = fp(input[i]);
+    if (!isfinite(x)) atomicExch(invalid,1);
     float scale = fmaxf(reduce<true>(threadIdx.x < unsigned(count) ? parts[threadIdx.x] : 0.f),
                         1.e-12f)/448.f;
     out[i] = code_fn(x,scale)*scale;
@@ -181,9 +182,10 @@ __device__ inline H2 unpack_pair(unsigned w) {
     return __builtin_bit_cast(H2,h|((nan>>7)*0x7c00));
 }
 
-__global__ void half_input(const BF* x, _Float16* out, float* scales) {
+__global__ void half_input(const BF* x, _Float16* out, float* scales, int* invalid) {
     int i = blockIdx.x*128+threadIdx.x;
     float v = fp(x[i]);
+    if (!isfinite(v)) atomicExch(invalid,1);
     float s = fmaxf(reduce<true>(fabsf(v)),1.e-12f)/448.f;
     if (!threadIdx.x) scales[blockIdx.x] = s*256.f;
     out[i] = code_fn(v,s);
@@ -235,6 +237,7 @@ struct Quant {
     float* buf;  // null = BF16 activation control
     bool native;
     float* partial;
+    int* invalid;
 
     // Reuse is valid only for FFN up immediately after gate (same input).
     void draft(Linear a, const BF* x, BF* y, bool head = false, bool reuse = false) const {
@@ -246,12 +249,12 @@ struct Quant {
             auto* parts = scales+a.k/16;
             int groups = a.k/128;
             if (head) {
-                pack_a<true><<<groups,128,0,stream>>>(x,packed,scales,nullptr,groups);
+                pack_a<true><<<groups,128,0,stream>>>(x,packed,scales,nullptr,groups,invalid);
                 mm8<true,4><<<a.n/16,128,0,stream>>>(a,packed,scales,y);
             } else {
                 if (!reuse) {
                     peaks<<<queries*a.k/1024,256,0,stream>>>(x,parts);
-                    pack_a<false><<<groups,128,0,stream>>>(x,packed,scales,parts,groups);
+                    pack_a<false><<<groups,128,0,stream>>>(x,packed,scales,parts,groups,invalid);
                 }
                 if (a.k == width) mm8<false,16><<<a.n/16,512,0,stream>>>(a,packed,scales,y);
                 else mm8<false,8><<<a.n/16,256,0,stream>>>(a,packed,scales,y);
@@ -259,14 +262,14 @@ struct Quant {
         } else if (head) {
             auto* packed = reinterpret_cast<_Float16*>(buf);
             auto* scales = buf+queries*a.k/2;
-            half_input<<<queries*a.k/128,128,0,stream>>>(x,packed,scales);
+            half_input<<<queries*a.k/128,128,0,stream>>>(x,packed,scales,invalid);
             dot_mm<2><<<a.n/8,128,0,stream>>>(a,reinterpret_cast<const H4*>(buf),scales,y);
         } else {
             if (!reuse) {
                 int n = queries*a.k/1024;
                 auto* parts = buf+queries*a.k;
                 peaks<<<n,256,0,stream>>>(x,parts);
-                quantize<<<8*n,128,0,stream>>>(x,buf,parts,n);
+                quantize<<<8*n,128,0,stream>>>(x,buf,parts,n,invalid);
             }
             // Reuse the MLA partial arena (not live across projections).
             int split = a.k == 1024 ? 4 : 2;

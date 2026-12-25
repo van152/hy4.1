@@ -1,5 +1,7 @@
 // c++ -std=c++17 -O2 -Wall -Wextra test_decode.cpp -o build/test_decode
 #include "../server/worker.hpp"
+#include "../runtime/lc_beam.hpp"
+#include <cstring>
 #include <iostream>
 
 using namespace hy4;
@@ -55,12 +57,160 @@ struct Fake {
             int id = chat ? greeting(block[i]) : next(block[i]);
             rows[i*runtime::vocab+id] = 1;
         }
-        stats->cold_jobs = 300+extra_jobs*(k-1);
+        stats->cold_jobs += 300+extra_jobs*(k-1);
+        stats->classify(rows.data(),k);
         return rows;
     }
 };
 
+// Independent reference expands all children (not just top B), then sorts.
+// Row offsets deliberately make ranking raw logits across parents wrong.
+template<int B>
+void beam_checks() {
+    using namespace runtime;
+    BeamPath paths[2][B]{};
+    std::vector<BeamPath> oracle(1);
+    Proposal d{};
+    d.beam = B;
+    Chain greedy{};
+    for (int slot = 0; slot < queries; ++slot) {
+        lc::Children rows[B]{};
+        std::vector<BeamPath> all;
+        for (int p = 0; p < int(oracle.size()); ++p) {
+            int prev = slot ? paths[1-slot%2][p].ids[slot-1] : 0;
+            check(!slot || prev == oracle[p].ids[slot-1],"stale LC parent");
+            const float bias = prev == 1 ? -1000.f : 1000.f;
+            float logits[6]{};
+            for (int j = 0; j < 6; ++j) {
+                float weight = !slot ? (j == 0 ? 6 : j == 1 ? 5 : 1) :
+                               slot == 1 ? (prev == 1 && j == 3 ? 100 : 1) :
+                               float(1+((j+2*prev+slot)%5));
+                logits[j] = bias+std::log(weight);
+            }
+            float peak = *std::max_element(logits,logits+6);
+            float sum = 0;
+            for (float x : logits) sum += std::exp(x-peak);
+            std::array<int,6> order{0,1,2,3,4,5};
+            std::stable_sort(order.begin(),order.end(),[&](int a,int b){return logits[a]>logits[b];});
+            rows[p].confidence = .5f+prev*.0625f;
+            for (int j = 0; j < B; ++j) {
+                rows[p].id[j] = order[j];
+                rows[p].logp[j] = (logits[order[j]]-peak)-std::log(sum);
+            }
+            for (int j = 0; j < 6; ++j) {
+                auto path = oracle[p];
+                path.ids[slot] = j;
+                path.confidence[slot] = rows[p].confidence;
+                path.logp += (logits[j]-peak)-std::log(sum);
+                all.push_back(path);
+            }
+            if (B == 1) {
+                greedy.ids[slot] = int(std::max_element(logits,logits+6)-logits);
+                greedy.confidence[slot] = rows[0].confidence;
+            }
+        }
+        std::stable_sort(all.begin(),all.end(),[](const auto& a,const auto& b){return a.logp>b.logp;});
+        all.resize(B);
+        oracle = all;
+        auto next = paths[slot%2];
+        lc::advance<B>(slot,paths[1-slot%2],rows,next);
+        for (int j = 0; j < B; ++j) {
+            check(!std::memcmp(&next[j],&oracle[j],sizeof(Chain)) &&
+                  next[j].logp == oracle[j].logp,"joint beam vs full expansion");
+        }
+        d.winner[slot] = next[0];
+        if (B == 1) check(!std::memcmp(&greedy,next,sizeof greedy),"B1 greedy bits");
+        if (B > 1 && slot == 1)
+            check(next[0].ids[0] == 1 && next[0].ids[1] == 3 &&
+                  next[0].sibling[0] == 0 && next[0].confidence[1] == .5625f,
+                  "weaker first token must win after normalized lookahead");
+    }
+    if (B == 1) return;
+    std::fill_n(d.confidence,queries,1.f);
+    SuffixIndex history;
+    VerifyCost cheap(1,1);
+    for (int v = 2; v <= block; ++v) {
+        auto plan = hybrid(history,10,cheap,[&](int){return d;},v);
+        check(plan.rows == v && std::equal(plan.ids+1,plan.ids+v,d.winner[v-2].ids),
+              "winner at exact width, not truncated deepest winner");
+    }
+
+    Options full;
+    full.adaptive = false;
+    for (int hit = 0; hit <= queries; ++hit) {
+        Fake f;
+        Draft draft = [&](int a,const TargetPrefix&,double*) {
+            Proposal p{};
+            p.beam = B;
+            for (int j = 0; j < queries; ++j) {
+                p.ids[j] = 99;
+                p.confidence[j] = 1;
+                a = Fake::next(a);
+                for (int k = j; k < queries; ++k) {
+                    p.winner[k].ids[j] = j == hit ? 77 : a;
+                    p.winner[k].confidence[j] = .75f;
+                }
+            }
+            return p;
+        };
+        auto out = drive(f,{1},9,draft,full);
+        check(out.tokens == std::vector<int>({2,3,4,5,6,7,8,9,10}) &&
+              f.ids == std::vector<int>({1,2,3,4,5,6,7,8,9}),"beam reject/retry cache");
+        auto& r = out.rounds.front();
+        check(r.committed == hit+1 && r.predictions.size() == block && r.budget == block &&
+              r.stats.cold_jobs == 1700,"same verifier budget");
+    }
+
+    full.leaf_swap = true;
+    for (int fork : {0,1}) for (int mode : {0,1,2}) {
+        Fake f;
+        Draft draft = [&](int a,const TargetPrefix&,double*) {
+            Proposal p{};
+            p.beam = B;
+            auto& path = p.winner[2]; // V=4
+            path.logp = -3;
+            path.sibling[0] = path.sibling[1] = -1;
+            path.sibling[fork] = mode == 1 ? 88 : a+fork+1;
+            path.sibling_logp[fork] = mode == 2 ? -4.f : -2.f;
+            for (int j = 0; j < queries; ++j) {
+                p.ids[j] = ++a;
+                for (int k = j; k < queries; ++k) p.winner[k].ids[j] = a;
+            }
+            path.ids[fork] = 77;
+            return p;
+        };
+        auto g = drive(f,{1},5,draft,full);
+        auto& r = g.rounds.front();
+        check(g.tokens == std::vector<int>({2,3,4,5,6}) && f.ids == std::vector<int>({1,2,3,4,5}),
+              "sibling must see only its ancestors");
+        check(r.budget == 4 && r.leaf_slot == (mode == 2 ? -1 : fork) && r.leaf_hit == (mode == 0)
+              && r.committed == fork+1+(mode == 0) && r.predictions.size() == (mode == 1 ? 3u : 4u)
+              && r.stats.cold_jobs == (mode == 0 ? 1000u : mode == 1 ? 700u : 900u),
+              "swapped reach, charged split counters, no V+1");
+    }
+}
+
+void finite_checks() {
+    std::vector<float> rows(2*runtime::vocab);
+    rows[2] = rows[4] = 2;
+    check(best(rows.data()) == 2,"stable lowest ID");
+    for (float bad : {NAN,INFINITY,-INFINITY}) {
+        for (int i : {0,3,runtime::vocab-1,runtime::vocab+2}) {
+            rows[i] = bad;
+            bool failed = false;
+            try { StepStats{}.classify(rows.data(),2); }
+            catch (const std::runtime_error&) { failed = true; }
+            check(failed,"partial nonfinite bypass");
+            rows[i] = 0;
+        }
+    }
+}
+
 void run() {
+    finite_checks();
+    beam_checks<1>();
+    beam_checks<2>();
+    beam_checks<4>();
     Fake f;
     int calls = 0;
     bool wrong = true;
@@ -180,7 +330,7 @@ int main(int argc, char** argv) try {
         return 0;
     }
     run();
-    std::cout << "greedy, prefix, audit, rollback, worker PASS\n";
+    std::cout << "finite, B1/2/4, swap, greedy, prefix, audit, rollback, worker PASS\n";
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;
