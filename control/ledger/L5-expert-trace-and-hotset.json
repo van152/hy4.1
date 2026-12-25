@@ -1,0 +1,82 @@
+{
+  "lane": "L5-expert-trace-and-hotset",
+  "branch": "exp/L5-expert-trace-and-hotset",
+  "host": "oak-direct",
+  "status": "PASS paired routed-MoE replay; not end-to-end generation",
+  "code_commit": "6591180a229b6f8d65abdedb9a7ff91fc2df6e36",
+  "fixture_commit": "42830822e79731fb0e274b2d6636a516366e35d2",
+  "time_cst": "2026-12-25/26",
+  "model": "/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4",
+  "capture": {
+    "torch": "2.16.0+cpu",
+    "numpy": "2.5.5",
+    "threads": 8,
+    "manifest_sha256": "f1ffc9187e94e3639f0a00ab6ef78b780dbab1233fcdfc6306925f46a0ea6b31",
+    "corpus_sha256": "5b6fa5ee39b565f35d0bac11b926540202ac8f2e80c3ea2eb7f6c155a86f3394",
+    "route_sha256": "32b718a319d4aec791d9b53b6937bbb0f10acc3d176021842237685dbb370bd4",
+    "NPZ_sha256": "62acbc94b0a63584ca53ae8fb01f2b3dc49a900fd187d72b72afc80456fb40d9",
+    "wall_s": 559.24,
+    "peak_KiB": 2802600,
+    "oracle_check": "5-token isolated L0 reference: 42/42 streams, 41/41 route IDs, latents, gains and merges exactly equal.",
+    "recapture": "First run excluded: CPU and HIP replay disagreed with stored L25 merge for 15 test rows selecting e395, dims 17/18, max AVX2 rel L2 0.0434253. Cause unresolved. Recaptured all requests, rebuilt profiles and reran timings; L25 1103/1103 pass CPU (max 4.52496e-7). Some activation differences from L12; 588/87453 train and 130/45223 test route sets changed. Hot hit 0.585602 -> 0.585496. Exact counts conditional on shipped trace, not a bit-determinism claim.",
+    "source": "tracks/hotset/requests.json: authored code, zh/en prose, reasoning/math and four-turn chats. Raw BPE or explicit no-think role tokens. L0 FP32, causal per request, packed independent FFN, all 42 layers. Teacher forced. No plaintext or token IDs in trace.",
+    "split": "8 train and 4 test requests per domain, fixed before capture; no held-out placement fitting",
+    "train_requests_rows": [40,2133],
+    "test_requests_rows": [20,1103],
+    "total_routes": 2122816,
+    "artifact": "tracks/hotset/routes.npz"
+  },
+  "profile": {
+    "scope": "Held out; metrics averaged across MoE layers 1..41. Entropy of selected-ID mass (max 9 bits); OLS log count vs log rank on 1..128, descriptive only.",
+    "columns": ["entropy_bits","zipf_alpha_1_128","R2","top16_mass","top127_mass"],
+    "mean": [8.24904,0.50417,0.97756,0.19428,0.61593],
+    "layer_entropy": [8.53314,8.35453,8.44801,8.15972,8.04453,7.92673,8.0847,8.10003,8.14612,8.41627,8.23344,8.26798,8.42995,8.32044,8.24696,7.97993,8.29462,8.15581,8.42311,8.17551,8.29511,7.94308,7.89309,8.27788,7.99203,8.08347,8.22957,8.20151,8.43547,7.93453,8.41642,8.39932,8.42527,8.42031,8.32982,8.4504,8.18636,8.49376,8.44263,8.17414,8.44487],
+    "layer_alpha": [0.39786,0.50381,0.43897,0.54793,0.6542,0.65054,0.61632,0.58956,0.5976,0.44013,0.44766,0.45029,0.35272,0.3855,0.41949,0.5448,0.47533,0.44135,0.47546,0.58097,0.58918,0.6629,0.65534,0.46593,0.66152,0.64909,0.56601,0.4148,0.4032,0.67771,0.48977,0.41654,0.42004,0.38835,0.45703,0.38388,0.60456,0.39059,0.40973,0.54421,0.40992],
+    "lag1_7_intersection": [5.744,4.7973,4.4377,4.163,4.0232,3.9753,3.8701],
+    "layer_lag1": [1.9501,3.0369,3.9889,5.5799,5.5217,6.8338,6.0332,5.4072,5.229,4.0877,5.2927,7.205,5.53,5.7008,6.639,8.2235,6.1588,6.8652,4.8172,5.9843,4.0351,6.385,6.145,5.9206,5.7267,6.2816,6.8209,8.4321,6.5762,6.5873,4.9104,6.6814,6.1727,5.9557,5.3232,5.7507,5.4044,5.169,5.398,6.1477,5.5974],
+    "strongest_distinct_next_pair_by_layer_from_to_count": [[245,329,120],[243,323,149],[210,47,164],[483,187,334],[69,303,266],[209,157,299],[282,127,185],[67,511,340],[257,326,340],[402,3,181],[337,456,270],[170,24,207],[391,418,99],[78,51,188],[100,79,129],[251,288,210],[24,49,169],[447,125,104],[204,100,123],[416,32,268],[36,270,206],[90,3,704],[176,345,396],[67,420,124],[110,453,389],[4,218,390],[247,235,197],[437,65,113],[351,310,81],[285,375,572],[166,125,110],[34,304,99],[12,153,126],[223,156,116],[470,73,246],[353,283,102],[348,130,258],[290,491,82],[506,212,105],[36,436,332],[161,175,92]],
+    "domain_columns": ["rows","entropy_bits","zipf_alpha_1_128","R2","top16_mass","top127_mass","overlap1","U8","prefix_hit","hot_hit","lru_hit","lfu_hit","probation_hit"],
+    "domains": {"chat":[259,7.48306,0.69102,0.94392,0.29145,0.80382,5.796,68.5848,0.246416,0.638178,0.702703,0.68205,0.671703],"code":[238,7.60102,0.66257,0.93505,0.26961,0.78342,5.0518,71.7657,0.25693,0.469941,0.560226,0.565606,0.563775],"en":[206,7.42919,0.67359,0.95801,0.30178,0.8115,6.1244,66.5129,0.250252,0.613301,0.692251,0.66163,0.654985],"math":[243,7.427,0.72461,0.96643,0.32303,0.79332,5.8509,65.9021,0.26446,0.584488,0.663235,0.650959,0.641931],"zh":[157,7.26807,0.73919,0.93475,0.31827,0.8438,6.0472,66.1469,0.249767,0.638836,0.712861,0.682548,0.678266]},
+    "iid_control": {"model":"Independent uniform 16-of-512 sets each row, E[U(K)]=512*(1-(31/32)^K). Analytical, not a trace.","U":[16,31.5,46.5156,61.062,75.1538,88.8053,102.0301,114.8417]},
+    "sliding_K1_8": "Every within-request start, no boundary crossings. Cold = unique RAM panels, not physical bandwidth.",
+    "windows": [1103,1083,1063,1043,1023,1003,983,963],
+    "U_total": [723568,1165843,1520924,1821200,2081790,2309762,2508795,2683659],
+    "U": [16,26.256,34.8972,42.5882,49.6338,56.1672,62.2483,67.97],
+    "cold_U": {"prefix":[11.9383,19.6141,26.0821,31.8376,37.1139,42.0062,46.563,50.8519],"flat":[6.6638,11.7735,16.3558,20.5966,24.5932,28.3847,31.9928,35.4544],"hot":[6.6321,11.7268,16.294,20.5206,24.5044,28.2841,31.8814,35.3319],"block8":[6.9779,11.9287,16.2461,20.1917,23.879,27.3542,30.6448,33.7912]}
+  },
+  "budget": {
+    "payload_per_expert": 3649536,
+    "order": "RX9070XT / RadeonVII / DDR4. L1 expert payloads only, hot weights separate; not a new full-model load.",
+    "primary_counts": [1066,4141,15785],
+    "primary_bytes": [3890405376,15112728576,57607925760],
+    "static": "prefix IDs 0..25 + 26..126; flat = same quotas by frequency; hot = global selection by frequency, block8 = by K8 window inclusion. Split by L2 K1 W4-F32 114.84/147.18 us per 16 experts.",
+    "hot_slots_0_1": [[29,103],[24,95],[29,105],[20,104],[14,87],[15,85],[17,91],[14,92],[15,99],[31,113],[34,114],[33,106],[43,121],[40,114],[39,116],[29,102],[28,104],[33,108],[26,103],[19,90],[13,96],[12,87],[13,88],[29,104],[13,90],[14,87],[25,102],[35,104],[35,111],[11,89],[24,101],[34,103],[32,103],[39,111],[32,102],[33,100],[17,98],[36,110],[36,109],[22,99],[29,95]],
+    "dynamic": "Replace 8 tail GPU1 slots per layer, initially hot. Permanent host backing +1197047808 B = 58804973568 B RAM total before scratch/KV. Pinned bounce 3649536 B per session. No D2H eviction. After block: LRU by last reference, LFU halves every 32 blocks, probation >=4/8 and stronger than victim, max 1 fill. State carried across test requests in corpus order."
+  },
+  "replay": {
+    "scope": "K1 all rows, K8 complete nonoverlapping within-request blocks (drop short tails). Count each distinct expert once before update. Byte count = payload of coalesced H2D fills.",
+    "uniform_control": {"model":"Per layer choose 127 of 512 uniformly without replacement, independent of trace. Exact expected GPU hit; no timing. Measured baseline prefix_1 instead uses L1 fixed IDs 0..126.","expected_hit":0.248046875},
+    "columns": ["gpu0","gpu1","ram","gpu_hit","fills","H2D_B","cold_drop_vs_prefix"],
+    "dispatch": {"block8_1":[158475,249532,315561,0.563882,0,0,0.415507],"flat_1":[179736,242475,301357,0.583513,0,0,0.441816],"hot_1":[174805,248841,299922,0.585496,0,0,0.444474],"lfu_1":[174805,292860,255903,0.646332,26954,98369593344,0.526007],"lru_1":[174805,304746,244017,0.662759,220281,803923439616,0.548023],"prefix_1":[40041,143639,539888,0.253853,0,0,0],"probation_1":[174805,288038,260725,0.639668,8594,31364112384,0.517076],"block8_8":[59979,123163,185276,0.497104,0,0,0.328099],"flat_8":[56440,117975,194003,0.473416,0,0,0.296451],"hot_8":[54989,120147,193282,0.475373,0,0,0.299065],"lfu_8":[54989,125281,188148,0.489308,6868,25065013248,0.317684],"lru_8":[54989,126029,187400,0.491339,40642,148324442112,0.320396],"prefix_8":[19663,73006,275749,0.251532,0,0,0],"probation_8":[54989,126824,186605,0.493497,4888,17838931968,0.32328]},
+    "hot_1_cold_drop_ci95": [0.397876,0.484924]
+  },
+  "latency": {
+    "unit": "us/layer/block",
+    "timing": "ROCm 10.2, OpenMP 12 cores close. L2 W4-F32 gpu_moe x2 + cpu_moe. GPU0 input ready and IDs on host; timed plans, jobs, activation bounce, arithmetic, reduce, synchronization, GPU1 promotion staging and DMA. Excludes load, oracle readback and routing. 4 warmups. Rotate policies every 8 rows. Canonical per-layer weight banks for A/B only.",
+    "intervals": "Paired percentile bootstrap resampling 20 requests, seed 510, n=10000, conditional on observed cache history. Not system-variance intervals.",
+    "coverage": "K1: all 41 MoE layers; K8: 1-2,21-22,40-41 on disjoint teacher-forced blocks. Same 20 test requests. Five-policy K1 cache pilot: layers 21-22 separately. Times exclude lock wait; units not comparable to L2 synthetic 25/25/50 placement.",
+    "paired_vs_prefix": {"hot_1":{"samples":45223,"tier_fills":[174805,248841,299922,0],"mean_us":785.465,"p50_p95_us":[782.375,1199.987],"max_rel_l2":5.38345e-7,"speedup":1.60961,"speedup_ci95":[1.516054,1.700994]},"prefix_1":{"samples":45223,"tier_fills":[40041,143639,539888,0],"mean_us":1264.295,"p50_p95_us":[1225.958,1575.439],"max_rel_l2":5.33292e-7,"speedup":1,"speedup_ci95":[1,1]},"probation_1":{"samples":45223,"tier_fills":[174805,288038,260725,8594],"mean_us":839.271,"p50_p95_us":[771.805,1517.738],"max_rel_l2":5.34179e-7,"speedup":1.50642,"speedup_ci95":[1.429933,1.581713]},"block8_8":{"samples":786,"tier_fills":[13272,21465,26156,0],"mean_us":3393.53,"p50_p95_us":[3308.882,4991.395],"max_rel_l2":5.22404e-7,"speedup":1.70958,"speedup_ci95":[1.597373,1.834348]},"hot_8":{"samples":786,"tier_fills":[7975,19300,33618,0],"mean_us":4197.91,"p50_p95_us":[4117.766,5969.581],"max_rel_l2":5.2393e-7,"speedup":1.382,"speedup_ci95":[1.315621,1.453637]},"prefix_8":{"samples":786,"tier_fills":[3295,11703,45895,0],"mean_us":5801.496,"p50_p95_us":[5677.236,7341.162],"max_rel_l2":5.24611e-7,"speedup":1,"speedup_ci95":[1,1]}},
+    "cache_pilot": {"hot_1":{"samples":2206,"tier_fills":[7580,11787,15929,0],"mean_us":871.008,"p50_p95_us":[850.98,1314.553],"max_rel_l2":4.6489e-7,"speedup":1.45102,"speedup_ci95":[1.370134,1.533305]},"lfu_1":{"samples":2206,"tier_fills":[7580,13372,14344,1698],"mean_us":1260.997,"p50_p95_us":[1200.848,2311.13],"max_rel_l2":4.69169e-7,"speedup":1.00226,"speedup_ci95":[0.934621,1.073553]},"lru_1":{"samples":2206,"tier_fills":[7580,13737,13979,12239],"mean_us":3625.39,"p50_p95_us":[3770.87,5282.59],"max_rel_l2":4.62798e-7,"speedup":0.34861,"speedup_ci95":[0.330304,0.367038]},"prefix_1":{"samples":2206,"tier_fills":[2526,7462,25308,0],"mean_us":1263.847,"p50_p95_us":[1226.683,1634.684],"max_rel_l2":4.78273e-7,"speedup":1,"speedup_ci95":[1,1]},"probation_1":{"samples":2206,"tier_fills":[7580,12904,14812,331],"mean_us":926.495,"p50_p95_us":[870.74,1605.656],"max_rel_l2":4.69333e-7,"speedup":1.36412,"speedup_ci95":[1.282817,1.450626]}},
+    "k1_domain_us": {"prefix":{"chat":1269.703,"code":1277.576,"en":1261.5,"math":1245.409,"zh":1268.142},"hot":{"chat":709.967,"code":957.726,"en":744.503,"math":783.315,"zh":705.952},"probation":{"chat":756.008,"code":996.861,"en":811.859,"math":841.548,"zh":770.174}},
+    "validation": "149057 timed dispatches. Every timed row checked vs L0 merged latent (rel L2 <= 2e-5); worst 5.38345e-7. Independent Python replay matched tiers and fills for each of 149057 logged dispatches and all 14 simulation totals by request and layer. Compressed logs reproduced both complete reports byte-for-byte from a clean Git archive."
+  },
+  "dfly_probe": {
+    "status": "BLOCKED; no verification.npz, no proposal U(K), acceptance or throughput result. All reported K8 measurements use teacher-forced text.",
+    "attempt": "CPU verify_block.py, 20 held-out prefixes of 16 tokens. Prefill compared 13099/13120 equal top-16 sets vs the full capture before L0 memory_guard (<4 GiB MemAvailable) stopped the draft stage. Retry started with 58920 MiB available but stopped in prefill at the same guard (176.13 s, peak RSS 1287608 KiB). Guard retained; no partial data used.",
+    "retry": "On an idle host, from tracks/hotset: $P verify_block.py && make metrics PYTHON=$P VERIFY=build/verification.npz"
+  },
+  "decision": "Prefer hot for K1. Frequency selection accounts for most gain (flat 0.583513). LRU/LFU/probation avoid only 0.254/1.633/4.561 net RAM panels per fill vs static. No throughput claim. K1 wall down 37.87% vs prefix, synchronous probation 6.85% slower than hot. K8 six-layer times are not a 41-layer estimate.",
+  "next": "Feed hot.txt into L1/L4 before KV reservation; re-budget, then compare asynchronous, bandwidth-capped H2D on long unseen code sessions. Recheck reference stability.",
+  "workdir": "/mnt/z/aiproject/hy4-infra/wt/L5-expert-trace-and-hotset/tracks/hotset",
+  "reproduce": ["Clean checkout, tracks/hotset (build/trace.npz overrides routes.npz): P=/mnt/z/aiproject/hy4-infra/wt/L0-oracle-and-spec/.small/bin/python (or Python >=3.10 + NumPy; C++17 compiler required); make metrics PYTHON=$P LOGS=hybrid.tsv.gz; $P report.py cache.tsv.gz (separate runs; report.json replaced).","For new activations: $P collect.py --threads 4 --check && $P collect.py && make -j2 && make metrics PYTHON=$P","Each bash run.sh call checks both GPUs before/under gpu_lock.py with timeout 30s; abort on pressure. Capture stdout only.","bash run.sh L N 1 prefix hot probation > build/timing-L.tsv; L:N = 23:3 1:3 4:3 7:3 10:3 13:3 16:3 19:2 21:2 26:3 29:3 32:3 35:3 38:2 40:2","bash run.sh L 2 8 prefix hot block8 > build/k8-L.tsv; L = 1,21,40. bash run.sh 21 2 1 prefix hot probation lfu lru > build/cache.tsv","$P report.py build/cache.tsv; $P report.py build/timing-*.tsv build/k8-*.tsv","Saved raw wall logs (sha256): hybrid.tsv.gz cabcfa4077d9ccc52dcbf077c8dd8690e950838893f8d45b8d288c622e50d2b4, cache.tsv.gz 32522b985088bb11f91948611d4e6d1abe994d4c230a4ec92d92bed718b23386."]
+}
