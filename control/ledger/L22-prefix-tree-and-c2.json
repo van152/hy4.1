@@ -1,0 +1,112 @@
+{
+  "base": "21b14988e6a1aaf47065856d349b27f4416e2836",
+  "branch": "exp/L22-prefix-tree-and-c2",
+  "code_commit": "49730aefd9ad5549b80abde669bd9165c828f32d",
+  "historical_fee_replay_not_peak": {
+    "basis": "L1 sysfs baseline, Wave 13 A0 no-draft fixed 9848291412 B, 4096 FP32, C2, 10 readers, uniform placement, 512 MiB overhead per card. Not live fit.",
+    "cap_slack_bytes": 3907584,
+    "extra_gpu0_pressure_MiB": {
+      "128": "20 pages C2",
+      "512": "C1",
+      "1024": "reject"
+    },
+    "gpu_reserve_including_pool_bytes": [
+      1597506016,
+      805306368
+    ],
+    "host_charge_bytes": 61199376384,
+    "host_reserve_bytes": 4297621504,
+    "minimum_gpu_slots": 5411,
+    "pages": 40,
+    "pool_bytes": [
+      267386880,
+      0
+    ],
+    "trace_5027_over_cap_bytes": 1401163776,
+    "uniform_slots": [
+      1353,
+      4059
+    ]
+  },
+  "lane": "L22-prefix-tree-and-c2",
+  "offline": {
+    "cpp": "test_prefix, test_sessions, test_decode, test_kv and portable test-engram passed. FP32/BF16/Q8_0 x A0/B25; split, concurrent rebase, pinned LRU, 520/12 rollback, truncated carry, changed history and partial-copy failure, admission negatives. Existing cascade: 64 cases / 28 rollbacks.",
+    "cross_compile": "Linux x86_64 host objects only, HIP 6.4.1 headers: target/{main,target,memory,routing,spec}, runtime/{prefix_tree,engram}. bash -n run.sh and CLI help passed.",
+    "engram": "Real hash and gather with mock AIO, 128 rows per pair byte-exact. Equal last token, different penultimate: 133 -> 100 pages; identical histories: 132 -> 66, one submit each.",
+    "environment": "Windows, Zig 0.14.1 C++17 -O2, AVX2/FMA without OpenMP; Python 3.14.10 h11 0.16.0. No GPU execution or model load.",
+    "greedy": "10/10 C1 vs C2 tokens (3 paired ticks, independent histories, refill/EOS/cancel). Real native service loops with deterministic CPU target, not full model parity.",
+    "server": {
+      "coverage": "real subprocess and loopback JSON/SSE, readiness/overflow, slow consumer, in-flight cancellation, divergent domains/branches, failed delivery, invalid framing",
+      "passed": 22,
+      "ran": 24,
+      "reason": "Optional local tokenizer/template unavailable",
+      "skipped": [
+        "test_real_template",
+        "test_native_cpu_turns"
+      ]
+    },
+    "w4": {
+      "bit_equal_fp32": 9216,
+      "m2": [
+        0,
+        1,
+        2
+      ],
+      "paired_jobs": [
+        4,
+        3,
+        2
+      ],
+      "paired_logical_bytes": [
+        14598144,
+        10948608,
+        7299072
+      ],
+      "path": "production Plan + cpu_moe; synthetic packed weights, serial contiguous vs paired ExpertView",
+      "serial_jobs": 4
+    }
+  },
+  "pending": "oak-direct SSH timed out. Native ROCm 10.2 link, OpenMP on target, same-owner 42-layer C1/C2 parity and cached/cold checks, measured peak RAM/VRAM, TTFT and aggregate/per-user throughput remain unverified. Wave 13 rates are conditional, not L22 measurements.",
+  "recheck": [
+    "make -C engine/core check-engram",
+    "make -C engine/target cpu-check",
+    "python -m unittest discover -s engine/server -v"
+  ],
+  "route_replay_not_throughput": {
+    "columns": [
+      "hot_slots",
+      "serial_panels",
+      "joint_panels",
+      "m2",
+      "saved_percent"
+    ],
+    "method": "read_trace; marginal_order on code train K1 counts (478 rows), held-out 238 rows x 4 Wave 13 orders [0123,0213,0312,3021], immediate refill, count distinct cold (layer,ID) per tick vs separate. NumPy replay, not hardware DDR.",
+    "paired_ticks": 462,
+    "route_sha256": "32b718a319d4aec791d9b53b6937bbb0f10acc3d176021842237685dbb370bd4",
+    "rows": [
+      [
+        5027,
+        192972,
+        190765,
+        2207,
+        1.14369
+      ],
+      [
+        5474,
+        178932,
+        176985,
+        1947,
+        1.08812
+      ]
+    ],
+    "single_ticks": 28,
+    "source": "tracks/hotset/routes.npz"
+  },
+  "runtime": {
+    "cache": "64-token immutable VRAM pages; refcounted radix slices and pinned paths. One tree per model/layout. Domain = trusted X-Hy-Session + effort; anonymous cold. HTTP delivery authorizes publish. Cancel, stop and failed copies discard staged suffixes.",
+    "guard": "Loader dry-run incl. staging and reserve, min(HIP free, sysfs free) per card, host <=57 GiB and MemAvailable. Halve pool to zero before dropping peer. Optional implicit draft may be dropped for C1; otherwise reject if unsafe. Recheck before ready: 2 GiB RAM, A0 256 MiB or B25 768 MiB per GPU.",
+    "restore": "Private KV per slot. DSA retains all rows, 4th token owns FP32 seal, raw key bitmap for unsealed carry. SWA restores visible 512 into linear or 512+max(chunk,8) ring. Engram uses last two restored IDs. Replay final prompt row, never count pending anchor or unavailable carry.",
+    "serve": "HY4_MAX_BATCH=1 default; 2 requests A0 <=4096, chunk=0, no draft or graphs. HY4_DFLY=1 or cascade forces serial. Single native owner, ACK per slot, ready mask, private attention positions, one joint router/Plan/AVX2 panel pass per MoE layer. HY4_PREFIX_MIB=256 default, 0 disables, max 1024."
+  },
+  "status": "offline_verified_device_pending"
+}

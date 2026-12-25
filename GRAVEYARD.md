@@ -68,3 +68,8 @@ Record disproven hypotheses and dead ends here with exact measurements so nobody
 
 - FP32 accumulation does not restore discarded input bits. At 64×96 the 27-layer CPU operand-rounding model missed L11 at V26: max abs 5.204 (BF16) / 0.160 (FP16) vs 0.01. Keep FP32 default; compensated FP16 passed the two CPU fixtures, not yet device-verified. Even at 195 dense FP16 TFLOP/s, 2048² costs ≥242 ms useful and ≥261 ms with the single-component tiles (72→80 attention, 4304→4352 MLP up), before softmax and transfers.
 - Repeating one trigram saved 87.5% of requested pages at V=8, but L7 final + fib8 saved **none** (7,828 → 7,828 over 43 rounds). A single submission creates an overlap window, not proof the SSD met the deadline. Use the synchronized profile's `engram_aio.late_rounds` and `pending_after_l0`, not just row-copy-inclusive `aio_wait_us`. See the [L19 ledger](control/ledger/L19-vit-wmma-and-engram-prefetch.json).
+
+## L22 — prefix replay and C=2 admission (offline)
+
+- A strict hit replays the last token. Allocating a page just to re-save that token evicted an unrelated session in a full two-page pool. Re-match before allocating. With 12 raw index keys and high-water 543, a split at 531 can resume at 528, not 531; never infer missing carry from a sealed group.
+- Wave 13's 5,027 slots are a comparison, not a safe A0 preset. With 4 Ki FP32, two slots, 40 snapshot pages and 10 readers the host charge would be 62,604,447,744 B (1,401,163,776 over 57 GiB). Four coding orders save 1.14% of logical cold panels, not a measured 34.6% speedup. See the [L22 ledger](control/ledger/L22-prefix-tree-and-c2.json).
