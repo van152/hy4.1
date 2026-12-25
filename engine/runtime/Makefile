@@ -12,6 +12,9 @@ core:
 build/measure: build/measure.o build/libhy4_runtime.a core
 	$(CXX) $(LDFLAGS) $(filter %.o %.a,$^) ../core/build/libhy4_tier.a $(LDLIBS) -o $@
 
+build/bench_hybrid: build/bench_hybrid.o
+	$(CXX) $(LDFLAGS) $< -o $@
+
 build/libhy4_runtime.a: $(objects)
 	$(AR) rcs $@ $^
 
@@ -23,4 +26,4 @@ build/%.o: %.hip
 	@mkdir -p build
 	$(ROCM)/bin/hipcc --offload-arch=gfx1201 --offload-arch=gfx906 $(CXXFLAGS) -c $< -o $@
 
--include $(objects:.o=.d) build/measure.d
+-include $(objects:.o=.d) build/measure.d build/bench_hybrid.d

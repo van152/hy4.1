@@ -24,11 +24,24 @@ __device__ inline float decode_fn(unsigned u) {
     return u & 128 ? -v : v;
 }
 
-__device__ inline float round_fn(float x, float scale) {
+// Logical wave32 on both cards. Row-left shifts implement the same
+// FP32 reduction tree as wave_sum for lane 0; other lanes are don't-care.
+__device__ inline float sum0(float x) {
+    x += __shfl_xor(x,16,32);
+#if defined(__HIP_DEVICE_COMPILE__)
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x),0x108,15,15,true));
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x),0x104,15,15,true));
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x),0x102,15,15,true));
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x),0x101,15,15,true));
+#endif
+    return x;
+}
+
+__device__ inline float code_fn(float x, float scale) {
     float v = fminf(fabsf(x)/scale,448.f);
     int e = max(118,int(__float_as_uint(v)>>23)-3);
     float step = __uint_as_float(unsigned(e)<<23);
-    return copysignf(rintf(v/step)*step*scale,x);
+    return copysignf(rintf(v/step)*step,x);
 }
 
 // Block FP8 uses ONE peak for all queries, even when K=9216.
@@ -47,7 +60,7 @@ __global__ void quantize(const BF* input, float* out, const float* parts, int co
     float x = fp(input[i]);
     float scale = fmaxf(reduce<true>(threadIdx.x < unsigned(count) ? parts[threadIdx.x] : 0.f)
                         /448.f,0x1p-126f);
-    out[i] = round_fn(x,scale);
+    out[i] = code_fn(x,scale)*scale;
 }
 
 // A16 control: unquantized activations, using the original L3 reduction.
@@ -89,8 +102,8 @@ __global__ void lowbit_mm(Linear a, const BF* input, BF* y) {
 
 // gfx906 has neither WMMA nor native E4M3. Share the seven float4
 // activation reads across adjacent output rows, keeping FP32 accumulators.
-template<int R, bool Dense>
-__global__ void tile_mm(Linear a, const void* __restrict__ input, BF* y) {
+template<int R, bool Dense, bool Split=false>
+__global__ void tile_mm(Linear a, const void* __restrict__ input, BF* y, float* partial) {
     int row = (blockIdx.x*4+threadIdx.x/32)*R, lane = threadIdx.x%32;
     float sums[R][queries]{};
     __shared__ float table[256];
@@ -100,7 +113,9 @@ __global__ void tile_mm(Linear a, const void* __restrict__ input, BF* y) {
         __syncthreads();
     }
     int k = Dense ? width : a.k;
-    for (int j = 4*lane; j < k; j += 128) {
+    int span = Split ? k/gridDim.y : k;
+    int first = Split ? span*blockIdx.y : 0;
+    for (int j = first+4*lane; j < first+span; j += 128) {
         float4 w[R];
         #pragma unroll
         for (int r = 0; r < R; ++r) {
@@ -137,10 +152,20 @@ __global__ void tile_mm(Linear a, const void* __restrict__ input, BF* y) {
     for (int r = 0; r < R; ++r) {
         #pragma unroll
         for (int m = 0; m < queries; ++m) {
-            float v = wave_sum(sums[r][m]);
-            if (!lane) y[m*a.n+row+r] = bf(v);
+            float v = sum0(sums[r][m]);
+            if (!lane) {
+                if constexpr (Split) partial[(blockIdx.y*queries+m)*a.n+row+r] = v;
+                else y[m*a.n+row+r] = bf(v);
+            }
         }
     }
+}
+
+__global__ void merge_dot(const float* partial, BF* y, int n, int split) {
+    int i = blockIdx.x*256+threadIdx.x;
+    float sum = 0;
+    for (int j = 0; j < split; ++j) sum += partial[j*n+i];
+    y[i] = bf(sum);
 }
 
 // E4M3FN has exactly representable finite values in binary16. Shifting
@@ -159,7 +184,7 @@ __global__ void half_input(const BF* x, _Float16* out, float* scales) {
     float v = fp(x[i]);
     float s = fmaxf(reduce<true>(fabsf(v))/448.f,0x1p-126f);
     if (!threadIdx.x) scales[blockIdx.x] = s*256.f;
-    out[i] = round_fn(v,s)/s;
+    out[i] = code_fn(v,s);
 }
 
 template<int R>
@@ -193,7 +218,7 @@ __global__ void dot_mm(Linear a, const H4* __restrict__ x, const float* scales, 
     for (int r = 0; r < R; ++r) {
         #pragma unroll
         for (int m = 0; m < queries; ++m) {
-            float v = wave_sum(sums[r][m]);
+            float v = sum0(sums[r][m]);
             if (!lane) y[m*a.n+row+r] = bf(v);
         }
     }
@@ -206,6 +231,7 @@ struct Quant {
     hipStream_t stream;
     float* buf;  // null = BF16 activation control
     bool native;
+    float* partial;
 
     // Reuse is valid only for FFN up immediately after gate (same input).
     void draft(Linear a, const BF* x, BF* y, bool head = false, bool reuse = false) const {
@@ -239,7 +265,10 @@ struct Quant {
                 peaks<<<n,256,0,stream>>>(x,parts);
                 quantize<<<8*n,128,0,stream>>>(x,buf,parts,n);
             }
-            tile_mm<4,false><<<a.n/16,128,0,stream>>>(a,buf,y);
+            // Reuse the MLA partial arena (not live across projections).
+            int split = a.k == 1024 ? 4 : 2;
+            tile_mm<4,false,true><<<dim3(a.n/16,split),128,0,stream>>>(a,buf,nullptr,partial);
+            merge_dot<<<queries*a.n/256,256,0,stream>>>(partial,y,queries*a.n,split);
         }
     }
 

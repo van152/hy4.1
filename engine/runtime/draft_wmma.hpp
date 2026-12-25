@@ -78,13 +78,17 @@ __global__ void mm8(Linear a, const Pair* __restrict__ x, const float* scales, B
 }
 
 template<int Waves>
-__global__ void mm16(Linear a, const BF* x, BF* y) {
+__global__ void mm16(Linear qa, Linear kv, const BF* x, BF* q_out, BF* kv_out) {
 #if !defined(__gfx1201__)
-    (void)a; (void)x; (void)y;
+    (void)qa; (void)kv; (void)x; (void)q_out; (void)kv_out;
 #else
     using Vec = short __attribute__((ext_vector_type(8)));
     int t = threadIdx.x, wave = t/32, r = t%16, half = t/16%2;
-    int row = blockIdx.x*16+r;
+    bool is_kv = int(blockIdx.x)*16 >= qa.n;
+    int base = blockIdx.x*16-(is_kv ? qa.n : 0);
+    auto a = is_kv ? kv : qa;
+    auto* y = is_kv ? kv_out : q_out;
+    int row = base+r;
     Acc dot{};
     auto* w = static_cast<const Vec*>(a.weight)+row*(width/8);
     auto* u = reinterpret_cast<const Vec*>(x)+min(6,r)*(width/8);
@@ -103,7 +107,7 @@ __global__ void mm16(Linear a, const BF* x, BF* y) {
         float sum = 0;
         #pragma unroll
         for (int j = 0; j < Waves; ++j) sum += tile[j][t];
-        y[(t/16)*a.n+blockIdx.x*16+t%16] = bf(sum);
+        y[(t/16)*a.n+base+t%16] = bf(sum);
     }
 #endif
 }

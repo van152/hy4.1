@@ -1,5 +1,6 @@
 #include "dfly.hpp"
 #include "engram.hpp"
+#include "hybrid.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -31,9 +32,10 @@ void report(const char* name, std::vector<double> samples) {
     std::cout << std::endl;
 }
 
-void stage(Cache& c, int n, int tag) {
+void stage(Cache& c, int n, int tag, const int* plan = nullptr) {
     int ids[block];
-    std::iota(ids,ids+n,tag+c.size());
+    if (plan) std::copy_n(plan,n,ids);
+    else std::iota(ids,ids+n,tag+c.size());
     c.begin(ids,n);
     for (int l = 0; l < layers; ++l) {
         for (int j = 0; j < n; ++j) {
@@ -49,7 +51,39 @@ void stage(Cache& c, int n, int tag) {
     }
 }
 
+void hybrid_cache_check() {
+    int prompt[] = {1,2,3,4,5,6,7,8,20,21,22,23,24,25,26,
+                    1,2,3,4,5,6,7,8,20,21,22,23,24,25,26,1,2,3,4,5,6,7};
+    for (int a = 0; a < block; ++a) {
+        Cache cache(64,host);
+        SuffixIndex s;
+        int length = int(std::size(prompt));
+        while (cache.size() < length) {
+            int n = std::min(block,length-cache.size());
+            stage(cache,n,0,prompt+cache.size());
+            cache.commit(n);
+        }
+        s.reset(prompt,length);
+        auto plan = hybrid(s,8,VerifyCost(1,1),[](int) -> Proposal {
+            throw std::runtime_error("unexpected DFly launch");
+        });
+        check(plan.rows == block && !plan.drafted,"bypass width");
+        int y[] = {20,21,22,23,24,25,26,77};
+        y[a] = 77;
+        stage(cache,plan.rows,0,plan.ids);
+        cache.commit(0);
+        rejects([&]{ plan.verify(cache,s,y); });
+        check(s.size() == length,"abort moved suffix");
+        stage(cache,plan.rows,0,plan.ids);
+        check(plan.verify(cache,s,y) == a && cache.size() == length+a+1 &&
+              cache.size() == s.size() && cache.history().prev == plan.ids[a] &&
+              cache.view(25).selected[0] == plan.ids[a],"hybrid commit");
+    }
+    std::cout << "hybrid cache PASS abort and 0..7 accepts" << std::endl;
+}
+
 void cache_check() {
+    hybrid_cache_check();
     int out[topk], ranked[511];
     std::iota(ranked,ranked+511,0);
     check(expand(0,nullptr,0,out) == 1 && out[0] == 0 && out[1] == -1,"first group");
@@ -353,6 +387,26 @@ void graph_measure(DFly& d, const BF* h, Cache& c, const Proposal& p) {
     HY4_HIP(hipStreamDestroy(s));
 }
 
+// The synthetic cache commits zero IDs. A text anchor forces a miss;
+// exercise the real confidence head without mixing this into wall timing.
+void hybrid_smoke(DFly& draft, const BF* h, const Cache& cache) {
+    SuffixIndex s;
+    std::vector<int> prompt(cache.size(),0);
+    s.reset(prompt.data(),cache.size());
+    Proposal actual{};
+    int calls = 0;
+    auto propose = [&](int a) {
+        ++calls;
+        return actual = draft.propose(a,h,cache);
+    };
+    auto p = hybrid(s,17,VerifyCost(.02,.60,.65),propose);
+    check(p.drafted && calls == 1 && !p.order && p.ids[0] == 17 &&
+          std::equal(p.ids+1,p.ids+p.rows,actual.ids),"DFly hybrid prefix");
+    auto cold = hybrid(s,17,VerifyCost(.1,0),propose);
+    check(calls == 1 && !cold.drafted && cold.rows == 1,"cold prefilter");
+    std::cout << "hybrid DFly miss rows " << p.rows << " cold-only " << cold.rows << std::endl;
+}
+
 void dfly_measure(const Catalog& cat) {
     int device;
     HY4_HIP(hipGetDevice(&device));
@@ -414,6 +468,7 @@ void dfly_measure(const Catalog& cat) {
             for (int i = 0; i < n*kv_dim; ++i)
                 check(kv[i] == sample(i*157u+l*993u),"draft wrote target KV");
         }
+        hybrid_smoke(draft,hidden.ptr,c);
         auto before = draft.propose(120000,hidden.ptr,c);
         poison(c);
         rejects([&]{ draft.propose(120000,hidden.ptr,c); });

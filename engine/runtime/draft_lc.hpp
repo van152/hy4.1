@@ -3,79 +3,134 @@
 
 namespace hy4::runtime::ops {
 
-// The gate and up projections share the SAME token quantizer and scale.
-// Each thread consumes a complete packed word, with no expanded weights.
-__device__ inline float dot8(unsigned bits, float4 a, float4 b) {
-    float x[8] = {a.x,a.y,a.z,a.w,b.x,b.y,b.z,b.w};
+// Interleave j and j+4 in a binary16 pair. The magic exponent maps
+// an unsigned nibble to 1024..1039 exactly; subtracting 1032 centers it.
+// QDQ codes fit in binary16 exactly; the FP32 token scale is applied once.
+using H8 = _Float16 __attribute__((ext_vector_type(8)));
+__device__ inline float dot8(unsigned bits, H8 v) {
+#if defined(__HIP_DEVICE_COMPILE__)
     float sum = 0;
     #pragma unroll
-    for (int i = 0; i < 8; ++i) sum += (float((bits>>(4*i))&15)-8.f)*x[i];
+    for (int i = 0; i < 4; ++i) {
+        auto h = __builtin_bit_cast(H2,0x64006400u|((bits>>(4*i))&0xf000f));
+        H2 q = {v[i*2],v[i*2+1]};
+        sum = __builtin_amdgcn_fdot2(h-H2{1032,1032},q,sum,false);
+    }
     return sum;
+#else
+    (void)bits; (void)v;
+    return 0;
+#endif
+}
+
+template<int K, int Threads>
+__device__ void pack_token(const BF* x, _Float16* q, float* scale) {
+    float a[K/Threads], peak = 0;
+    #pragma unroll
+    for (int j = 0; j < K/Threads; ++j) {
+        a[j] = fp(x[j*Threads+threadIdx.x]);
+        peak = fmaxf(peak,fabsf(a[j]));
+    }
+    float s = fmaxf(reduce<true>(peak)/448.f,0x1p-126f);
+    if (!threadIdx.x) scale[0] = s;
+    #pragma unroll
+    for (int j = 0; j < K/Threads; ++j) {
+        int i = j*Threads+threadIdx.x;
+        q[i/8*8+i%4*2+i%8/4] = code_fn(a[j],s);
+    }
+}
+
+template<int K, int Threads>
+__global__ void pack_mid(const BF* x, _Float16* q, float* scale) {
+    pack_token<K,Threads>(x,q,scale);
+}
+
+__global__ void pack_lc(const BF* h, const BF* embedding, const BF* gamma,
+                        int anchor, const DraftResult* result, int slot, _Float16* q, float* scale) {
+    int id = slot ? result->proposals.ids[slot-1] : anchor;
+    const auto* e = embedding+id*width;
+    float inv = inv_rms(e,width,1.e-5f);
+    __shared__ BF input[2*width];
+    #pragma unroll
+    for (int j = 0; j < width; j += 256) {
+        int d = j+threadIdx.x;
+        input[d] = h[d];
+        input[width+d] = bf(fp(e[d])*inv*fp(gamma[d]));
+    }
+    // pack_token reads the same stride and lane that wrote each entry.
+    pack_token<2*width,256>(input,q,scale);
 }
 
 template<int K>
-__device__ inline float dot_group(Linear a, int row, int i, float4 x, float4 y) {
+__device__ inline float dot_group(Linear a, int row, int i, H8 x) {
     auto w = static_cast<const unsigned*>(a.weight);
     float scale = fp(a.scales[row*(K/128)+i/16]);
-    return scale*dot8(w[row*(K/8)+i],x,y);
+    return scale*dot8(w[row*(K/8)+i],x);
 }
 
-__global__ void lc_gate(Linear gate, Linear up, const float4* __restrict__ x, BF* mid) {
+__global__ void lc_gate(Linear gate, Linear up, const H8* x, const float* scale, BF* mid) {
     constexpr int k = 2*width;
     int row = blockIdx.x*4+threadIdx.x/32;
     float g = 0, u = 0;
     #pragma unroll 4
     for (int i = threadIdx.x%32; i < k/8; i += 32) {
-        float4 a = x[i*2], b = x[i*2+1];
-        g += dot_group<k>(gate,row,i,a,b);
-        u += dot_group<k>(up,row,i,a,b);
+        H8 v = x[i];
+        g += dot_group<k>(gate,row,i,v);
+        u += dot_group<k>(up,row,i,v);
     }
-    g = round_bf(wave_sum(g));
-    u = round_bf(wave_sum(u));
+    g = round_bf(sum0(g)*scale[0]);
+    u = round_bf(sum0(u)*scale[0]);
     if (!(threadIdx.x%32)) mid[row] = bf(g*sigmoid(g)*u);
 }
 
-__global__ void lc_down(Linear down, const float4* x, BF* low, const BF* scales, int slot) {
+__global__ void lc_down(Linear down, const H8* x, const float* scale, BF* low,
+                        const BF* scales, int slot) {
     int i = threadIdx.x;
     float s = 0;
     #pragma unroll
     for (int j = i; j < width/8; j += 128)
-        s += dot_group<width>(down,blockIdx.x,j,x[2*j],x[2*j+1]);
-    s = round_bf(reduce(s));
+        s += dot_group<width>(down,blockIdx.x,j,x[j]);
+    s = round_bf(reduce(s)*scale[0]);
     if (!i) low[blockIdx.x] = bf(s*fp(scales[slot]));
 }
 
-__global__ void lc_out(Linear a, const float4* x, BF* logits, int* invalid) {
-    // Four 16-byte loads per rank-128 row. Quantized input reused across vocab.
+__global__ void lc_out(Linear a, const H8* x, const float* scale, BF* logits, unsigned* winners, int* invalid) {
     int t = threadIdx.x, row = blockIdx.x*32+t/4;
     auto p = static_cast<const uint4*>(a.weight)[row*4+t%4];
-    int j = (t%4)*8;
-    float v = dot8(p.x,x[j],x[j+1])+dot8(p.y,x[j+2],x[j+3])
-            + dot8(p.z,x[j+4],x[j+5])+dot8(p.w,x[j+6],x[j+7]);
+    int j = (t%4)*4;
+    float v = dot8(p.x,x[j])+dot8(p.y,x[j+1])+dot8(p.z,x[j+2])+dot8(p.w,x[j+3]);
     v += __shfl_xor(v,2,4);
     v += __shfl_xor(v,1,4);
+    unsigned key = 0;
     if (!(t%4)) {
-        float delta = round_bf(v*fp(a.scales[row]));
+        float delta = round_bf(v*(fp(a.scales[row])*scale[0]));
         BF y = bf(fp(logits[row])+delta);
         if (!isfinite(fp(y))) atomicExch(invalid,1);
         logits[row] = y;
+        // Signed BF16 -> monotone unsigned, treating +/-0 identically.
+        unsigned order = (y&0x8000) ? 0x8000-(y&0x7fff) : 0x8000+y;
+        key = (order<<5) | (31-t/4);
     }
+    __shared__ unsigned partial[4];
+    for (int i = 16; i >= 4; i >>= 1) key = max(key,__shfl_xor(key,i,32));
+    if (!(t%32)) partial[t/32] = key;
+    __syncthreads();
+    if (!t) winners[blockIdx.x] = max(max(partial[0],partial[1]),max(partial[2],partial[3]));
 }
 
-// All slots except the rank-128 output have a few thousand inputs.
-// One CTA retains the activation in registers across the peak reduction.
-template<int K, int Threads>
-__global__ void token_qdq(const BF* x, float* q) {
-    float a[K/Threads], peak = 0;
-    #pragma unroll
-    for (int i = 0; i < K/Threads; ++i) {
-        a[i] = fp(x[i*Threads+threadIdx.x]);
-        peak = fmaxf(peak,fabsf(a[i]));
+__global__ void best_id(const unsigned* winners, DraftResult* result, int slot) {
+    int id = 0;
+    unsigned best = 0;
+    for (int i = threadIdx.x; i < vocab/32; i += 256) {
+        unsigned key = winners[i];
+        if ((key>>5) > best) {
+            best = key>>5;
+            id = i*32+31-int(key&31);
+        }
     }
-    float scale = fmaxf(reduce<true>(peak)/448.f,0x1p-126f);
-    #pragma unroll
-    for (int i = 0; i < K/Threads; ++i)
-        q[i*Threads+threadIdx.x] = round_fn(a[i],scale);
+    float peak = reduce<true>(float(best));
+    float neg = reduce<true>(peak == float(best) ? -float(id) : -float(vocab));
+    if (!threadIdx.x) result->proposals.ids[slot] = int(-neg);
 }
 
 } // namespace hy4::runtime::ops

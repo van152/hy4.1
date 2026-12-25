@@ -20,15 +20,21 @@ __global__ void rotate(BF* q, BF* kv, int position) {
 
 // K and V weights are interleaved by head [32,192+256,512].
 // (q_nope W_K) c avoids expanding every selected target row.
+// Four successive terms in each logical lane's dot are adjacent.
+__device__ inline int interleave(int d) {
+    return (d & ~127) + (d%32)*4 + d%128/32;
+}
+
 __global__ void absorb(const BF* q, const BF* w, float* out) {
     int h = blockIdx.y, d = blockIdx.x*128+threadIdx.x;
     float sum[queries]{};
+    #pragma unroll 8
     for (int j = 0; j < nope; ++j) {
         float k = fp(w[(h*(nope+head)+j)*latent+d]);
         #pragma unroll
         for (int m = 0; m < queries; ++m) sum[m] += fp(q[(m*nh+h)*head+j])*k;
     }
-    for (int m = 0; m < queries; ++m) out[(m*nh+h)*latent+d] = sum[m];
+    for (int m = 0; m < queries; ++m) out[(m*nh+h)*latent+interleave(d)] = sum[m];
 }
 
 // The target selection may contain -1 holes. Preserve order and append
@@ -37,25 +43,29 @@ struct Selection {
     int ids[topk], n;
 };
 __global__ void compact(const int* ids, int end, Selection* out, int* error) {
-    __shared__ int scan[256];
-    int t = threadIdx.x, count = 0;
+    __shared__ int scan[8];
+    int t = threadIdx.x, lane = t%32, count = 0;
     int local[8];
+    #pragma unroll
     for (int i = 0; i < 8; ++i) {
         int j = ids ? ids[8*t+i] : -1;
         if (j >= end || j < -1) atomicExch(error,1);
-        if (j >= 0 && j < end) local[count++] = j;
+        local[i] = j >= 0 && j < end ? j : -1;
+        count += local[i] >= 0;
     }
-    scan[t] = count;
+    int prefix = count;
+    for (int i = 1; i < 32; i *= 2) {
+        int v = __shfl_up(prefix,i,32);
+        if (lane >= i) prefix += v;
+    }
+    if (lane == 31) scan[t/32] = prefix;
     __syncthreads();
-    for (int i = 1; i < 256; i *= 2) {
-        int a = t >= i ? scan[t-i] : 0;
-        __syncthreads();
-        scan[t] += a;
-        __syncthreads();
-    }
-    int offset = scan[t]-count;
-    for (int i = 0; i < count; ++i) out->ids[offset+i] = local[i];
-    if (!t) out->n = scan[255];
+    int offset = prefix-count;
+    #pragma unroll
+    for (int i = 0; i < 7; ++i) if (i < t/32) offset += scan[i];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) if (local[i] >= 0) out->ids[offset++] = local[i];
+    if (t == 255) out->n = offset;
 }
 
 // Gather once per layer, rather than following a dependent sparse index
@@ -79,16 +89,24 @@ __global__ void attend_dot(const BF* w, const float* x, const BF* q,
     constexpr int k = Value ? latent : kv_dim;
     if constexpr (Value) w += (h*(nope+head)+nope)*latent;
     float sums[R][queries]{};
-    #pragma unroll 2
-    for (int d = lane; d < latent; d += 32) {
-        float v[R];
+    #pragma unroll 1
+    for (int base = 0; base < latent; base += 128) {
+        float v[R][4];
         #pragma unroll
-        for (int r = 0; r < R; ++r) v[r] = fp(w[(i+r)*k+d]);
+        for (int r = 0; r < R; ++r) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) v[r][j] = fp(w[(i+r)*k+base+lane+j*32]);
+        }
         #pragma unroll
         for (int m = 0; m < queries; ++m) {
-            float z = x[(m*nh+h)*latent+d];
+            auto z = *reinterpret_cast<const float4*>(x+(m*nh+h)*latent+base+lane*4);
             #pragma unroll
-            for (int r = 0; r < R; ++r) sums[r][m] += v[r]*z;
+            for (int r = 0; r < R; ++r) {
+                sums[r][m] += v[r][0]*z.x;
+                sums[r][m] += v[r][1]*z.y;
+                sums[r][m] += v[r][2]*z.z;
+                sums[r][m] += v[r][3]*z.w;
+            }
         }
     }
     if constexpr (!Value) {
@@ -107,7 +125,7 @@ __global__ void attend_dot(const BF* w, const float* x, const BF* q,
     for (int r = 0; r < R; ++r) {
         #pragma unroll
         for (int m = 0; m < queries; ++m) {
-            float y = wave_sum(sums[r][m]);
+            float y = sum0(sums[r][m]);
             if constexpr (Value) {
                 int j = (m*nh+h)*head+i+r;
                 if (!lane) gate[j] = bf(round_bf(y)*sigmoid(fp(gate[j])));
@@ -160,7 +178,7 @@ __global__ void merge(const Selection* sel, const float* partial, float* out) {
     #pragma unroll 4
     for (int j = 0; j < (sel->n <= chunk ? 1 : sel->n+queries); j += chunk)
         v += partial[(j/chunk)*states+i];
-    out[i] = v;
+    out[interleave(i)] = v;
 }
 
 struct Scratch {
