@@ -5,7 +5,7 @@
 namespace hy4::runtime::mla {
 using namespace ops;
 constexpr int nh = 32, head = 256, latent = 512, nope = 192;
-constexpr int proj = nh*head, stride = topk+queries;
+constexpr int proj = nh*head, stride = topk+8;
 
 __global__ void rotate(BF* q, BF* kv, int position) {
     int i = threadIdx.x, m = blockIdx.x/(nh+1), h = blockIdx.x%(nh+1);
@@ -20,15 +20,21 @@ __global__ void rotate(BF* q, BF* kv, int position) {
 
 // K and V weights are interleaved by head [32,192+256,512].
 // (q_nope W_K) c avoids expanding every selected target row.
+// Four successive terms in each logical lane's dot are adjacent.
+__device__ inline int interleave(int d) {
+    return (d & ~127) + (d%32)*4 + d%128/32;
+}
+
 __global__ void absorb(const BF* q, const BF* w, float* out) {
     int h = blockIdx.y, d = blockIdx.x*128+threadIdx.x;
     float sum[queries]{};
+    #pragma unroll 8
     for (int j = 0; j < nope; ++j) {
         float k = fp(w[(h*(nope+head)+j)*latent+d]);
         #pragma unroll
         for (int m = 0; m < queries; ++m) sum[m] += fp(q[(m*nh+h)*head+j])*k;
     }
-    for (int m = 0; m < queries; ++m) out[(m*nh+h)*latent+d] = sum[m];
+    for (int m = 0; m < queries; ++m) out[(m*nh+h)*latent+interleave(d)] = sum[m];
 }
 
 // The target selection may contain -1 holes. Preserve order and append
@@ -37,57 +43,96 @@ struct Selection {
     int ids[topk], n;
 };
 __global__ void compact(const int* ids, int end, Selection* out, int* error) {
-    __shared__ int scan[256];
-    int t = threadIdx.x, count = 0;
+    __shared__ int scan[8];
+    int t = threadIdx.x, lane = t%32, count = 0;
     int local[8];
+    #pragma unroll
     for (int i = 0; i < 8; ++i) {
         int j = ids ? ids[8*t+i] : -1;
         if (j >= end || j < -1) atomicExch(error,1);
-        if (j >= 0 && j < end) local[count++] = j;
+        local[i] = j >= 0 && j < end ? j : -1;
+        count += local[i] >= 0;
     }
-    scan[t] = count;
+    int prefix = count;
+    for (int i = 1; i < 32; i *= 2) {
+        int v = __shfl_up(prefix,i,32);
+        if (lane >= i) prefix += v;
+    }
+    if (lane == 31) scan[t/32] = prefix;
     __syncthreads();
-    for (int i = 1; i < 256; i *= 2) {
-        int a = t >= i ? scan[t-i] : 0;
-        __syncthreads();
-        scan[t] += a;
-        __syncthreads();
-    }
-    int offset = scan[t]-count;
-    for (int i = 0; i < count; ++i) out->ids[offset+i] = local[i];
-    if (!t) out->n = scan[255];
+    int offset = prefix-count;
+    #pragma unroll
+    for (int i = 0; i < 7; ++i) if (i < t/32) offset += scan[i];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) if (local[i] >= 0) out->ids[offset++] = local[i];
+    if (t == 255) out->n = offset;
 }
 
 // Gather once per layer, rather than following a dependent sparse index
 // inside each of 7 queries x 32 heads x two attention passes.
 __global__ void gather(const BF* cache, const BF* temp, const Selection* sel, BF* rows) {
     int i = blockIdx.x, d = threadIdx.x;
-    if (i >= sel->n+queries || d >= kv_dim/8) return;
-    const BF* src = i < sel->n ? cache+sel->ids[i]*kv_dim : temp+(i-sel->n)*kv_dim;
+    // The score kernel fetches four keys at a time, masking tail stores.
+    if (i >= (sel->n+queries+3)/4*4 || d >= kv_dim/8) return;
+    const BF* src = i < sel->n ? cache+sel->ids[i]*kv_dim : temp+min(i-sel->n,queries-1)*kv_dim;
     reinterpret_cast<uint4*>(rows+i*kv_dim)[d] = reinterpret_cast<const uint4*>(src)[d];
 }
 
-__global__ void scores(const BF* rows, const Selection* sel, const BF* q,
-                       const float* latent_q, float* prob) {
+// One logical wave reuses each query fragment across several keys (or
+// value-projection rows). Preserve the 32-lane FP32 dot reduction order.
+template<bool Value, int R>
+__global__ void attend_dot(const BF* w, const float* x, const BF* q,
+                           const Selection* sel, float* prob, BF* gate) {
     int h = blockIdx.y, lane = threadIdx.x%32;
-    int i = blockIdx.x*8+threadIdx.x/32;
-    if (i >= sel->n+queries) return;
-    const auto k = rows+i*kv_dim;
-    float x[queries]{};
-    for (int d = lane; d < latent; d += 32) {
-        float v = fp(k[d]);
+    int i = (blockIdx.x*4+threadIdx.x/32)*R;
+    int n = Value ? head : sel->n+queries;
+    if (i >= n) return;
+    constexpr int k = Value ? latent : kv_dim;
+    if constexpr (Value) w += (h*(nope+head)+nope)*latent;
+    float sums[R][queries]{};
+    #pragma unroll 1
+    for (int base = 0; base < latent; base += 128) {
+        float v[R][4];
         #pragma unroll
-        for (int m = 0; m < queries; ++m) x[m] += latent_q[(m*nh+h)*latent+d]*v;
+        for (int r = 0; r < R; ++r) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) v[r][j] = fp(w[(i+r)*k+base+lane+j*32]);
+        }
+        #pragma unroll
+        for (int m = 0; m < queries; ++m) {
+            auto z = *reinterpret_cast<const float4*>(x+(m*nh+h)*latent+base+lane*4);
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                sums[r][m] += v[r][0]*z.x;
+                sums[r][m] += v[r][1]*z.y;
+                sums[r][m] += v[r][2]*z.z;
+                sums[r][m] += v[r][3]*z.w;
+            }
+        }
     }
-    for (int d = lane; d < 64; d += 32) {
-        float v = fp(k[latent+d]);
+    if constexpr (!Value) {
         #pragma unroll
-        for (int m = 0; m < queries; ++m) x[m] += fp(q[(m*nh+h)*head+nope+d])*v;
+        for (int d = lane; d < 64; d += 32) {
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                float v = fp(w[(i+r)*k+latent+d]);
+                #pragma unroll
+                for (int m = 0; m < queries; ++m)
+                    sums[r][m] += v*fp(q[(m*nh+h)*head+nope+d]);
+            }
+        }
     }
     #pragma unroll
-    for (int m = 0; m < queries; ++m) {
-        float score = wave_sum(x[m]);
-        if (!lane && i <= sel->n+m) prob[(m*nh+h)*stride+i] = score*(1.f/16);
+    for (int r = 0; r < R; ++r) {
+        #pragma unroll
+        for (int m = 0; m < queries; ++m) {
+            float y = sum0(sums[r][m]);
+            if constexpr (Value) {
+                int j = (m*nh+h)*head+i+r;
+                if (!lane) gate[j] = bf(round_bf(y)*sigmoid(fp(gate[j])));
+            } else if (!lane && i+r <= sel->n+m)
+                prob[(m*nh+h)*stride+i+r] = y*(1.f/16);
+        }
     }
 }
 
@@ -103,58 +148,61 @@ __global__ void softmax(float* prob, const BF* sink, const Selection* sel) {
         sum += p[i];
     }
     float denom = reduce(sum)+expf(zero-peak);
-    for (int i = threadIdx.x; i < n; i += blockDim.x) p[i] /= denom;
+    for (int i = threadIdx.x; i < sel->n+queries; i += blockDim.x)
+        p[i] = i < n ? p[i]/denom : 0.f;
 }
 
-__global__ void mix(const BF* rows, const Selection* sel, const float* prob, float* out) {
+// Produce one FP32 partial per 64 selected rows. The grid is fixed even
+// with holes or repeated indices; the count stays entirely on the device.
+constexpr int chunk = 64, splits = (stride+chunk-1)/chunk, states = queries*nh*latent;
+__global__ void mix(const BF* rows, const Selection* sel, const float* prob, float* partial) {
     int h = blockIdx.y, d = blockIdx.x*128+threadIdx.x;
+    int start = blockIdx.z*chunk, n = sel->n+queries-start;
+    if (sel->n <= chunk && start) return;
+    if (sel->n > chunk) n = min(n,chunk);
+    if (n <= 0) return;
     float y[queries]{};
-    // Do not split the reduction: preserve the original FP32 summation order.
-    for (int i = 0; i < sel->n; ++i) {
-        float v = fp(rows[i*kv_dim+d]);
+    #pragma unroll 4
+    for (int i = 0; i < n; ++i) {
+        float v = fp(rows[(start+i)*kv_dim+d]);
         #pragma unroll
-        for (int m = 0; m < queries; ++m) y[m] += prob[(m*nh+h)*stride+i]*v;
+        for (int m = 0; m < queries; ++m) y[m] += prob[(m*nh+h)*stride+start+i]*v;
     }
     #pragma unroll
-    for (int m = 0; m < queries; ++m) {
-        int task = m*nh+h;
-        for (int i = sel->n; i <= sel->n+m; ++i)
-            y[m] += prob[task*stride+i]*fp(rows[i*kv_dim+d]);
-        out[task*latent+d] = y[m];
-    }
+    for (int m = 0; m < queries; ++m)
+        partial[blockIdx.z*states+(m*nh+h)*latent+d] = y[m];
 }
 
-__global__ void values(const float* mixed, const BF* w, BF* gate) {
-    int row = blockIdx.x*4+threadIdx.x/32, h = row/head, lane = threadIdx.x%32;
-    auto v = w + (h*(nope+head)+nope+row%head)*latent;
-    float sum[queries]{};
-    for (int d = lane; d < latent; d += 32) {
-        float x = fp(v[d]);
-        #pragma unroll
-        for (int m = 0; m < queries; ++m) sum[m] += x*mixed[(m*nh+h)*latent+d];
-    }
-    for (int m = 0; m < queries; ++m) {
-        int i = m*proj+row;
-        float y = wave_sum(sum[m]);
-        if (!lane) gate[i] = bf(round_bf(y)*sigmoid(fp(gate[i])));
-    }
+__global__ void merge(const Selection* sel, const float* partial, float* out) {
+    int i = blockIdx.x*256+threadIdx.x;
+    float v = 0;
+    #pragma unroll 4
+    for (int j = 0; j < (sel->n <= chunk ? 1 : sel->n+queries); j += chunk)
+        v += partial[(j/chunk)*states+i];
+    out[interleave(i)] = v;
 }
 
 struct Scratch {
     DeviceBuffer<Selection> sel{1};
     DeviceBuffer<BF> rows{stride*kv_dim};
-    DeviceBuffer<float> latent_state{queries*nh*latent}, prob{queries*nh*stride};
+    DeviceBuffer<float> latent_state{states}, prob{queries*nh*stride}, partial{splits*states};
     void attend(hipStream_t s, const LayerView& history, int pos, BF* q, BF* kv,
-                const BF* w, const BF* sink, BF* gate, int* error) {
+                const BF* w, const BF* sink, BF* gate, int* error, DFly::Marker mark) {
         auto* x = latent_state.ptr;
         compact<<<1,256,0,s>>>(history.selected,history.end,sel.ptr,error);
         rotate<<<queries*(nh+1),32,0,s>>>(q,kv,pos);
         absorb<<<dim3(latent/128,nh),128,0,s>>>(q,w,x);
         gather<<<stride,128,0,s>>>(history.kv,kv,sel.ptr,rows.ptr);
-        scores<<<dim3((stride+7)/8,nh),256,0,s>>>(rows.ptr,sel.ptr,q,x,prob.ptr);
+        if (mark) mark("absorb",s);
+        attend_dot<false,4><<<dim3((stride+15)/16,nh),128,0,s>>>(
+            rows.ptr,x,q,sel.ptr,prob.ptr,nullptr);
         softmax<<<queries*nh,256,0,s>>>(prob.ptr,sink,sel.ptr);
-        mix<<<dim3(latent/128,nh),128,0,s>>>(rows.ptr,sel.ptr,prob.ptr,x);
-        values<<<proj/4,128,0,s>>>(x,w,gate);
+        if (mark) mark("score",s);
+        mix<<<dim3(latent/128,nh,splits),128,0,s>>>(rows.ptr,sel.ptr,prob.ptr,partial.ptr);
+        merge<<<states/256,256,0,s>>>(sel.ptr,partial.ptr,x);
+        if (mark) mark("mix",s);
+        attend_dot<true,2><<<dim3(head/8,nh),128,0,s>>>(
+            w,x,nullptr,nullptr,nullptr,gate);
     }
 };
 

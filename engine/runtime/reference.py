@@ -172,18 +172,20 @@ def qdq(x, size):
     return (np.rint(v/step)*step*scale).reshape(x.shape)
 
 
-def rotate(x):
+def rotate(x, n):
     freq = 1 / (1.e7 ** (np.arange(32, dtype=np.float32)/32))
-    angle = np.arange(64, 71, dtype=np.float32)[:, None, None]*freq
+    angle = np.arange(n, n+7, dtype=np.float32)[:, None, None]*freq
     pair = x[..., -64:].reshape(7, -1, 32, 2)
     a, b = pair[..., 0], pair[..., 1]
     y = np.stack([a*np.cos(angle)-b*np.sin(angle), a*np.sin(angle)+b*np.cos(angle)], -1)
     x[..., -64:] = bf(y.reshape(x[..., -64:].shape))
 
 
-def draft(mode):
+def draft(mode, n=64):
     p = "model.dfly_layers."
     a8 = mode == "A8"
+    if n != 64:
+        mode += f"-{n}"
 
     def dense(name, x):
         return bf(x @ tensor(p+name+".weight").T)
@@ -222,15 +224,15 @@ def draft(mode):
         q = fp8(prefix+"q_b_proj", q).reshape(7, 32, 256)
         kv = dense(prefix+"kv_a_proj_with_mqa", x)
         kv[:, :512] = normed(prefix+"kv_a_layernorm", kv[:, :512])
-        rotate(q)
-        rotate(kv)
-        history = sample(np.arange(64*576)*157+layer*993).reshape(16, 4, -1)[::-1]
-        kv = np.concatenate([history.reshape(64, -1), kv])
+        rotate(q, n)
+        rotate(kv, n)
+        history = sample(np.arange(n*576)*157+layer*993).reshape(n//4, 4, -1)[::-1]
+        kv = np.concatenate([history.reshape(n, -1), kv])
         # Independent, explicitly expanded per-head K/V vs HIP's absorbed MLA.
-        up = (kv[:, :512] @ tensor(p+prefix+"kv_b_proj.weight").T).reshape(71, 32, 448)
+        up = (kv[:, :512] @ tensor(p+prefix+"kv_b_proj.weight").T).reshape(n+7, 32, 448)
         scores = (np.einsum("mhd,nhd->mhn", q[:, :, :192], up[:, :, :192]) +
                   q[:, :, 192:] @ kv[:, 512:].T)/16
-        scores = np.where(np.arange(71) <= np.arange(64, 71)[:, None, None], scores, -np.inf)
+        scores = np.where(np.arange(n+7) <= np.arange(n, n+7)[:, None, None], scores, -np.inf)
         sink = tensor(p+prefix+"learnable_sink_param")[None, :, None]
         peak = np.maximum(scores.max(-1, keepdims=True), sink)
         prob = np.exp(scores-peak)
@@ -286,7 +288,10 @@ def draft(mode):
 
 
 if __name__ == "__main__":
-    engram(False)
-    engram(True)
-    draft("A16")
+    if "dfly" not in sys.argv[2:]:
+        engram(False)
+        engram(True)
+    else:
+        draft("A8", 2048)
     draft("A8")
+    draft("A16")

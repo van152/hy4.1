@@ -6,9 +6,8 @@
 namespace hy4::runtime {
 
 Weights::Weights(const Catalog& c, const Model* m) : catalog_(c), resident_(m) {
-    int d;
-    HY4_HIP(hipGetDevice(&d));
-    if (d != 0) throw std::invalid_argument("set GPU0 before binding weights");
+    HY4_HIP(hipGetDevice(&device_));
+    if (device_ != 0 && (m || device_ != 1)) throw std::invalid_argument("weight device");
 }
 
 Weights::~Weights() {

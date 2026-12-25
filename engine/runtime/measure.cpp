@@ -1,5 +1,6 @@
 #include "dfly.hpp"
 #include "engram.hpp"
+#include "hybrid.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -31,9 +32,10 @@ void report(const char* name, std::vector<double> samples) {
     std::cout << std::endl;
 }
 
-void stage(Cache& c, int n, int tag) {
+void stage(Cache& c, int n, int tag, const int* plan = nullptr) {
     int ids[block];
-    std::iota(ids,ids+n,tag+c.size());
+    if (plan) std::copy_n(plan,n,ids);
+    else std::iota(ids,ids+n,tag+c.size());
     c.begin(ids,n);
     for (int l = 0; l < layers; ++l) {
         for (int j = 0; j < n; ++j) {
@@ -49,7 +51,46 @@ void stage(Cache& c, int n, int tag) {
     }
 }
 
+void hybrid_cache_check() {
+    int prompt[] = {1,2,3,4,5,6,7,8,20,21,22,23,24,25,26,
+                    1,2,3,4,5,6,7,8,20,21,22,23,24,25,26,1,2,3,4,5,6,7};
+    for (int a = 0; a < block; ++a) {
+        Cache cache(64,host);
+        SuffixIndex s;
+        int length = int(std::size(prompt));
+        while (cache.size() < length) {
+            int n = std::min(block,length-cache.size());
+            stage(cache,n,0,prompt+cache.size());
+            cache.commit(n);
+        }
+        s.reset(prompt,length);
+        auto plan = hybrid(s,8,VerifyCost(1,1),[](int) -> Proposal {
+            throw std::runtime_error("unexpected DFly launch");
+        });
+        check(plan.rows == block && !plan.drafted,"bypass width");
+        int y[] = {20,21,22,23,24,25,26,77};
+        y[a] = 77;
+        stage(cache,plan.rows,0,plan.ids);
+        cache.commit(0);
+        rejects([&]{ plan.verify(cache,s,y); });
+        check(s.size() == length,"abort moved suffix");
+        stage(cache,plan.rows,0,plan.ids);
+        auto wrong = plan;
+        wrong.ids[1]++;
+        rejects([&]{ wrong.verify(cache,s,y); });
+        y[a] = -1;
+        rejects([&]{ plan.verify(cache,s,y); });
+        check(cache.active() && cache.size() == length && s.size() == length,"bad verify committed");
+        y[a] = 77;
+        check(plan.verify(cache,s,y) == a && cache.size() == length+a+1 &&
+              cache.size() == s.size() && cache.history().prev == plan.ids[a] &&
+              cache.view(25).selected[0] == plan.ids[a],"hybrid commit");
+    }
+    std::cout << "hybrid cache PASS abort and 0..7 accepts" << std::endl;
+}
+
 void cache_check() {
+    hybrid_cache_check();
     int out[topk], ranked[511];
     std::iota(ranked,ranked+511,0);
     check(expand(0,nullptr,0,out) == 1 && out[0] == 0 && out[1] == -1,"first group");
@@ -298,7 +339,87 @@ void show(const Proposal& p) {
     std::cout << std::endl;
 }
 
+// Separate event-instrumented passes; wall samples below never record events.
+void profile(DFly& draft, const BF* h, Cache& cache) {
+    static hipEvent_t events[64];
+    static const char* names[64];
+    static int count;
+    auto mark = [](const char* name, hipStream_t s) {
+        check(count < 64,"profile capacity");
+        names[count] = name;
+        HY4_HIP(hipEventRecord(events[count++],s));
+    };
+    for (auto& e : events) HY4_HIP(hipEventCreate(&e));
+    std::map<std::string,double> totals;
+    constexpr int passes = 8;
+    for (int k = 0; k < passes; ++k) {
+        count = 0;
+        mark("start",nullptr);
+        draft.propose(120000,h,cache,nullptr,-1,mark);
+        for (int i = 1; i < count; ++i) {
+            float ms;
+            HY4_HIP(hipEventElapsedTime(&ms,events[i-1],events[i]));
+            totals[names[i]] += ms*1000/passes;
+        }
+    }
+    for (auto e : events) HY4_HIP(hipEventDestroy(e));
+    std::cout << "profile mean us:";
+    for (auto& [name,t] : totals) std::cout << ' ' << name << '=' << t;
+    std::cout << std::endl;
+}
+
+// Fixed inputs only. No graph can be replayed after the target advances
+// without rebinding the anchor, selected views, position and target pointer.
+void graph_measure(DFly& d, const BF* h, Cache& c, const Proposal& p) {
+    hipStream_t s;
+    hipGraph_t graph;
+    hipGraphExec_t exec;
+    HY4_HIP(hipStreamCreateWithFlags(&s,hipStreamNonBlocking));
+    HY4_HIP(hipStreamBeginCapture(s,hipStreamCaptureModeThreadLocal));
+    d.enqueue(120000,h,c,s);
+    HY4_HIP(hipStreamEndCapture(s,&graph));
+    HY4_HIP(hipGraphInstantiate(&exec,graph,nullptr,nullptr,0));
+    std::vector<double> times;
+    for (int i = -3; i < 32; ++i) {
+        auto start = Clock::now();
+        HY4_HIP(hipGraphLaunch(exec,s));
+        auto next = d.collect(s);
+        double t = us(start);
+        check(!std::memcmp(&next,&p,sizeof p),"graph != eager");
+        if (i >= 0) times.push_back(t);
+    }
+    report("fixed graph through D2H",times);
+    HY4_HIP(hipGraphExecDestroy(exec));
+    HY4_HIP(hipGraphDestroy(graph));
+    HY4_HIP(hipStreamDestroy(s));
+}
+
+// The synthetic cache commits zero IDs. A text anchor forces a miss;
+// exercise the real confidence head without mixing this into wall timing.
+void hybrid_smoke(DFly& draft, const BF* h, const Cache& cache) {
+    SuffixIndex s;
+    std::vector<int> prompt(cache.size(),0);
+    s.reset(prompt.data(),cache.size());
+    Proposal actual{};
+    int calls = 0;
+    auto propose = [&](int a) {
+        ++calls;
+        return actual = draft.propose(a,h,cache);
+    };
+    auto p = hybrid(s,17,VerifyCost(.02,.60,.65),propose);
+    check(p.drafted && calls == 1 && !p.order && p.ids[0] == 17 &&
+          std::equal(p.ids+1,p.ids+p.rows,actual.ids),"DFly hybrid prefix");
+    auto cold = hybrid(s,17,VerifyCost(.1,0),propose);
+    check(calls == 1 && !cold.drafted && cold.rows == 1,"cold prefilter");
+    std::cout << "hybrid DFly miss rows " << p.rows << " cold-only " << cold.rows << std::endl;
+}
+
 void dfly_measure(const Catalog& cat) {
+    int device;
+    HY4_HIP(hipGetDevice(&device));
+    hipDeviceProp_t props{};
+    HY4_HIP(hipGetDeviceProperties(&props,device));
+    std::cout << "GPU" << device << ' ' << props.gcnArchName << std::endl;
     Weights w(cat);
     DFly draft(w), control(w,Activations::bf16);
     std::cout << "resident DFly + embedding bytes " << w.bytes() << std::endl;
@@ -307,15 +428,16 @@ void dfly_measure(const Catalog& cat) {
     for (int i = 0; i < width; ++i) h[i] = sample(i*729);
     HY4_HIP(hipMemcpy(hidden.ptr,h.data(),width*2,hipMemcpyHostToDevice));
     for (int n : {64,2048}) {
-        Cache c(n+block);
+        Cache c(n+block,device);
         synthetic_prefix(c,n);
         for (DFly* d : {&draft,&control}) {
             if (n > 64 && d == &control) continue;
-            auto name = d == &draft ? "A8" : "A16";
+            std::string name = d == &draft ? "A8" : "A16";
             auto p = d->propose(120000,hidden.ptr,c);
             std::cout << "draft " << name << " ctx " << n;
             show(p);
-            if (n == 64) {
+            {
+                if (n != 64) name += "-"+std::to_string(n);
                 dump(std::string("build/hidden-")+name+".bin",d->normalized_hidden(),queries*width);
                 dump(std::string("build/logits-")+name+".bin",d->logits(),queries*vocab);
                 std::vector<BF> logits(queries*vocab);
@@ -341,6 +463,10 @@ void dfly_measure(const Catalog& cat) {
                 if (i >= 0) times.push_back(t);
             }
             report("fuse through D2H",times);
+            if (d == &draft) {
+                profile(*d,hidden.ptr,c);
+                graph_measure(*d,hidden.ptr,c,p);
+            }
         }
         check(c.size() == n && !c.active(),"draft modified target state");
         for (int l : shared_layers) {
@@ -349,6 +475,7 @@ void dfly_measure(const Catalog& cat) {
             for (int i = 0; i < n*kv_dim; ++i)
                 check(kv[i] == sample(i*157u+l*993u),"draft wrote target KV");
         }
+        hybrid_smoke(draft,hidden.ptr,c);
         auto before = draft.propose(120000,hidden.ptr,c);
         poison(c);
         rejects([&]{ draft.propose(120000,hidden.ptr,c); });
@@ -395,9 +522,10 @@ void live_load(const Catalog& cat, int requested) {
 int main(int argc, char** argv) try {
     std::cout << std::unitbuf;
     if (argc == 2 && std::string(argv[1]) == "cache") { cache_check(); return 0; }
-    if (argc != 3) throw std::invalid_argument("use run_l3.sh");
-    std::string mode = argv[1];
-    HY4_HIP(hipSetDevice(0));
+    std::string mode = argc > 1 ? argv[1] : "";
+    bool second = argc == 4 && mode == "dfly" && std::string(argv[3]) == "1";
+    if (argc != 3 && !second) throw std::invalid_argument("use run_l3.sh or run_l6.sh");
+    HY4_HIP(hipSetDevice(second ? 1 : 0));
     Catalog c(argv[2]);
     if (mode == "plan") plans(c,requested_ctx());
     else if (mode == "dfly") dfly_measure(c);

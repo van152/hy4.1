@@ -86,7 +86,7 @@ Cache::Cache(int ctx, int device) : max_ctx_(ctx), device_(device) {
         data_ = std::malloc(bytes);
         if (!data_) throw std::bad_alloc();
     } else {
-        if (device != 0) throw std::invalid_argument("target cache belongs on GPU0");
+        if (device != 0 && device != 1) throw std::invalid_argument("cache device");
         DeviceGuard guard;
         HY4_HIP(hipSetDevice(device));
         HY4_HIP(hipMalloc(&data_, bytes));
@@ -123,6 +123,10 @@ void Cache::begin(const int* ids, int n) {
         tokens_[i] = ids[i];
     }
     n_ = n;
+}
+
+bool Cache::pending(const int* ids, int n) const {
+    return active() && ids && n == n_ && std::equal(tokens_.begin(),tokens_.begin()+n_,ids);
 }
 
 Append Cache::append(int l) {

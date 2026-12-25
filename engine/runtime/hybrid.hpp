@@ -1,0 +1,225 @@
+#pragma once
+
+#include "cache.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <stdexcept>
+
+namespace hy4::runtime {
+
+struct SuffixMatch {
+    int order = 0, count = 0;  // longest key and number of matching sources
+    int n = 0, shared = 0;     // newest continuation; common prefix if count >= 2
+    int ids[block-1]{};
+};
+
+// One per request. Index only the 3-gram seed, then extend exact matches
+// backwards to 8. Bucket eviction can lose a hit, never invent one.
+class SuffixIndex {
+    static constexpr int bits = 13;
+public:
+    static constexpr int capacity = 1 << bits;
+    // Conservative text-only boundary: exclude all added IDs, including
+    // pad, media, draft mask and EOS. Stops are always emitted by target.
+    static bool text(int id) { return unsigned(id) < 120000; }
+    int size() const { return size_; }  // committed count, like Cache::size()
+
+    void reset(const int* prompt, int n) {
+        recent_.fill({});
+        size_ = 0;
+        append(prompt,n);
+    }
+
+    void append(const int* ids, int n) {
+        if (n < 0 || n > 1048576-size_ || (n && !ids))
+            throw std::invalid_argument("suffix history");
+        int first = std::max(0,size_+n-capacity);
+        int skip = std::max(0,n-capacity);  // large prefill: only index the tail
+        size_ += skip;
+        for (int i = skip; i < n; ++i, ++size_) {
+            // Publish a key only when its first continuation token commits.
+            if (size_ >= first+3 && text(ids[i])) {
+                auto& ends = recent_[bucket(at(size_-3),at(size_-2),at(size_-1))];
+                for (int k = 3; k > 0; --k) ends[k] = ends[k-1];
+                ends[0] = size_;
+            }
+            ring_[size_%capacity] = ids[i];
+        }
+    }
+
+    // The already-emitted anchor participates in the key, NOT the source.
+    // No mutation on lookup, rejected tails, retries or cache.commit(0).
+    SuffixMatch lookup(int anchor) const {
+        SuffixMatch m;
+        if (size_ < 4 || !text(anchor)) return m;
+        int first = std::max(0,size_-capacity);
+        for (int end : recent_[bucket(at(size_-2),at(size_-1),anchor)]) {
+            if (end < first+3) break;  // expired or empty, newest first
+            int k = 0;
+            while (k < 8 && end-k > first) {
+                int id = at(end-1-k);
+                if (!text(id) || id != (k ? at(size_-k) : anchor)) break;
+                ++k;
+            }
+            if (k < 3 || k < m.order) continue;
+            if (k > m.order) {
+                m.order = k;
+                m.count = 1;
+                m.n = 0;
+                while (m.n < block-1 && end+m.n < size_ && text(at(end+m.n))) {
+                    m.ids[m.n] = at(end+m.n);
+                    ++m.n;
+                }
+                m.shared = m.n;
+            } else {
+                ++m.count;
+                int j = 0;
+                while (j < m.shared && end+j < size_ && at(end+j) == m.ids[j]) ++j;
+                m.shared = j;
+            }
+        }
+        if (m.count < 2) m.shared = 0;
+        return m;
+    }
+
+private:
+    static unsigned bucket(unsigned a, unsigned b, unsigned c) {
+        return (((a*31+b)*31+c)*2654435761u) >> (32-bits);
+    }
+    int at(int pos) const { return ring_[pos%capacity]; }
+    int size_ = 0;
+    int ring_[capacity]{};
+    std::array<std::array<int,4>,capacity> recent_{};
+};
+
+// Entry i forecasts ALL i+1 verifier rows (including rejects). Replace with
+// causal prefix estimates from prior routes/timings, never this round's oracle.
+// lambda = sum(commits)/sum(wall ms) on replay; already-paid draft is common.
+struct VerifyCost {
+    double tokens_per_ms, bytes_per_ms = 46.4443e6;  // L1 DDR proxy, not wall
+    double cold_bytes[block]{}, other_ms[block]{};
+    double draft_ms = 0;  // optional causal forecast, only before calling DFly
+
+    // R2 flat 384-expert cold tail, hot route fraction h and copy rate rho.
+    VerifyCost(double lambda, double h, double rho = 0) : tokens_per_ms(lambda) {
+        if (!(h >= 0 && h <= 1 && rho >= 0 && rho <= 1))
+            throw std::invalid_argument("cold forecast");
+        double p = (1-h)/24, seen = p;
+        for (double& bytes : cold_bytes) {
+            bytes = 41*384*seen*3649536;
+            seen += (1-seen)*(1-rho)*p;
+        }
+    }
+
+    // Conditional acceptance -> prefix survival -> argmax R_v - lambda*T_v.
+    // Scan even after a negative marginal gain. Strict > breaks ties narrow.
+    int select(const double* conditional, int q, double launch_ms = 0) const {
+        if (q < 0 || q >= block || (q && !conditional))
+            throw std::invalid_argument("proposal count");
+        if (!(tokens_per_ms > 0 && bytes_per_ms > 0 && launch_ms >= 0) ||
+            !std::isfinite(tokens_per_ms) || !std::isfinite(bytes_per_ms)) return 1;
+        int rows = 1;
+        double survival = 1, reward = 1, best = 0;
+        for (int i = 0; i <= q; ++i) {
+            if (i) {
+                double a = conditional[i-1];
+                if (!(a >= 0 && a <= 1)) break;
+                survival *= a;
+                reward += survival;
+            }
+            double ms = other_ms[i]+cold_bytes[i]/bytes_per_ms+(i ? launch_ms : 0);
+            double score = reward - tokens_per_ms*ms;
+            if (!std::isfinite(score) || cold_bytes[i] < 0 || other_ms[i] < 0) return 1;
+            if (!i || score > best) {
+                best = score;
+                rows = i+1;
+            }
+        }
+        return rows;
+    }
+};
+
+// Illustrative bins, NOT measured probabilities. Substitute held-out per-slot
+// risk-set estimates for the domain. Set suffix=0 to disable bypass.
+struct HybridPrior {
+    double suffix = .95;
+    double operator()(int /*slot*/, float w_conf, bool agrees) const {
+        constexpr double prior[2][4] = {{.10,.35,.60,.85}, {.30,.55,.80,.95}};
+        return prior[agrees][std::min(3,int(w_conf*4))];
+    }
+};
+
+struct HybridPlan {
+    int ids[block]{}, rows = 1;  // ids[0] is anchor; only [0,rows) is live
+    int order = 0, shared = 0, agreement = 0;
+    bool drafted = false;        // true even for DFly then rows=1
+
+    int accepted(const int* target_argmax) const {
+        if (!target_argmax || rows < 1 || rows > block) throw std::invalid_argument("argmax");
+        int a = 0;
+        while (a+1 < rows && target_argmax[a] == ids[a+1]) ++a;
+        return a;
+    }
+
+    // The transaction must be the one opened with this plan's ids/rows.
+    int verify(Cache& cache, SuffixIndex& history, const int* target_argmax) const {
+        if (!cache.pending(ids,rows) || cache.size() != history.size())
+            throw std::logic_error("cache/suffix mismatch");
+        int a = accepted(target_argmax);
+        if (unsigned(target_argmax[a]) >= vocab) throw std::invalid_argument("target token");
+        cache.verify(a);
+        history.append(ids,a+1);
+        return a;
+    }
+};
+
+// Greedy only. Seed history with the same committed prompt as cache.
+// auto p = hybrid(history, anchor, cost, [&](int a){ return d.propose(a,h,cache); }, limit);
+// cache.begin(p.ids,p.rows); ... run real target, get per-row argmax y ...
+// int a = p.verify(cache,history,y);
+// Emit y[0..a]; y[a] is the correction/bonus (next pending anchor). Stop on
+// EOS. Limit by remaining KV/output/gap budget; use 1 for target-only.
+template<class Draft, class Prior = HybridPrior>
+HybridPlan hybrid(const SuffixIndex& history, int anchor, const VerifyCost& cost,
+                  Draft&& draft, int limit = block, const Prior& prior = {}) {
+    if (anchor < 0 || anchor >= vocab || limit < 1)
+        throw std::invalid_argument("hybrid input");
+    HybridPlan out;
+    out.ids[0] = anchor;
+    if (limit == 1 || !SuffixIndex::text(anchor)) return out;
+    auto m = history.lookup(anchor);
+    out.order = m.order;
+    out.shared = m.shared;
+    int q = std::min(limit,block)-1;
+    double conditional[block-1];
+    if (m.order >= 6 && m.shared >= 3 && prior.suffix > 0 && prior.suffix <= 1) {
+        q = std::min(q,m.shared);
+        std::copy_n(m.ids,q,out.ids+1);
+        std::fill_n(conditional,q,prior.suffix);
+    } else {
+        // Upper bound before paying for DFly: even perfect acceptance
+        // cannot justify widening at this forecast price.
+        constexpr double perfect[block-1] = {1,1,1,1,1,1,1};
+        if (cost.select(perfect,q,cost.draft_ms) == 1) return out;
+        auto d = draft(anchor);  // Proposal from DFly::propose, one lazy call
+        out.drafted = true;
+        for (int i = 0; i < q; ++i) {
+            float w = d.confidence[i];  // w_conf sigmoid, not calibrated survival
+            if (!SuffixIndex::text(d.ids[i]) || !(w >= 0 && w <= 1)) {
+                q = i;
+                break;
+            }
+            // Only contiguous agreement is evidence. Never splice an LC chain.
+            bool same = i == out.agreement && i < m.n && m.ids[i] == d.ids[i];
+            out.agreement += same;
+            out.ids[i+1] = d.ids[i];
+            conditional[i] = prior(i,w,same);
+        }
+    }
+    out.rows = cost.select(conditional,q);
+    return out;
+}
+
+}  // namespace hy4::runtime

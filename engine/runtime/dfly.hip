@@ -1,5 +1,6 @@
 #include "dfly.hpp"
 #include "draft_mla.hpp"
+#include "draft_lc.hpp"
 
 namespace hy4::runtime {
 namespace {
@@ -7,16 +8,39 @@ using namespace ops;
 constexpr int mask = 120009, ff = 9216, dim = queries*width, rank = 128;
 const std::string prefix = "model.dfly_layers.";
 
-struct Output {
-    Proposal proposals;
-    int invalid;
-};
+using Output = DraftResult;
 
 __global__ void normalize(const BF* x, const BF* gamma, BF* out, int n, int stride) {
     x += blockIdx.x*stride;
     out += blockIdx.x*stride;
     float inv = inv_rms(x,n,1.e-5f);
     for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = bf(fp(x[i])*inv*fp(gamma[i]));
+}
+
+// BF16 boundaries between the two norms and the residual are part of
+// the model. Retain the 12 values owned by each lane across both reductions.
+__global__ void post_norm(BF* h, BF* x, const BF* proj, const BF* post) {
+    int i = blockIdx.x*width+threadIdx.x;
+    float a[width/256], sum = 0;
+    #pragma unroll
+    for (int j = 0; j < width/256; ++j) {
+        a[j] = fp(x[i+j*256]);
+        sum += a[j]*a[j];
+    }
+    float inv = __fdiv_rn(1.f,__fsqrt_rn(reduce(sum)/width+1.e-5f));
+    sum = 0;
+    #pragma unroll
+    for (int j = 0; j < width/256; ++j) {
+        float v = round_bf(a[j]*inv*fp(proj[threadIdx.x+j*256]));
+        BF s = bf(fp(h[i+j*256])+v);
+        h[i+j*256] = s;
+        a[j] = fp(s);
+        sum += a[j]*a[j];
+    }
+    inv = __fdiv_rn(1.f,__fsqrt_rn(reduce(sum)/width+1.e-5f));
+    #pragma unroll
+    for (int j = 0; j < width/256; ++j)
+        x[i+j*256] = bf(a[j]*inv*fp(post[threadIdx.x+j*256]));
 }
 
 __global__ void add(BF* x, const BF* y) {
@@ -64,10 +88,11 @@ __global__ void confidence(const BF* h, const BF* low, const BF* w, const BF* bi
 }
 
 // Keep the dependency chain on-device. Deterministic lowest-id tie break.
-__global__ void correct(BF* logits, const BF* delta, Output* result, int slot) {
+constexpr int tiles = 256;
+__global__ void correct(BF* logits, const BF* delta, Output* result, int* indices) {
     int best = 0;
     float peak = -INFINITY;
-    for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
+    for (int i = blockIdx.x*blockDim.x+threadIdx.x; i < vocab; i += blockDim.x*tiles) {
         float v = round_bf(fp(logits[i])+fp(delta[i]));
         if (!isfinite(v)) atomicExch(&result->invalid,1);
         logits[i] = bf(v);
@@ -76,7 +101,14 @@ __global__ void correct(BF* logits, const BF* delta, Output* result, int slot) {
     float maximum = reduce<true>(peak);
     // If a slot is invalid, still use an in-bounds ID until the error is returned.
     float neg = reduce<true>(peak == maximum ? -float(best) : -float(vocab));
-    if (!threadIdx.x) result->proposals.ids[slot] = int(-neg);
+    if (!threadIdx.x) indices[blockIdx.x] = int(-neg);
+}
+
+__global__ void select_id(const BF* logits, const int* indices, Output* result, int slot) {
+    int id = indices[threadIdx.x];
+    float x = fp(logits[id]), peak = reduce<true>(x);
+    float neg = reduce<true>(x == peak ? -float(id) : -float(vocab));
+    if (!threadIdx.x) result->proposals.ids[slot] = neg == -float(vocab) ? 0 : int(-neg);
 }
 
 struct Decoder {
@@ -131,13 +163,20 @@ struct DFly::Impl {
     Decoder layers[5];
     Correction lc;
     Activations act;
+    int device;
     mla::Scratch scratch;
     DeviceBuffer<BF> hidden{dim}, x{dim}, a{queries*ff}, b{queries*ff}, kv{queries*kv_dim};
     DeviceBuffer<BF> logits{queries*vocab}, delta{vocab};
-    DeviceBuffer<float> qdq_buf{queries*ff};
+    DeviceBuffer<float> qdq_buf{queries*ff+64};
+    DeviceBuffer<int> best{tiles};
+    DeviceBuffer<unsigned> winners{vocab/32};
     DeviceBuffer<Output> output{1};
 
-    Impl(Weights& w, Activations mode) : lc(w), act(mode) {
+    Impl(Weights& w, Activations mode) : lc(w), act(mode), device(w.device()) {
+        hipDeviceProp_t props{};
+        HY4_HIP(hipGetDeviceProperties(&props,device));
+        if (std::string(props.gcnArchName).find(device ? "gfx906" : "gfx1201") != 0)
+            throw std::invalid_argument("unexpected DFly architecture");
         embed = static_cast<const BF*>(dense(w,"model.embed_tokens",vocab,width).weight);
         auto p = prefix+"mtp_fusion.";
         enorm = w.bf(p+"enorm.weight",width);
@@ -151,55 +190,88 @@ struct DFly::Impl {
         head = fp8(w,prefix+"lm_head",vocab,width);
     }
 
-    void decode(Quant q, const Decoder& l, LayerView history, int pos) {
+    void decode(Quant q, const Decoder& l, LayerView history, int pos, Marker mark) {
         auto s = q.stream;
         normalize<<<queries,256,0,s>>>(hidden.ptr,l.input,x.ptr,width,width);
-        project(s,l.q_a,x.ptr,a.ptr,queries);
+        if (q.native && q.buf) {
+            mm16<8><<<(l.q_a.n+l.kv_a.n)/16,256,0,s>>>(l.q_a,l.kv_a,x.ptr,a.ptr,kv.ptr);
+        } else {
+            tile_mm<1,true><<<l.q_a.n/4,128,0,s>>>(l.q_a,x.ptr,a.ptr,nullptr);
+            tile_mm<1,true><<<l.kv_a.n/4,128,0,s>>>(l.kv_a,x.ptr,kv.ptr,nullptr);
+        }
         normalize<<<queries,256,0,s>>>(a.ptr,l.q_norm,a.ptr,1024,1024);
         q.draft(l.q_b,a.ptr,b.ptr);
-        project(s,l.kv_a,x.ptr,kv.ptr,queries);
         normalize<<<queries,256,0,s>>>(kv.ptr,l.kv_norm,kv.ptr,512,kv_dim);
         q.draft(l.gate,x.ptr,a.ptr);
-        scratch.attend(s,history,pos,b.ptr,kv.ptr,l.kv_b,l.sink,a.ptr,&output.ptr->invalid);
+        if (mark) mark("QKV+gate",s);
+        scratch.attend(s,history,pos,b.ptr,kv.ptr,l.kv_b,l.sink,a.ptr,&output.ptr->invalid,mark);
+        if (mark) mark("values",s);
         q.draft(l.o,a.ptr,x.ptr);
-        normalize<<<queries,256,0,s>>>(x.ptr,l.attn_norm,x.ptr,width,width);
-        add<<<dim/256,256,0,s>>>(hidden.ptr,x.ptr);
-        normalize<<<queries,256,0,s>>>(hidden.ptr,l.post,x.ptr,width,width);
+        post_norm<<<queries,256,0,s>>>(hidden.ptr,x.ptr,l.attn_norm,l.post);
+        if (mark) mark("O+norm",s);
         q.draft(l.ff_gate,x.ptr,a.ptr);
-        q.draft(l.up,x.ptr,b.ptr);
+        q.draft(l.up,x.ptr,b.ptr,false,true);
         swiglu<<<queries*ff/256,256,0,s>>>(a.ptr,b.ptr);
         q.draft(l.down,a.ptr,x.ptr);
         add<<<dim/256,256,0,s>>>(hidden.ptr,x.ptr);
+        if (mark) mark("FFN",s);
     }
 
-    Proposal run(int anchor, const BF* target, const Cache& cache, hipStream_t s, int pos) {
-        if (anchor < 0 || anchor >= vocab || !target || cache.device() != 0 ||
+    void run(int anchor, const BF* target, const Cache& cache, hipStream_t s, int pos, Marker mark) {
+        int current;
+        HY4_HIP(hipGetDevice(&current));
+        if (anchor < 0 || anchor >= vocab || !target || current != device || cache.device() != device ||
             cache.active() || pos < 0 || pos > 1048576-queries)
             throw std::invalid_argument("draft input");
-        Quant q{s,act == Activations::dynamic_fp8 ? qdq_buf.ptr : nullptr};
+        Quant q{s,act == Activations::dynamic_fp8 ? qdq_buf.ptr : nullptr,device == 0,scratch.partial.ptr};
         HY4_HIP(hipMemsetAsync(output.ptr,0,sizeof(Output),s));
         normalize<<<1,256,0,s>>>(embed+anchor*width,enorm,x.ptr,width,width);
         normalize<<<1,256,0,s>>>(target,hnorm,x.ptr+width,width,width);
-        project(s,eh,x.ptr,a.ptr,1);
+        fusion_mm<<<width/4,128,0,s>>>(eh,x.ptr,a.ptr);
         fuse<<<dim/256,256,0,s>>>(anchor,embed,a.ptr,gate[0],gate[1],gate[2],hidden.ptr);
+        if (mark) mark("fusion",s);
         for (int i = 0; i < 5; ++i)
-            decode(q,layers[i],cache.view(shared_layers[i]),pos);
+            decode(q,layers[i],cache.view(shared_layers[i]),pos,mark);
         normalize<<<queries,256,0,s>>>(hidden.ptr,final_norm,hidden.ptr,width,width);
         q.draft(head,hidden.ptr,logits.ptr,true);
+        if (mark) mark("head",s);
+        if (q.buf) normalize<<<queries,256,0,s>>>(hidden.ptr,lc.hn,b.ptr,width,width);
         for (int i = 0; i < queries; ++i) {
             auto* h = hidden.ptr+i*width;
-            normalize<<<1,256,0,s>>>(h,lc.hn,x.ptr,width,width);
-            previous_embed<<<1,256,0,s>>>(embed,lc.en,x.ptr+width,anchor,output.ptr,i);
-            q.lc(lc.gate,x.ptr,a.ptr);
-            q.lc(lc.up,x.ptr,b.ptr);
-            swiglu<<<width/256,256,0,s>>>(a.ptr,b.ptr);
-            q.lc(lc.down,a.ptr,x.ptr);
-            scale_low<<<1,rank,0,s>>>(x.ptr,lc.scales,i);
-            q.lc(lc.out,x.ptr,delta.ptr);
+            if (q.buf) {
+                auto* vec = reinterpret_cast<H8*>(q.buf);
+                auto* packed = reinterpret_cast<_Float16*>(q.buf);
+                auto* scale = q.buf+width;
+                pack_lc<<<1,256,0,s>>>(b.ptr+i*width,embed,lc.en,anchor,output.ptr,i,packed,scale);
+                lc_gate<<<width/4,128,0,s>>>(lc.gate,lc.up,vec,scale,a.ptr);
+                if (mark) mark("LC_gate",s);
+                pack_mid<width,512><<<1,512,0,s>>>(a.ptr,packed,scale);
+                lc_down<<<rank,128,0,s>>>(lc.down,vec,scale,x.ptr,lc.scales,i);
+                if (mark) mark("LC_down",s);
+                pack_mid<rank,128><<<1,128,0,s>>>(x.ptr,packed,scale);
+                lc_out<<<vocab/32,128,0,s>>>(lc.out,vec,scale,logits.ptr+i*vocab,winners.ptr,&output.ptr->invalid);
+            } else {
+                normalize<<<1,256,0,s>>>(h,lc.hn,x.ptr,width,width);
+                previous_embed<<<1,256,0,s>>>(embed,lc.en,x.ptr+width,anchor,output.ptr,i);
+                q.lc_bf16(lc.gate,x.ptr,a.ptr);
+                q.lc_bf16(lc.up,x.ptr,b.ptr);
+                swiglu<<<width/256,256,0,s>>>(a.ptr,b.ptr);
+                q.lc_bf16(lc.down,a.ptr,x.ptr);
+                scale_low<<<1,rank,0,s>>>(x.ptr,lc.scales,i);
+                q.lc_bf16(lc.out,x.ptr,delta.ptr);
+            }
             confidence<<<1,256,0,s>>>(h,x.ptr,lc.w_conf,lc.bias,output.ptr,i);
-            correct<<<1,512,0,s>>>(logits.ptr+i*vocab,delta.ptr,output.ptr,i);
+            if (q.buf) best_id<<<1,256,0,s>>>(winners.ptr,output.ptr,i);
+            else {
+                correct<<<tiles,256,0,s>>>(logits.ptr+i*vocab,delta.ptr,output.ptr,best.ptr);
+                select_id<<<1,tiles,0,s>>>(logits.ptr+i*vocab,best.ptr,output.ptr,i);
+            }
+            if (mark) mark("LC_out",s);
         }
         HY4_HIP(hipGetLastError());
+    }
+
+    Proposal collect(hipStream_t s) {
         Output result;
         HY4_HIP(hipMemcpyAsync(&result,output.ptr,sizeof result,hipMemcpyDeviceToHost,s));
         HY4_HIP(hipStreamSynchronize(s));
@@ -210,8 +282,17 @@ struct DFly::Impl {
 
 DFly::DFly(Weights& w, Activations act) : impl_(std::make_unique<Impl>(w,act)) {}
 DFly::~DFly() = default;
-Proposal DFly::propose(int anchor, const BF* target, const Cache& cache, hipStream_t s, int pos) {
-    return impl_->run(anchor,target,cache,s,pos == -1 ? cache.size() : pos);
+Proposal DFly::propose(int anchor, const BF* target, const Cache& cache, hipStream_t s, int pos, Marker mark) {
+    enqueue(anchor,target,cache,s,pos,mark);
+    return collect(s);
+}
+const DraftResult* DFly::enqueue(int anchor, const BF* target, const Cache& cache,
+                                 hipStream_t s, int pos, Marker mark) {
+    impl_->run(anchor,target,cache,s,pos == -1 ? cache.size() : pos,mark);
+    return impl_->output.ptr;
+}
+Proposal DFly::collect(hipStream_t s) {
+    return impl_->collect(s);
 }
 const BF* DFly::normalized_hidden() const { return impl_->hidden.ptr; }
 const BF* DFly::logits() const { return impl_->logits.ptr; }
