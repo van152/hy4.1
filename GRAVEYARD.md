@@ -81,4 +81,5 @@ Record disproven hypotheses and dead ends here with exact measurements so nobody
 ## L25 — a green trace is not a recovery receipt (offline)
 
 - The old verdict accepted a synthetic width of 3, no verified leaf hits and 10^15 B per GPU. Equal Top-5 sets also hid a rank 2/3 swap below the numeric tolerance. Require actual K8, a checked hit and miss when swapping, physical headroom and ordered ranks. The negative suite includes a NaN outside the winning logits.
+- W16 reproduced a false K8/leaf PASS with main widths [7,7], sibling appends [1,0] and **zero** eligible misses. Count single-call DFly K8 separately. A pruned slot, earlier rejection, correct main token or EOS is not a sibling miss. Keep both independently failing traces and a true K8 + hit + eligible miss control on the PowerShell → shell → checker path.
 - A 30 s child timeout does not limit lock acquisition or prove cleanup. Test failures in every absolute window, stale receipts, a leaked process/lock/AIO and the failure latch separately. CPU/mock regression is not a live Oak drain or a release approval.

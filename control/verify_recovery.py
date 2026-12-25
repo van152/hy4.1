@@ -9,6 +9,7 @@ from bench.decode import aggregate, analyze, counter
 GIB = 1 << 30
 MIB = 1 << 20
 # HIP order, not drm/cardN numbering. L1 sysfs totals, also checked live in G.
+DEVICES = ("0000:25:00.0", "0000:2f:00.0")
 VRAM = (17095983104, 17163091968)
 VOCAB = 120832
 W4 = 3649536
@@ -242,7 +243,7 @@ def round_check(r, beam, swap, audit):
         extra += " greedy"
     if audit:
         extra += " pre_norm draft confidence"
-    fields(r, f"{ints} {timers} leaf_slot sibling target {extra}", "head_bytes")
+    fields(r, f"{ints} {timers} leaf_slot sibling target appends {extra}", "head_bytes")
     for key in ints.split():
         counter(r[key])
     for key in timers.split():
@@ -260,6 +261,45 @@ def round_check(r, beam, swap, audit):
         conf = r["confidence"]
         require(type(conf) is list and len(conf) == 7 and all(number(c) <= 1 for c in conf),
                 "invalid confidence")
+
+
+def verify_appends(events, topology, cascade):
+    """Bind the already replayed rounds to exact calls, not the merged target width."""
+    tail = DEVICES[int(topology == "B25")]
+    append_id = 0
+    epoch = None
+    for r in events:
+        calls, hit = r["appends"], r["leaf_hit"]
+        require(type(calls) is list and len(calls) == 1+hit, "missing or extra append")
+        screened = cascade and r["proposed_rows"] > 1
+        require(screened or not r["screen_us"], "unexpected round screen activity")
+        if epoch is not None:
+            epoch += int(screened)  # scratch pass consumes the previous lease
+        for i, call in enumerate(calls):
+            fields(call, "append_id role target_tail_bdf pos rows epoch status ids argmax")
+            append_id += 1
+            n = counter(call["rows"])
+            require(1 <= n <= 8, "invalid append width")
+            current = counter(call["epoch"])
+            require(current > 0 and (epoch is None or current == epoch+1), "stale append epoch")
+            epoch = current
+            expect(call, append_id=append_id, role="sibling" if i else "main",
+                   target_tail_bdf=tail, status="ok")
+            ids = vector(call["ids"], n, VOCAB)
+            predictions = vector(call["argmax"], n, VOCAB)
+            if not i:
+                expect(call, pos=r["pos"], rows=r["proposed_rows"]-r["pruned_rows"])
+                proposed = r["draft"] if "draft" in r else r.get("suffix", [])
+                require(ids == [r["anchor"], *proposed[:n-1]], "wrong main append inputs")
+                merged = predictions[:]
+                if r["commit"]-hit < n:
+                    epoch += 1  # rewind discards the rejected main tail
+            else:
+                offset = r["leaf_slot"]+1
+                expect(call, pos=r["pos"]+offset, rows=1)
+                require(ids == [r["sibling"]], "wrong sibling append input")
+                merged.insert(offset, predictions[0])
+        require(merged == r["target"], "append argmax differs from target")
 
 
 def check(path, mode, cores, topology, cascade, chunk, beam, swap, fusion, prompt_len, cap, feature=""):
@@ -304,22 +344,28 @@ def check(path, mode, cores, topology, cascade, chunk, beam, swap, fusion, promp
             require(not r["cold_bytes"] % HYCB and r["cold_bytes"] <= r["width"]*41*16*HYCB,
                     "bad per-round mixedbit jobs")
     parsed = analyze(serial, spec, events, prompt_len, cap)
+    verify_appends(events, topology, cascade)
     rows = parsed["dfly"]["trace"]
     require(rows and all(sum(r[k] for r in events) == spec[k] for k in ("waits", "copy_bytes", "data_legs")),
             "missing or inconsistent trace")
     if audit:
         require(all(r["V_exec"] == 1 for r in rows), "not a serial audit")
         return expected
-    require(any(r["draft_slots"] and r["Q"] for r in rows), "no proposal verified")
-    width = max(r["V_exec"] for r in rows if r["draft_slots"])
+    width = max((r["appends"][0]["rows"] for r in events if "draft" in r), default=0)
+    require(width > 1, "no proposal verified")
     if mode == "check8":
-        require(width == 8, "missing actual K8 verification")
+        require(width == 8, "missing single main DFly K8 append")
     swaps = sum(r["leaf_slot"] >= 0 for r in rows)
     hits = sum(r["leaf_hit"] for r in rows)
-    require(not swap or 0 < hits < swaps, "leaf swap requires both a verified hit and a miss")
+    # rejected_at is the first verified main mismatch, excluding hits, EOS
+    # and the bonus row. A selection alone says nothing about reachability.
+    misses = sum(r["leaf_slot"] >= 0 and r["rejected_at"] == r["leaf_slot"] for r in rows)
+    require(not swap or hits, "leaf swap requires a reachable hit")
+    require(not swap or misses, "leaf swap requires an eligible miss")
     require(not cascade or spec["screen_rounds"], "missing screen activity")
     return dict(aggregate([parsed]), **expected, output=parsed["output_ids_digest"], max_width=width,
-                swaps=swaps, hits=hits, screens=spec["screen_rounds"], pruned=spec["pruned_rows"])
+                swaps=swaps, hits=hits, eligible_misses=misses,
+                screens=spec["screen_rounds"], pruned=spec["pruned_rows"])
 
 
 def matrix(root, cores):

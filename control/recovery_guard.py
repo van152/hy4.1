@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 from .verify_recovery import (
+    DEVICES,
     GIB,
     MIB,
     VRAM,
@@ -26,7 +27,6 @@ WINDOWS = dict(zip("GABCDEFH", (120, 230, 330, 455, 580, 695, 840, 900)))
 LOCK = Path("/mnt/z/aiproject/qwen4-infra2/cache/gpu_lock.py")
 SCRIPT = ["bash", "control/recover_oak.sh"]
 BOOT = Path("/proc/sys/kernel/random/boot_id")
-DEVICES = ("0000:25:00.0", "0000:2f:00.0")
 STAGES = ("L18", "L19", "L21", "L22", "L24")
 ORDER = "engine/target/build/l5-order/k1.order"
 CACHE = "engine/core/build/cold.hycb"
@@ -360,12 +360,16 @@ def run(oid, requested, encoded):
     print(f"RECOVERY-PASS {oid} {root.name} GABCDEFH", flush=True)
 
 
-if __name__ == "__main__":
-    if sys.argv[1:] == ["locked"]:
+def main(args):
+    if args == ["locked"]:
         witness()
-    elif sys.argv[1:] == ["devices"]:
+    elif args == ["devices"]:
         hip_order()
-    elif sys.argv[1] == "suite":
-        run(*sys.argv[2:])
+    elif len(args) == 4 and args[0] == "suite":
+        run(*args[1:])
     else:
         raise SystemExit(2)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

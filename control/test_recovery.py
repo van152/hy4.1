@@ -22,33 +22,66 @@ def telemetry(topology="A0", cascade=0, chunk=0, beam=1, swap=0):
                        maxrss_KiB=54*GIB//1024, samples=8)]
 
 
-def paired(topology="A0", cascade=0, chunk=0, beam=1, swap=0, hit=True, width=8):
+def paired(topology="A0", cascade=0, chunk=0, beam=1, swap=0, width=8, cases=None):
     load, peak = telemetry(topology, cascade, chunk, beam, swap)
-    serial = dict(mode="serial", tokens=[10, 11, 12, 13, 120025], rounds=4, decoded=4,
+    # Default swap pair reproduces W16: 7+1, then a correct main at slot 0.
+    if cases is None:
+        cases = ("hit", "matched") if swap else ("main", "main")
+    commits = [dict(dead=1, pruned=1, miss0=1, hit1=3).get(case, 2) for case in cases]
+    count = sum(commits)
+    tokens = [*range(10, 10+count), 120025]
+    serial = dict(mode="serial", tokens=tokens, rounds=count, decoded=count,
                   prefill_us=90, wall_us=400, cold_bytes=42, bulk_rows=11 if chunk else 0,
                   bulk_chunks=4 if chunk else 0, screen_rounds=0, screen_us=0, screen_d2h_bytes=0,
                   pruned_rows=0, cpu_us=3, sync_us=2, waits=4, copy_bytes=24, data_legs=4,
-                  tok_s=10000, AL=1)
-    spec = dict(serial, mode="cascade" if cascade else "full", rounds=2, screen_rounds=2*cascade,
-                screen_d2h_bytes=8*cascade, pruned_rows=cascade, screen_us=6*cascade, AL=2)
+                  tok_s=count*2500, AL=1)
     rows = []
-    for i in range(2):
-        live = bool(not i and swap and hit)
-        cut = i*cascade
-        n = width-swap+int(live)-cut
-        draft = [90 if live else 11+2*i, 91, 92, 93, 94, 95, 96]
-        row = dict(pos=11+2*i, anchor=10+2*i, budget=width, proposed_rows=width-swap, width=n,
+    tail = "0000:25:00.0" if topology == "A0" else "0000:2f:00.0"
+    progress = seq = 0
+    epoch = 10
+    for i, (case, commit) in enumerate(zip(cases, commits)):
+        slot = {"main": -1, "hit": 0, "hit1": 1, "matched": 0,
+                "dead": 1, "miss": 1, "miss0": 0, "pruned": 0}[case]
+        hit = int(case in ("hit", "hit1"))
+        proposed = width-int(slot >= 0)
+        cut = proposed-1 if case == "pruned" else int(cascade and i == len(cases)-1)
+        main = proposed-cut
+        pos, anchor = 11+progress, tokens[progress]
+        emitted = tokens[progress+1:progress+1+commit]
+        draft = [90, 91, 92, 93, 94, 95, 96]
+        accepted = commit-hit-1
+        draft[:accepted] = emitted[:accepted]
+        sibling = emitted[slot] if hit else 80 if slot >= 0 else -1
+        argmax = emitted[:accepted+1]+[21]*(main-accepted-1)
+        seq += 1
+        epoch += 1+cascade
+        calls = [dict(append_id=seq, role="main", target_tail_bdf=tail, pos=pos, rows=main,
+                      epoch=epoch, status="ok", ids=[anchor, *draft[:main-1]], argmax=argmax)]
+        epoch += int(accepted+1 < main)
+        target = argmax[:]
+        if hit:
+            seq += 1
+            epoch += 1
+            calls.append(dict(append_id=seq, role="sibling", target_tail_bdf=tail, pos=pos+slot+1,
+                              rows=1, epoch=epoch, status="ok", ids=[sibling], argmax=[emitted[-1]]))
+            target.insert(slot+1, emitted[-1])
+        row = dict(pos=pos, anchor=anchor, budget=width, proposed_rows=proposed, width=main+hit,
                    pruned_rows=cut, screen_us=3*cascade, beam=beam, draft=draft, confidence=[.1]*7,
-                   target=serial["tokens"][2*i+1:2*i+3]+[21]*(n-2), commit=2,
-                   leaf_slot=0 if swap else -1, sibling=(11 if live else 80) if swap else -1,
-                   leaf_hit=int(live), cold_bytes=21, copy_bytes=12, copies=1, data_legs=2,
+                   target=target, commit=commit, appends=calls, leaf_slot=slot, sibling=sibling,
+                   leaf_hit=hit, cold_bytes=21, copy_bytes=12, copies=1, data_legs=2,
                    suffix_order=0, shared=0, agreement=0, price=.01, forecast_bytes=10,
                    draft_us=4, draft_readback_us=1, verify_us=20, round_us=50, cpu_us=1, waits=2,
                    sync_us=1, aio_us=0)
         if beam > 1:
             row["greedy"] = draft[:]
         rows.append(row)
-    return [load, dict(fusion="post"), serial, *rows, spec, dict(matched=5), peak]
+        progress += commit
+    n = len(rows)
+    spec = dict(serial, mode="cascade" if cascade else "full", rounds=n, screen_rounds=n*cascade,
+                screen_d2h_bytes=4*n*cascade, pruned_rows=sum(r["pruned_rows"] for r in rows),
+                cold_bytes=21*n, copy_bytes=12*n, data_legs=2*n, waits=2*n, screen_us=3*n*cascade,
+                AL=count/n)
+    return [load, dict(fusion="post"), serial, *rows, spec, dict(matched=len(tokens)), peak]
 
 
 def exercise():
@@ -136,22 +169,76 @@ class Recovery(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.verify(ev)
 
-    def test_width_and_real_leaf(self):
+    def test_single_main_k8(self):
         for width in (3, 7):
-            with self.assertRaisesRegex(ValueError, "K8"):
-                self.verify(paired(width=width))
-        stats = self.verify(paired(beam=2, swap=1), beam=2, swap=1)
-        self.assertEqual((stats["max_width"], stats["swaps"], stats["hits"]), (8, 2, 1))
-        # Include a genuine K8 non-swap round to isolate the hit check.
-        for n in (1, 2):
-            ev = paired(beam=2, swap=1, hit=False)
-            ev[3:3+n] = paired(beam=2)[3:3+n]
-            with self.assertRaisesRegex(ValueError, "leaf swap"):
+            with self.subTest(width=width), self.assertRaisesRegex(ValueError, "K8"):
+                self.verify(paired(width=width, cases=["main"]*3))
+        # A suffix K8 and a smaller true draft do not jointly prove DFly K8.
+        ev = paired(width=7)
+        ev[3] = paired()[3]
+        ev[3]["suffix"] = ev[3].pop("draft")
+        del ev[3]["confidence"]
+        with self.assertRaisesRegex(ValueError, "K8"):
+            self.verify(ev)
+
+    def test_w16_split_width(self):
+        # Isolate width even with a qualifying miss as well as the original zero-miss pair.
+        for cases in (None, ("hit", "miss0", "matched")):
+            ev = paired(beam=2, swap=1, cases=cases)
+            self.assertEqual(ev[3]["width"], 8)
+            self.assertEqual([r["appends"][0]["rows"] for r in ev[3:-3]], [7]*(len(ev)-6))
+            with self.subTest(cases=cases), self.assertRaisesRegex(ValueError, "single main DFly K8"):
                 self.verify(ev, beam=2, swap=1)
-        ev = paired(beam=2, swap=1)
-        ev[3]["sibling"] = 99
-        with self.assertRaisesRegex(ValueError, "sibling"):
-            self.verify(ev, beam=2, swap=1)
+        # Keep the original capture format as a separate no-legacy-fallback case.
+        legacy = paired(beam=2, swap=1)
+        for row in legacy[3:5]:
+            del row["appends"]
+        with self.assertRaisesRegex(ValueError, "appends"):
+            self.verify(legacy, beam=2, swap=1)
+
+    def test_leaf_coverage(self):
+        for beam, hit, miss in ((2, "hit", "miss"), (4, "hit1", "miss0")):
+            ev = paired(beam=beam, swap=1, cases=("main", hit, miss, "main"))
+            stats = self.verify(ev, beam=beam, swap=1)
+            self.assertEqual((stats["max_width"], stats["swaps"], stats["hits"],
+                              stats["eligible_misses"]), (8, 2, 1, 1))
+        for cases in (("main", "main"), ("main", "miss0", "main")):
+            ev = paired(beam=2, swap=1, cases=cases)
+            with self.subTest(cases=cases), self.assertRaisesRegex(ValueError, "reachable hit"):
+                self.verify(ev, beam=2, swap=1)
+        # Every case below has a real K8 and a hit. "miss" at the final slot is EOS.
+        for case in ("main", "matched", "dead", "pruned", "miss"):
+            cascade = int(case == "pruned")
+            ev = paired(beam=2, swap=1, cascade=cascade, cases=("main", "hit", case))
+            with self.subTest(case=case), self.assertRaisesRegex(ValueError, "eligible miss"):
+                self.verify(ev, beam=2, swap=1, cascade=cascade)
+
+    def test_append_receipts(self):
+        def fixture():
+            return paired(beam=2, swap=1, cases=("main", "hit", "miss", "main"))
+
+        for index, call, bad in [
+            (3, 0, dict(rows=7)), (3, 0, dict(append_id=True)), (3, 0, dict(status="failed")),
+            (3, 0, dict(target_tail_bdf="0000:2f:00.0")), (4, 0, dict(append_id=1)),
+            (4, 0, dict(epoch=11)), (4, 0, dict(ids=[12]*7)), (4, 0, dict(argmax=[13]*7)),
+            (4, 1, dict(role="main")), (4, 1, dict(pos=13)), (4, 1, dict(epoch=14)),
+            (4, 1, dict(ids=[90])), (4, 1, dict(argmax=[False])), (4, 1, dict(argmax=[99])),
+            (5, 0, dict(rows=8)), (5, 0, dict(extra=0)),
+        ]:
+            ev = fixture()
+            ev[index]["appends"][call].update(bad)
+            with self.subTest(index=index, call=call, bad=bad), self.assertRaises(ValueError):
+                self.verify(ev, beam=2, swap=1)
+        for index in (4, 5):
+            ev = fixture()
+            ev[index]["appends"] = ev[4]["appends"][:1] if index == 4 else ev[4]["appends"]
+            with self.assertRaisesRegex(ValueError, "missing or extra append"):
+                self.verify(ev, beam=2, swap=1)
+        for index, sibling in ((4, 99), (5, 16)):
+            ev = fixture()
+            ev[index]["sibling"] = sibling
+            with self.assertRaisesRegex(ValueError, "sibling"):
+                self.verify(ev, beam=2, swap=1)
 
     def test_cascade(self):
         self.assertEqual(self.verify(paired("B25", 1, 3), "check8", "B25", 1, 3)["pruned"], 1)
@@ -259,6 +346,7 @@ class Recovery(unittest.TestCase):
         self.assertEqual(len(json.loads(out)["output"]), 64)
         events = paired("B25", 1, 3)
         events[2]["tokens"][0] = events[5]["tokens"][0] = events[3]["anchor"] = 4
+        events[3]["appends"][0]["ids"][0] = 4
         path = self.write(events, "B25-c1")
         with self.assertRaisesRegex(ValueError, "divergence"):
             matrix(self.root, 9)

@@ -115,10 +115,11 @@ def python_suite(name, lib=None):
 
 def powershell():
     log = run(["pwsh", "-NoProfile", "-NonInteractive", "-File", "control/test_recovery.ps1"],
-              env=dict(os.environ, HY4_OFFLINE_GATE_ACTIVE="1")).stdout
+              env=dict(os.environ, HY4_OFFLINE_GATE_ACTIVE="1", HY4_OFFLINE_PYTHON=sys.executable)).stdout
     cases = re.findall(r"^PASS (\S+)$", log, re.MULTILINE)
     expected = ("plan dirty-plan branch origin wrong dirty gate red partial manifest ssh empty no-H "
-                "extra stale moved dry dirty-late push missing verify extras success").split()
+                "extra stale moved dry dirty-late push missing verify extras success "
+                "w16-split w16-miss w16-ok").split()
     if cases != expected:
         raise ValueError("missing or duplicate recovery verdicts")
     return {"passed": len(cases)}

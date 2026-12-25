@@ -11,6 +11,14 @@ namespace hy4::target {
 constexpr int eos = 120025;
 static_assert(max_batch == runtime::block);
 
+// CLI evidence is captured before a rewind or another append can replace top1.
+struct AppendTrace {
+    int id, position, device;
+    uint64_t epoch;
+    bool sibling;
+    std::vector<int> ids, argmax;
+};
+
 struct Round {
     int position, anchor, committed;
     runtime::Chain draft{}, pre_norm{}, greedy{};
@@ -21,6 +29,7 @@ struct Round {
     int proposed_rows = 1, pruned_rows = 0;
     double screen_us = 0;
     std::vector<int> predictions;
+    std::vector<AppendTrace> appends;
     StepStats stats;
     double forecast_bytes = 0, price = 0, draft_us = 0, readback_us = 0, verify_us, wall_us;
 };
@@ -39,6 +48,7 @@ struct Options {
     // Called only after a complete append and rewind. Empty span = prefill
     // checkpoint. Return false to drain without publishing this request's tip.
     std::function<bool(const int*,int)> progress;
+    bool trace_appends = false;
 };
 
 inline runtime::TargetPrefix prefix(const Capture& c, bool pre_norm = false) {
@@ -102,12 +112,22 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
     result.rounds.reserve(count-1);
     // Target classifies before commit. Backends exposing only raw logits
     // still owe the same all-row finite checks, including rejected suffixes.
-    auto append = [&](const std::vector<int>& ids, StepStats& stats) {
+    int append_id = 0;
+    auto append = [&](const std::vector<int>& ids, StepStats& stats, Round* round = nullptr,
+                      bool sibling = false) {
         stats.top1[0] = -1;
         auto logits = target.append(ids,nullptr,{},&stats);
         if (logits.size() != ids.size()*runtime::vocab)
             throw std::runtime_error("missing target logits");
         if (stats.top1[0] < 0) stats.classify(logits.data(),int(ids.size()));
+        if (opt.trace_appends && round) {
+            auto c = target.capture();
+            c.lease.validate();
+            if (c.k != int(ids.size()) || c.length != target.length())
+                throw std::logic_error("inconsistent append capture");
+            round->appends.push_back({++append_id,c.length-c.k,c.device,c.lease.version,sibling,
+                                      ids,{stats.top1.begin(),stats.top1.begin()+c.k}});
+        }
     };
     auto publish = [&](int n) {
         if (opt.progress && !opt.progress(output.data()+output.size()-n,n)) {
@@ -217,7 +237,7 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         }
         r.forecast_bytes = cost.cold_bytes[plan.rows-1];
         auto verify = Clock::now();
-        append({plan.ids,plan.ids+plan.rows},r.stats);
+        append({plan.ids,plan.ids+plan.rows},r.stats,&r);
         r.predictions.assign(r.stats.top1.begin(),r.stats.top1.begin()+plan.rows);
 
         // Proposals exclude EOS. The last emitted argmax (correction or
@@ -227,8 +247,9 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         // Lazy, ancestor-only verification: never present a sibling to
         // linear SWA, DSA or Engram as a descendant of the rejected branch.
         // A dead sibling costs no row. A hit uses exactly the reserved row.
-        if (r.leaf_slot == r.committed-1 && r.predictions[r.leaf_slot] == r.sibling) {
-            append({r.sibling},r.stats);
+        if (r.leaf_slot >= 0 && r.leaf_slot < plan.rows-1 &&
+            r.leaf_slot == r.committed-1 && r.predictions[r.leaf_slot] == r.sibling) {
+            append({r.sibling},r.stats,&r,true);
             r.leaf_hit = true;
             plan.ids[r.committed] = r.sibling;
             r.predictions.insert(r.predictions.begin()+r.committed,r.stats.top1[0]);

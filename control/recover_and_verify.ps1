@@ -77,7 +77,7 @@ function Invoke-LocalGate {
         }
     }
     if ($gate.checks.Count -ne $required.Count -or $gate.totals.checks_passed -ne $required.Count -or
-        $gate.totals.powershell_passed -ne 23 -or $gate.checks.memory_envelope.cases -ne 64 -or
+        $gate.totals.powershell_passed -ne 26 -or $gate.checks.memory_envelope.cases -ne 64 -or
         $gate.checks.domain_profiles.orders -ne 8) { throw 'Incomplete offline gate' }
     Write-Host "Offline gate passed: $sha"
 }

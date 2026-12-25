@@ -1,11 +1,14 @@
 #requires -Version 7.2
-# Exercise the actual orchestrator. No native Git, SSH, Python or publication.
+# Real orchestrator and W16 verdicts; no native Git, SSH, GPU or publication.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $expectedLane = 'L25-recovery-hardening-and-gate'
 $oid = 'a' * 40
 $expectedRef = "refs/heads/exp/$expectedLane"
 $steps = [Collections.Generic.List[string]]::new()
+$testPython = if ($env:HY4_OFFLINE_PYTHON) { $env:HY4_OFFLINE_PYTHON } else {
+    (Get-Command python -CommandType Application | Select-Object -First 1).Source
+}
 
 function git {
     $global:LASTEXITCODE = 0
@@ -63,7 +66,7 @@ function python {
     }
     if ($case -eq 'verify') { [IO.File]::WriteAllText($fixture, $body) }
     @{lane=$expectedLane; status=$(if ($case -eq 'red') {'FAIL'} else {'PASS'}); checks=$checks
-      totals=@{checks_passed=26; powershell_passed=23}} |
+      totals=@{checks_passed=26; powershell_passed=26}} |
         ConvertTo-Json -Depth 4
 }
 
@@ -73,11 +76,27 @@ function ssh {
         $args[-1] -cnotmatch "control/recover_oak.sh start '$oid' '([0-9a-f]{32})' '[^']+' '([^']+)' '([a-zA-Z0-9+/=]+)'$") {
         throw 'bad SSH payload'
     }
+    $payload = $Matches[0]
     $nonce = $Matches[1]
     $expectedStages = if ($case -eq 'extras') { 'L18,L19,L21,L22,L24' } else { 'none' }
     if ($Matches[2] -cne $expectedStages -or
         [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Matches[3])) -cne $body) {
         throw 'wrong stage or bundle'
+    }
+    if ($case -like 'w16-*') {
+        $invoke = 'import sys; from control.test_recovery_guard import offline_start; offline_start(*sys.argv[1:])'
+        $out = @(& $testPython -B -c $invoke $case $payload)
+        $rc = $LASTEXITCODE
+        $verdict = switch ($case) {
+            'w16-split' { 'missing single main DFly K8 append' }
+            'w16-miss'  { 'leaf swap requires an eligible miss' }
+            'w16-ok'    { "RECOVERY-PASS $oid $nonce GABCDEFH" }
+        }
+        if ($rc -ne [int]($case -ne 'w16-ok') -or $out.Count -ne 1 -or $out[0] -cne $verdict) {
+            throw "Unexpected W16 result ($rc): $out"
+        }
+        $global:LASTEXITCODE = $rc
+        return $out
     }
     $global:LASTEXITCODE = if ($case -eq 'ssh') { 75 } else { 0 }
     if ($case -eq 'empty') { return }
@@ -91,11 +110,19 @@ $dir = Join-Path $PSScriptRoot '../build'
 [void][IO.Directory]::CreateDirectory($dir)
 $fixture = Join-Path $dir ([guid]::NewGuid().ToString('N') + '.json')
 try {
+    $buildSite = 'import json,sys; from control.test_recovery_guard import fake_site; print(json.dumps(fake_site(sys.argv[1])))'
+    $site = & $testPython -B -c $buildSite $oid
+    if ($LASTEXITCODE) { throw 'Failed to prepare offline site fixture' }
     foreach ($case in 'plan','dirty-plan','branch','origin','wrong','dirty','gate','red','partial','manifest',
-                       'ssh','empty','no-H','extra','stale','moved','dry','dirty-late','push','missing','verify','extras','success') {
+                       'ssh','empty','no-H','extra','stale','moved','dry','dirty-late','push','missing','verify','extras','success',
+                       'w16-split','w16-miss','w16-ok') {
         $steps.Clear()
         $options = @{Manifest=$fixture; ExpectedOid=$oid; Publish=($case -ne 'verify')}
         $body = @{oid=$(if ($case -eq 'manifest') {'b'*40} else {$oid})} | ConvertTo-Json -Compress
+        if ($case -like 'w16-*') {
+            $body = $site
+            $options.Python = '/bin/bash' # existing executable; systemd boundary intercepted in test
+        }
         if ($case -eq 'verify') {
             [IO.File]::Delete($fixture)
             $options.SiteWaitSeconds = 2
@@ -129,6 +156,7 @@ try {
             'verify'     { 'gate,ssh', '' }
             'success'    { 'gate,ssh,dry,push,read', '' }
             'extras'     { 'gate,ssh,dry,push,read', '' }
+            'w16-ok'     { 'gate,ssh,dry,push,read', '' }
             default      { 'gate,ssh', 'No valid remote PASS' }
         }
         if (($steps -join ',') -cne $expected -or (!$reason -and $err) -or

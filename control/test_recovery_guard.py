@@ -3,6 +3,7 @@ import asyncio
 import base64
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -15,8 +16,90 @@ from unittest.mock import patch
 from . import recovery_guard as guard
 from . import recovery_service as service
 from .recovery_suite import Suite
-from .test_recovery import exercise
-from .verify_recovery import GIB, MIB
+from .test_recovery import exercise, paired
+from .verify_recovery import GIB, MIB, require
+
+
+def fake_site(oid):
+    return dict(boot_id="a"*8+"-aaaa-aaaa-aaaa-"+"a"*12, temp_limit_mc=85000, t0=100,
+                lock_file="/site/gpu.lock", stages=[], oid=oid, previous_sha256="a"*64,
+                lock_sha256="c"*64, artifacts=dict.fromkeys(guard.artifacts([]), "e"*64))
+
+
+def shell():
+    bash = os.getenv("HY4_TEST_BASH")
+    if not bash:
+        bash = Path(shutil.which("git")).parents[1]/"bin/bash.exe" if os.name == "nt" else "bash"
+    return bash, Path(__file__).with_name("recover_oak.sh").read_text(encoding="utf-8")
+
+
+def offline_start(case, command):
+    """PS mock transport: run real start, supervisor dispatch and E verdict without Oak."""
+    script, *args = shlex.split(command)
+    require(script == "control/recover_oak.sh" and args[0] == "start", "wrong recovery entry")
+    bash, source = shell()
+    mocks = r"""
+PWD=/mnt/z/aiproject/hy4-infra/wt/L25-recovery-hardening-and-gate
+oid=$2
+mountpoint() { [[ $2 == /mnt/z ]]; }
+git() { if [[ $1 == rev-parse ]]; then echo "$oid"; else [[ $1 == status ]]; fi; }
+mkdir() { :; }
+exec() { printf '%s\n' "$@"; }
+"""
+    result = subprocess.run([bash, "-s", "--", *args], input=mocks+source, text=True,
+                            capture_output=True, check=True, timeout=10)
+    launch = result.stdout.splitlines()
+    require(launch[0] == "systemd-run" and launch[-8:-4] == [args[3], "-B", "-m", "control.recovery_guard"]
+            and launch[-4:] == ["suite", args[1], args[4], args[5]]
+            and f"run=/mnt/z/aiproject/hy4-infra/wt/L25-recovery-hardening-and-gate/build/recovery/{args[2]}"
+            in launch, "wrong supervisor launch")
+    cases = {"w16-split": ("hit", "matched"), "w16-miss": ("main", "hit", "matched", "main"),
+             "w16-ok": ("main", "hit", "miss", "main")}[case]
+    real_phase = Suite.phase
+
+    def phase(suite, name, deadline):
+        if name == "A":
+            suite.target("post1")
+        elif name in ("E", "H"):
+            real_phase(suite, name, deadline)
+
+    def gpu(tag, cmd, env):
+        path = root/(tag+".jsonl")
+        if tag == "beam":
+            path.write_text("".join(f"LC control exact ctx={n} B={b} logits=845824 ids+confidence=7\n"
+                                    for n in (64, 2048) for b in (2, 4)), encoding="utf-8")
+        else:
+            require(cmd[:4] == [guard.TARGET, "model", "check8", "17"], "wrong target mode")
+            beam, swap = int(env["HY4_LC_BEAM"]), int(env["HY4_LC_LEAF_SWAP"])
+            require((beam, swap) == {"post1": (1, 0), "post2": (2, 0), "post4": (4, 0),
+                                     "swap": (2, 1)}[tag], "wrong beam/swap settings")
+            events = paired(beam=beam, swap=swap, cases=cases if swap else ["main"]*len(cases))
+            path.write_text("".join(json.dumps(e)+"\n" for e in events), encoding="utf-8")
+        return path
+
+    with tempfile.TemporaryDirectory(dir="build") as folder:
+        root = Path(folder)/args[2]
+        root.mkdir()
+        boot = root/"boot"
+        boot.write_text(fake_site(args[1])["boot_id"], encoding="ascii")
+        latch = root.parent/"NEEDS-REVIEW"
+        with (patch.dict(os.environ, run=str(root), MODEL="model"), patch.object(guard, "BOOT", boot),
+              patch.object(guard.signal, "signal"), patch.object(guard.signal, "SIGHUP", 1, create=True),
+              patch.object(guard, "now", return_value=100), patch.object(guard.time, "sleep"),
+              patch("control.recovery_suite.now", return_value=100), patch.object(Suite, "phase", phase),
+              patch.object(guard.Guard, "gpu", side_effect=gpu), patch.object(guard.Guard, "bundle"),
+              patch.object(guard.Guard, "sample"), patch.object(guard.Guard, "release") as release):
+            try:
+                guard.main(launch[-4:])
+            except ValueError as exc:
+                release.assert_called_once_with("H")
+                require(latch.exists() and not (root/"swap.metrics").exists(), "failure not latched")
+                print(exc)
+                raise SystemExit(1) from exc
+            release.assert_called_once_with("H")
+            stats = json.loads((root/"swap.metrics").read_text(encoding="utf-8"))
+            require(not latch.exists() and stats["eligible_misses"] == stats["hits"] == 1,
+                    "missing positive coverage")
 
 
 class GuardTests(unittest.TestCase):
@@ -24,9 +107,7 @@ class GuardTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(dir=".")
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        site = dict(boot_id="a"*8+"-aaaa-aaaa-aaaa-"+"a"*12, temp_limit_mc=85000, t0=100,
-                    lock_file="/site/gpu.lock", stages=[], oid="b"*40, previous_sha256="a"*64,
-                    lock_sha256="c"*64, artifacts=dict.fromkeys(guard.artifacts([]), "e"*64))
+        site = fake_site("b"*40)
         self.g = guard.Guard(site, self.root)
         self.site = site
         self.base = dict(boot=site["boot_id"], total=60*GIB, available=57*GIB, used=[60*MIB, 850*MIB],
@@ -186,10 +267,7 @@ class GuardTests(unittest.TestCase):
             self.assertEqual(proc.wait.call_args_list[1].kwargs["timeout"], 2)
 
     def test_shell_boundary(self):
-        source = Path(__file__).with_name("recover_oak.sh").read_text(encoding="utf-8")
-        bash = os.getenv("HY4_TEST_BASH")
-        if not bash:
-            bash = Path(shutil.which("git")).parents[1]/"bin/bash.exe" if os.name == "nt" else "bash"
+        bash, source = shell()
         subprocess.run([bash, "-n"], input=source.encode(), check=True, timeout=10)
         # Intercept only the platform edges. Both idle guards are mandatory.
         mocks = r"""

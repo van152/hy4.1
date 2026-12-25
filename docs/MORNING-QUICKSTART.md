@@ -33,6 +33,8 @@ pwsh -NoProfile -File control/recover_and_verify.ps1 -ExpectedOid $OID -Manifest
 | L22 | `-PrefixC2` | 两会话冷/热页复用、成对 tick、C=1 对照和 ACK |
 | L24 | `-MixedBit` | `HY4_COLD_FORMAT=mixedbit`、压缩字节及实际混位工作；不签 PPL |
 
+判定链：PowerShell → `recover_oak.sh start` → `control.recovery_guard suite` → `Suite.target` → `verify_recovery.check`。必须预置新版 target：逐轮 `appends` 记录实际主包和可选 sibling 的输入、独立 argmax、尾卡 BDF、位置和 epoch；旧版只有合并 `width` 的日志拒签。每个 `check8` 都须有一次完整 DFly 主包 8 行；7+1 只能作叶命中证据。E 窗 swap 另须一次可达命中和一次同 slot 主路首错、非 EOS、未中 sibling 的有效 miss；可分轮，不得借别的 case 或现场放宽。
+
 绝对窗（秒）：**G 0–120 / A 120–230 / B 230–330 / C 330–455 / D 455–580 / E 580–695 / F 695–840 / H 840–900**。无 build/fetch/push、借窗或重入锁。每次入锁前至少留 40 秒，等锁至多 5 秒，锁内至多 30 秒；F 只开临时 loopback。失败直接做紧急 H，保留 `build/recovery/<run-id>/` 下的清单、原生输出、锁、RAS、窗口和排空证据。遇到 `build/recovery/NEEDS-REVIEW`，**不得自动重试或删除锁**；由管理员查清进程树、AIO、两卡、温度/内核日志、RAM 及锁归还后人工处理。成功也等 T0+900 才给回执。默认不发布；仅另有批准才加 `-Publish`，验证完全成功后仅可非强推该实验 ref 并读回 OID。
 
 **3｜入站服务：同一发布件，仅 loopback。** GPU 锁与整树守卫由签收 supervisor 持有；不可用裸 Python 替代。以下为 **v3 CLI 合约**，只接受签收的 code profile 与 Vision backend：
