@@ -27,7 +27,7 @@ __global__ void pack_a(const BF* input, Pair* out, float* scales, const float* p
     } else {
         peak = reduce<true>(t < 7*groups/8 ? parts[t] : 0.f);
     }
-    float scale = fmaxf(peak/448.f,0x1p-126f);
+    float scale = fmaxf(peak,1.e-12f)/448.f;
     if (!offset) scales[g*8+m] = scale;
     Pair packed{};
     #pragma unroll

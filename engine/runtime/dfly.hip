@@ -1,6 +1,7 @@
 #include "dfly.hpp"
 #include "draft_mla.hpp"
 #include "draft_lc.hpp"
+#include <chrono>
 
 namespace hy4::runtime {
 namespace {
@@ -9,6 +10,12 @@ constexpr int mask = 120009, ff = 9216, dim = queries*width, rank = 128;
 const std::string prefix = "model.dfly_layers.";
 
 using Output = DraftResult;
+using Views = std::array<mla::History,shared_layers.size()>;
+
+__global__ void cast_hidden(const float* x, BF* y) {
+    int i = blockIdx.x*blockDim.x+threadIdx.x;
+    y[i] = bf(x[i]);
+}
 
 __global__ void normalize(const BF* x, const BF* gamma, BF* out, int n, int stride) {
     x += blockIdx.x*stride;
@@ -190,7 +197,7 @@ struct DFly::Impl {
         head = fp8(w,prefix+"lm_head",vocab,width);
     }
 
-    void decode(Quant q, const Decoder& l, LayerView history, int pos, Marker mark) {
+    void decode(Quant q, const Decoder& l, mla::History history, int pos, Marker mark) {
         auto s = q.stream;
         normalize<<<queries,256,0,s>>>(hidden.ptr,l.input,x.ptr,width,width);
         if (q.native && q.buf) {
@@ -217,12 +224,18 @@ struct DFly::Impl {
         if (mark) mark("FFN",s);
     }
 
-    void run(int anchor, const BF* target, const Cache& cache, hipStream_t s, int pos, Marker mark) {
+    void run(int anchor, const BF* target, const float* fp32, const Views& views,
+             hipStream_t s, int pos, Marker mark) {
         int current;
         HY4_HIP(hipGetDevice(&current));
-        if (anchor < 0 || anchor >= vocab || !target || current != device || cache.device() != device ||
-            cache.active() || pos < 0 || pos > 1048576-queries)
+        if (anchor < 0 || anchor >= vocab || (!target && !fp32) || current != device ||
+            pos < 0 || pos > 1048576-queries)
             throw std::invalid_argument("draft input");
+        if (fp32) {
+            // Reuse dead input space: fuse overwrites it only after hnorm.
+            cast_hidden<<<width/256,256,0,s>>>(fp32,hidden.ptr);
+            target = hidden.ptr;
+        }
         Quant q{s,act == Activations::dynamic_fp8 ? qdq_buf.ptr : nullptr,device == 0,scratch.partial.ptr};
         HY4_HIP(hipMemsetAsync(output.ptr,0,sizeof(Output),s));
         normalize<<<1,256,0,s>>>(embed+anchor*width,enorm,x.ptr,width,width);
@@ -231,7 +244,7 @@ struct DFly::Impl {
         fuse<<<dim/256,256,0,s>>>(anchor,embed,a.ptr,gate[0],gate[1],gate[2],hidden.ptr);
         if (mark) mark("fusion",s);
         for (int i = 0; i < 5; ++i)
-            decode(q,layers[i],cache.view(shared_layers[i]),pos,mark);
+            decode(q,layers[i],views[i],pos,mark);
         normalize<<<queries,256,0,s>>>(hidden.ptr,final_norm,hidden.ptr,width,width);
         q.draft(head,hidden.ptr,logits.ptr,true);
         if (mark) mark("head",s);
@@ -288,8 +301,29 @@ Proposal DFly::propose(int anchor, const BF* target, const Cache& cache, hipStre
 }
 const DraftResult* DFly::enqueue(int anchor, const BF* target, const Cache& cache,
                                  hipStream_t s, int pos, Marker mark) {
-    impl_->run(anchor,target,cache,s,pos == -1 ? cache.size() : pos,mark);
+    if (cache.device() != impl_->device || cache.active())
+        throw std::invalid_argument("draft cache");
+    Views views;
+    for (size_t i = 0; i < views.size(); ++i) {
+        auto v = cache.view(shared_layers[i]);
+        views[i] = {v.kv,nullptr,v.selected,v.end};
+    }
+    impl_->run(anchor,target,nullptr,views,s,pos == -1 ? cache.size() : pos,mark);
     return impl_->output.ptr;
+}
+Proposal DFly::propose(int anchor, const TargetPrefix& p, hipStream_t s, double* readback_us) {
+    if (impl_->device != 0) throw std::invalid_argument("target is on GPU0");
+    p.validate();
+    Views views;
+    for (size_t i = 0; i < views.size(); ++i)
+        views[i] = {nullptr,p.kv[i],p.selected[i],p.length};
+    impl_->run(anchor,nullptr,p.hidden,views,s,p.length,nullptr);
+    using Clock = std::chrono::steady_clock;
+    auto start = Clock::now();
+    auto result = collect(s);
+    if (readback_us)
+        *readback_us = std::chrono::duration<double,std::micro>(Clock::now()-start).count();
+    return result;
 }
 Proposal DFly::collect(hipStream_t s) {
     return impl_->collect(s);

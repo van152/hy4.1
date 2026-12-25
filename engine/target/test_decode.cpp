@@ -1,0 +1,187 @@
+// c++ -std=c++17 -O2 -Wall -Wextra test_decode.cpp -o build/test_decode
+#include "../server/worker.hpp"
+#include <iostream>
+
+using namespace hy4;
+using namespace hy4::target;
+
+namespace {
+void check(bool ok, const char* msg) {
+    if (!ok) throw std::runtime_error(msg);
+}
+
+struct Fake {
+    std::vector<int> ids;
+    int k = 0;
+    int dropped = 0, extra_jobs = 200;
+    bool chat = false;
+    std::vector<float> hidden = std::vector<float>(max_batch*runtime::width*2);
+    float taps[runtime::layers]{};
+    int selected[runtime::layers]{};
+
+    int length() const { return int(ids.size()); }
+    void rewind(int n) {
+        check(n >= 0 && n <= length(),"invalid rewind");
+        dropped += length()-n;
+        k = std::max(0,k-(length()-n));
+        ids.resize(n);
+    }
+    Capture capture() {
+        Capture c{hidden.data(),hidden.data()+runtime::width*max_batch,{},length(),k};
+        for (int l = 0; l < runtime::layers; ++l) {
+            c.kv[l] = taps+l;
+            if (length() > runtime::topk) c.selected[l] = selected+l;
+        }
+        return c;
+    }
+    static int next(int id) { return id == 15 ? 1 : id+1; }
+    static int greeting(int id) {
+        // Hy generation prefix -> close thinking if needed -> Hello, world!
+        switch (id) {
+            case 120029: return 120030;
+            case 120030: return 12433;
+            case 12433: return 11;
+            case 11: return 3048;
+            case 3048: return 0;
+            default: return eos;
+        }
+    }
+    std::vector<float> append(std::vector<int> block, void*, int, StepStats* stats) {
+        k = int(block.size());
+        check(k > 0 && k <= max_batch,"bad width");
+        std::vector<float> rows(k*runtime::vocab);
+        for (int i = 0; i < k; ++i) {
+            ids.push_back(block[i]);
+            int id = chat ? greeting(block[i]) : next(block[i]);
+            rows[i*runtime::vocab+id] = 1;
+        }
+        stats->cold_jobs = 300+extra_jobs*(k-1);
+        return rows;
+    }
+};
+
+void run() {
+    Fake f;
+    int calls = 0;
+    bool wrong = true;
+    Draft draft = [&](int anchor, const runtime::TargetPrefix& p, double*) {
+        ++calls;
+        auto c = f.capture();
+        check(p.length == f.length() && p.hidden == c.hidden+(c.k-1)*runtime::width,
+              "must feed last committed POST-norm row");
+        check(anchor == Fake::next(f.ids.back()),"stale anchor");
+        constexpr int layers[] = {25,29,33,37,41};
+        for (int i = 0; i < 5; ++i)
+            check(p.kv[i] == f.taps+layers[i] && p.selected[i] == c.selected[layers[i]],"bad tap");
+        runtime::Proposal d{};
+        for (int i = 0; i < 7; ++i) {
+            d.ids[i] = anchor = Fake::next(anchor);
+            d.confidence[i] = 1;
+        }
+        if (wrong) d.ids[calls%3] = 99;
+        return d;
+    };
+    std::vector<int> prompt(2047,23);
+    auto reference = drive(f,prompt,19,{},{});
+    f.rewind(0);
+    f.dropped = 0;
+    Options full;
+    full.adaptive = false;
+    auto g = drive(f,prompt,19,draft,full);
+    check(g.tokens == reference.tokens,"serial equivalence after rejection");
+    check(f.dropped > 0,"must reject a speculative tail");
+    check(calls >= 2,"must draft on both sides of the sparse boundary");
+    check(f.length() == 2065 && f.ids.back() == g.tokens[17],"bonus must lag");
+    auto c = f.capture();
+    check(prefix(c,true).hidden == c.collapsed+(c.k-1)*runtime::width,"A/B switch");
+    c.selected[33] = nullptr;
+    try { prefix(c); throw std::runtime_error("accepted missing sparse tap"); }
+    catch (const std::invalid_argument&) {}
+    f.rewind(0);
+    prompt.clear();
+    for (int i = 0; i < 37; ++i) prompt.push_back(i%15+1);
+    calls = 0;
+    auto suffix = drive(f,prompt,7,draft,{});
+    check(!calls && suffix.rounds.at(0).shared == 7 && suffix.tokens.back() == 14,"suffix bypass");
+    f.rewind(0);
+    auto end = drive(f,{eos-1},8,draft,{});
+    check(end.tokens == std::vector<int>{eos} && end.rounds.empty(),"prefill EOS");
+    f.rewind(0);
+    wrong = false;
+    auto greedy = drive(f,{1},10,draft,full);
+    check(greedy.rounds.front().committed == 8 && greedy.rounds.back().committed == 1,"K8 and cap");
+    f.rewind(0);
+    auto stop = drive(f,{eos-3},8,draft,full);
+    check(stop.tokens == std::vector<int>({eos-2,eos-1,eos}) && f.ids.back() == eos-1,
+          "verifier EOS must stop and remain outside the cache");
+
+    // Hold the proposal fixed; vary only previously observed host panels or
+    // w_conf. A two-row cap isolates the marginal cost of the first slot.
+    auto adaptive_width = [&](int extra, float confidence) {
+        f.rewind(0);
+        f.extra_jobs = extra;
+        std::vector<int> ids;
+        for (int i = 25; i <= 48; ++i) ids.push_back(i);
+        auto out = drive(f,ids,3,[&](int a, const runtime::TargetPrefix& p, double* t) {
+            auto d = draft(a,p,t);
+            d.confidence[0] = confidence;
+            return d;
+        },{});
+        check(out.tokens == std::vector<int>({49,50,51}) && out.rounds[0].drafted,
+              "adaptive output or missing confidence");
+        return out.rounds[0].predictions.size();
+    };
+    check(adaptive_width(200,.68f) == 2 && adaptive_width(650,.68f) == 1 &&
+          adaptive_width(200,.1f) == 1 && adaptive_width(650,.95f) == 2,
+          "width must respond to confidence and cold bytes");
+    f.extra_jobs = 200;
+    f.rewind(0);
+    Options audit;
+    audit.audit = true;
+    auto compare = drive(f,{1},4,[&](int, const runtime::TargetPrefix& p, double*) {
+        runtime::Proposal d{};
+        d.ids[0] = p.hidden == f.capture().hidden ? 1 : 2;
+        return d;
+    },audit);
+    check(compare.rounds.size() == 3 && compare.rounds.back().draft.ids[0] == 1 &&
+          compare.rounds.back().pre_norm.ids[0] == 2,"paired audit");
+    f.rewind(0);
+    std::istringstream in("2 0 1 2\ngo\ngo\n1 1 1 2 3 4\ngo\n1 1 1 2 3 4\ngo\n"
+                          "1 1 1 2 9\ncancel\n1 1 1 2 9\ngo\n"
+                          "1 0 1 2 3 4 5 6 7 8 9\ncancel\n");
+    std::ostringstream out;
+    server::serve(f,128,[&](const auto& p, int n, const Options& o) {
+        return drive(f,p,n,draft,o);
+    },in,out);
+    check(out.str() == "ready 128\nbegin 0\nblock 3\nblock 4\ndone 3\n"
+                       "begin 3\nblock 5\ndone 4\nbegin 3\nblock 5\ndone 4\n"
+                       "begin 2\nblock 10\ndone 0\nbegin 0\nblock 10\ndone 3\n"
+                       "begin 0\nblock\ndone 0\n" && !f.length(),"worker prefix or cancel");
+}
+} // namespace
+
+int main(int argc, char** argv) try {
+    if (argc == 4 && std::string(argv[2]) == "serve") {
+        Fake f;
+        f.chat = true;
+        int cap = std::stoi(argv[3]);
+        std::cout << "{\"capacity\":" << cap << "}" << std::endl;
+        Draft draft = [](int anchor, const runtime::TargetPrefix&, double*) {
+            runtime::Proposal d{};
+            for (int i = 0; i < 7; ++i) {
+                d.ids[i] = anchor = Fake::greeting(anchor);
+                d.confidence[i] = 1;
+            }
+            return d;
+        };
+        server::serve(f,cap,[&](const auto& p, int n, const Options& o) {
+            return drive(f,p,n,draft,o);
+        },std::cin,std::cout);
+        return 0;
+    }
+    run();
+    std::cout << "greedy, prefix, audit, rollback, worker PASS\n";
+} catch (const std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+}

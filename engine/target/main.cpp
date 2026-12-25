@@ -1,5 +1,6 @@
 #include "runtime.hpp"
 #include "spec.hpp"
+#include "../server/worker.hpp"
 #include <atomic>
 #include <cstdlib>
 #include <cmath>
@@ -206,7 +207,9 @@ void report(const Generation& g, const string& mode) {
         if (mode == "serial") continue;
         cout << R"({"pos":)" << r.position << R"(,"anchor":)" << r.anchor
              << R"(,"width":)" << r.predictions.size() << R"(,"commit":)" << r.committed
-             << R"(,"pressure":)" << r.pressure << R"(,"draft_us":)" << r.draft_us
+             << R"(,"suffix_order":)" << r.suffix_order << R"(,"shared":)" << r.shared
+             << R"(,"agreement":)" << r.agreement << R"(,"price":)" << r.price
+             << R"(,"forecast_bytes":)" << r.forecast_bytes << R"(,"draft_us":)" << r.draft_us
              << R"(,"draft_readback_us":)" << r.readback_us
              << R"(,"verify_us":)" << r.verify_us << R"(,"round_us":)" << r.wall_us
              << R"(,"cold_bytes":)" << r.stats.cold_jobs*sizeof(Expert)
@@ -214,6 +217,10 @@ void report(const Generation& g, const string& mode) {
              << R"(,"waits":)" << r.stats.waits << R"(,"sync_us":)" << r.stats.wait_us
              << R"(,"aio_us":)" << r.stats.aio_wait_us << R"(,"target":)";
         Measurement::print(r.predictions);
+        if (r.audited) {
+            cout << R"(,"pre_norm":)";
+            Measurement::print(vector<int>(std::begin(r.pre_norm.ids),std::end(r.pre_norm.ids)));
+        }
         if (r.drafted) {
             cout << R"(,"draft":)";
             Measurement::print(vector<int>(std::begin(r.draft.ids),std::end(r.draft.ids)));
@@ -247,9 +254,10 @@ int main(int argc, char** argv) try {
     using namespace hy4;
     using namespace hy4::target;
     cout << std::unitbuf << std::setprecision(12);
-    if (argc < 4) throw std::invalid_argument("target MODEL parity DIR | bench BLOCKS | speed BLOCKS | {decode|spec|check|check8} N ID...");
+    if (argc < 4) throw std::invalid_argument("target MODEL parity DIR | bench BLOCKS | speed BLOCKS | serve CAP | {decode|spec|check|check8|audit} N ID...");
     string mode = argv[2];
-    bool speculative = mode == "spec" || mode == "check" || mode == "check8";
+    bool worker = mode == "serve";
+    bool speculative = worker || mode == "spec" || mode == "check" || mode == "check8" || mode == "audit";
     Trace trace;
     int count = 1;
     vector<int> prompt{802,8778,299,12749,341};
@@ -264,7 +272,10 @@ int main(int argc, char** argv) try {
     } else if ((mode == "bench" || mode == "speed") && argc == 4) {
         count = number(argv[3]);
         if (count < 1 || count > 8) throw std::invalid_argument("expected 1..8 blocks");
-    } else if ((mode == "decode" || speculative) && argc >= 5) {
+    } else if (worker && argc == 4) {
+        count = number(argv[3]);
+        if (count < 2 || count > 4096) throw std::invalid_argument("expected capacity 2..4096");
+    } else if (!worker && (mode == "decode" || speculative) && argc >= 5) {
         count = number(argv[3]);
         prompt.clear();
         for (int i = 4; i < argc; ++i) {
@@ -276,7 +287,7 @@ int main(int argc, char** argv) try {
         if (count <= 0 || count > 4096 || prompt.size()+count > 4096)
             throw std::invalid_argument("invalid decode length");
     } else throw std::invalid_argument("bad target arguments");
-    int cap = std::max(512,int(prompt.size())+count);
+    int cap = worker ? count : std::max(512,int(prompt.size())+count);
     LoadAffinity affinity;
     Catalog catalog(argv[1]);
     Monitor monitor;
@@ -307,13 +318,29 @@ int main(int argc, char** argv) try {
         HY4_HIP(hipSetDevice(0));
         hy4::runtime::Weights w(catalog,&model);
         hy4::runtime::DFly draft(w);
+        if (worker) {
+            hy4::server::serve(target,cap,[&](const vector<int>& ids, int n, const Options& opt) {
+                return generate(target,ids,n,&draft,opt);
+            },std::cin,cout);
+            return 0;
+        }
+        Options opt;
+        opt.adaptive = mode != "check8";
+        opt.audit = mode == "audit";
+        if (const char* input = std::getenv("HY4_PRE_NORM")) opt.pre_norm = string(input) == "1";
+        if (opt.audit) {
+            report(generate(target,prompt,count,&draft,opt),"audit");
+            monitor.report();
+            return 0;
+        }
+        cout << R"({"fusion":")" << (opt.pre_norm ? "pre" : "post") << "\"}\n";
         Generation reference{};
         if (mode != "spec") {
             reference = generate(target,prompt,count);
             report(reference,"serial");
             target.rewind(0);
         }
-        auto result = generate(target,prompt,count,&draft,mode != "check8");
+        auto result = generate(target,prompt,count,&draft,opt);
         report(result,mode == "check8" ? "full" : "adaptive");
         if (mode != "spec") {
             if (reference.tokens != result.tokens)

@@ -58,8 +58,8 @@ __global__ void peaks(const BF* input, float* parts) {
 __global__ void quantize(const BF* input, float* out, const float* parts, int count) {
     int i = blockIdx.x*blockDim.x+threadIdx.x;
     float x = fp(input[i]);
-    float scale = fmaxf(reduce<true>(threadIdx.x < unsigned(count) ? parts[threadIdx.x] : 0.f)
-                        /448.f,0x1p-126f);
+    float scale = fmaxf(reduce<true>(threadIdx.x < unsigned(count) ? parts[threadIdx.x] : 0.f),
+                        1.e-12f)/448.f;
     out[i] = code_fn(x,scale)*scale;
 }
 
@@ -184,7 +184,7 @@ __device__ inline H2 unpack_pair(unsigned w) {
 __global__ void half_input(const BF* x, _Float16* out, float* scales) {
     int i = blockIdx.x*128+threadIdx.x;
     float v = fp(x[i]);
-    float s = fmaxf(reduce<true>(fabsf(v))/448.f,0x1p-126f);
+    float s = fmaxf(reduce<true>(fabsf(v)),1.e-12f)/448.f;
     if (!threadIdx.x) scales[blockIdx.x] = s*256.f;
     out[i] = code_fn(v,s);
 }

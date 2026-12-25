@@ -31,7 +31,7 @@ __device__ void pack_token(const BF* x, _Float16* q, float* scale) {
         a[j] = fp(x[j*Threads+threadIdx.x]);
         peak = fmaxf(peak,fabsf(a[j]));
     }
-    float s = fmaxf(reduce<true>(peak)/448.f,0x1p-126f);
+    float s = fmaxf(reduce<true>(peak),1.e-12f)/448.f;
     if (!threadIdx.x) scale[0] = s;
     #pragma unroll
     for (int j = 0; j < K/Threads; ++j) {
@@ -87,9 +87,10 @@ __global__ void lc_down(Linear down, const H8* x, const float* scale, BF* low,
                         const BF* scales, int slot) {
     int i = threadIdx.x;
     float s = 0;
+    static_assert(width % (8*128) == 0);
     #pragma unroll
-    for (int j = i; j < width/8; j += 128)
-        s += dot_group<width>(down,blockIdx.x,j,x[j]);
+    for (int j = 0; j < width/8; j += 128)
+        s += dot_group<width>(down,blockIdx.x,i+j,x[i+j]);
     s = round_bf(reduce(s)*scale[0]);
     if (!i) low[blockIdx.x] = bf(s*fp(scales[slot]));
 }

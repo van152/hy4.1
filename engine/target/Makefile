@@ -8,8 +8,14 @@ CPU := $(FLAGS) -mavx2 -mfma -fopenmp -D__HIP_PLATFORM_AMD__ -isystem $(ROCM)/in
 kernels := $(addprefix ../kernels/build/,fp8.o ihc.o indexer.o mla.o moe.o moe_avx2.o)
 objects := build/target.o build/spec.o build/routing.o build/memory.o build/ops.o
 
-.PHONY: all deps
+.PHONY: all deps cpu-check
 all: build/target
+
+cpu-check: build/test_decode
+	./build/test_decode
+
+build/test_decode: test_decode.cpp decode.hpp state.hpp ../server/worker.hpp ../runtime/proposal.hpp ../runtime/hybrid.hpp ../runtime/cache.hpp ../kernels/moe.hpp | build
+	$(CXX) $(FLAGS) -MMD -MP $< -o $@
 
 # Delegate dependency checks to the component builds.
 deps:
