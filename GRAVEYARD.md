@@ -50,3 +50,8 @@ Record disproven hypotheses and dead ends here with exact measurements so nobody
 
 - Bounded memory does not imply acceptable latency. The full 2048² run exceeded 900 s on four threads. A separate real block 0 took 90.69 s tiled vs 81.68 s with CPU Flash (max absolute difference 5.72e−6). This one-block comparison does not justify changing the reference path. The 4,160-row projector/scatter check used block 0, not the full 27 layers.
 - Do not rebaseline oak's gold on Windows. The 64×96 fixture matched the local unmodified L0 at all five stages (max error 0), but only the patches matched the archived hashes; the first mismatch was `vision_embed`. See the [L11 ledger](control/ledger/L11-vit-and-bench-suite.json).
+
+## L14-hip-vit-sub200ms · c959fec · Offline
+
+- Streaming bounds memory, not arithmetic. The 2048² address audit counts 47.187 TFLOP (dense products + SDPA alone). 200 ms would require 235.93 TFLOP/s sustained. Even at [48.7 TFLOP/s FP32](docs/research/R1-wave4-prefill-and-hipgraph.md#L25) the RX 9070 XT needs at least 969 ms for this algorithm, ignoring transfers, norm and softmax. These are lower bounds, not benchmarks.
+- Exact same-host Torch replay validates packing and scheduling, not device reductions. Even flattening channels-last before projector GELU changed low bits on CPU. A CPU simulation of HIP workgroups differed from L11 by 2.32e-5 max abs on 64×96 features. Keep [GPU acceptance](control/ledger/L14-hip-vit-sub200ms.json) separate.

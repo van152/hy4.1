@@ -1,0 +1,176 @@
+{
+  "lane": "L14-hip-vit-sub200ms",
+  "branch": "exp/L14-hip-vit-sub200ms",
+  "code_commit": "c959fec60c4cff947f4483473451bd50dad9c33e",
+  "status": "Offline host replay and dual-arch device IR verified. No oak execution; sub-200 ms not achieved.",
+  "checkpoint": {
+    "model": "tencent/Hy4.1-flash-INT4",
+    "revision": "511b3709fccd1889fbc2f5abb8b957fbdbaf1872",
+    "scope": "Pinned metadata + contiguous repack of vit.* BF16 byte ranges from 14 shards, not a full text checkpoint",
+    "tensors": 441,
+    "payload_bytes": 933258720
+  },
+  "host": {
+    "platform": "Windows 11 x64",
+    "python": "3.14.10",
+    "torch": "2.16.0+cpu",
+    "threads": 4,
+    "excluded_logical_cpus": [
+      9,
+      11,
+      21,
+      23
+    ],
+    "affinity_canary": "passed"
+  },
+  "compile": {
+    "toolchain": "Clang 19.1.7, ROCm 7.2 HIP headers, Zig 0.14.1 libc++/Linux sysroot; -std=c++17 -O3 -Wall -Wextra -Werror",
+    "x86_64_linux_objects": [
+      "vit_hip",
+      "ops",
+      "target",
+      "main",
+      "memory",
+      "spec",
+      "routing"
+    ],
+    "amdgcn_amdhsa_llvm_ir": {
+      "gfx1201": "wave32",
+      "gfx906:sramecc+:xnack-": "wave64"
+    },
+    "kernels_per_arch": {
+      "vit_hip": 7,
+      "ops": 8
+    },
+    "scope": "HIP host objects and device -cc1 -emit-llvm frontend only, no device libraries, final ISA or ROCm 10.2 link"
+  },
+  "host_replay": {
+    "scope": "Production C++ bank packing, offsets, operator schedule, 2x2 gather and newline insertion; CPU Torch primitive callbacks, NOT device math. Same-host L11 FP32 linspace fixtures.",
+    "stages": [
+      "vision_patches",
+      "vision_embed",
+      "V0.streams",
+      "V26.streams",
+      "image_features"
+    ],
+    "64x96": {
+      "shape": [
+        8,
+        3072
+      ],
+      "max_abs": 0,
+      "max_row_rel_l2": 0,
+      "sha256": "36334517d704c280ef54c60cd2d82450bb83c83fba200666ec1aba14cc8e7c09"
+    },
+    "256x288": {
+      "shape": [
+        80,
+        3072
+      ],
+      "max_abs": 0,
+      "max_row_rel_l2": 0,
+      "sha256": "a61b6a084ce4709fd7b7d0adc44cd925b45c7c50ba27f8c546f6ef1da00abe1e"
+    }
+  },
+  "kernel_simulation": {
+    "scope": "Temporary Windows CPU fiber simulation of HIP kernel bodies with lockstep barriers, subwave shuffles and FP32 fmaf. Not AMD execution or bit-exact.",
+    "metric": "[max_abs, max_row_rel_l2] in host_replay stage order",
+    "64x96": [
+      [
+        0,
+        0
+      ],
+      [
+        0.00000512599945,
+        5.92043133e-7
+      ],
+      [
+        0.0000305175781,
+        0.00000186305096
+      ],
+      [
+        0.00203704834,
+        0.0000327793384
+      ],
+      [
+        0.0000232458115,
+        0.0000229845306
+      ]
+    ],
+    "256x288": "Stopped at diagnostic time budget, no simulation result; host schedule replay completed separately."
+  },
+  "audit_2048": {
+    "scope": "Production schedule with bounds and FLOP callbacks, not numerical inference",
+    "grid": [
+      128,
+      128
+    ],
+    "layers": 27,
+    "sdpa_calls": 216,
+    "patches": 16384,
+    "projected": 4096,
+    "newlines": 64,
+    "features": [
+      4160,
+      3072
+    ],
+    "language_boundary_tokens": 2,
+    "physical_slots": 4162,
+    "valid_height_envelopes": 4096,
+    "arena_bytes": 344145920,
+    "limit_bytes": 367001600,
+    "parts_bytes": {
+      "banks": [
+        42478848,
+        30479104
+      ],
+      "x_k_v": 226492416,
+      "tiles": 44695552
+    },
+    "lifetime": "One invocation-scoped hipMalloc, reused for projector. Two pinned host banks. No resident ViT weights or arena by construction; context/driver memory not measured."
+  },
+  "performance": {
+    "linear_and_sdpa_flops": 47186523979776,
+    "required_tflops_at_200ms": 235.933,
+    "fp32_arithmetic_floor_ms": {
+      "gfx1201": 968.9,
+      "gfx906": 3413.4
+    },
+    "basis": "FMA=2; 48.7 and 13.824 TFLOP/s optimistic vector peaks (docs/research/R1-wave4-prefill-and-hipgraph.md:25). Excludes softmax, norms, IO, transfers, launch and tiling overhead. Not measured."
+  },
+  "server": {
+    "scope": "Loopback HTTP, actual template/tokenizer and C++ CPU fixture, not full model generation",
+    "accepted": "One user inline PNG/JPEG data image_url, <=1 MiB JSON; cold prefix, no image drafting, per-layer cancellation",
+    "vision_capacity": 4608,
+    "admission": "Before placement reserve 350 MiB on selected GPU, omit vit.*, allow 640 MiB runtime overhead. May reduce initial expert count vs text-only. Check physical and HIP free before lease; no runtime migration.",
+    "png_2048_preprocess": {
+      "prompt_tokens": 4184,
+      "visual_pads": 4160,
+      "patch_bytes": 50331648,
+      "completion_reserve": 128,
+      "capacity_4096": "rejected",
+      "capacity_4608": "accepted"
+    }
+  },
+  "tests": {
+    "native": "Zig C++17 test_decode PASS (positions, worker, rollback)",
+    "server": 17,
+    "vision_wire_and_suite": 28,
+    "vision_wire_note": "24 passed plus 4 real-tokenizer cases rerun with HY4_MODEL set",
+    "native_vision_host": 5,
+    "other": "Bash syntax and invalid device/mode rejection, PNG 2048 and JPEG 64x96 preprocessing; cancellation, admission failure, cold red/blue and subsequent text turn"
+  },
+  "hardware": {
+    "ssh": "oak-direct:22 timeout",
+    "gpu_runs": 0,
+    "parity": null,
+    "peak_vram": null,
+    "idle_vram": null,
+    "latency_ms": null,
+    "full_model_answer": null
+  },
+  "reproduce": {
+    "offline": "make -C engine/vision replay && HY4_VIT=$MODEL HY4_VIT_REPLAY=engine/vision/build/libvit_replay.so python -m bench.affinity --check -- python -m unittest -v engine.vision.test_hip",
+    "oak": "bash engine/vision/run.sh 0 small | rect | full | serve (choose one mode; repeat with device 1). Preflight, locked recheck and 30s timeout. HY4_VIT_EXACT=1 requires bitwise parity; otherwise max_abs <= 1e-2 and max row relative L2 <= 2e-4."
+  }
+}
