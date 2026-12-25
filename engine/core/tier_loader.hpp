@@ -1,0 +1,150 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace hy4 {
+
+constexpr size_t KiB = 1024, MiB = KiB * KiB, GiB = KiB * MiB;
+constexpr size_t page = 4096;
+constexpr size_t experts = 512, heads = 16, row_bytes = 96 * 2;
+constexpr int host = -1;
+
+class Shard {
+public:
+    explicit Shard(std::string path);
+    ~Shard();
+    Shard(const Shard&) = delete;
+    Shard& operator=(const Shard&) = delete;
+    const std::string path;
+    int fd() const { return fd_; }
+    size_t size() const { return size_; }
+
+    // Borrowed result inside 4 KiB-aligned scratch; allow one extra page
+    // for a nonaligned payload offset, and round capacity up to a page.
+    const std::byte* read(size_t offset, size_t bytes, void* scratch, size_t capacity) const;
+
+private:
+    int fd_;
+    size_t size_;
+};
+
+enum class DType { BF16, F32, F8_E4M3, I32, I64 };
+enum class Encoding { plain, int4_group128, fp8_block128 };
+enum class Kind { hot, expert, engram };
+
+struct Tensor {
+    std::shared_ptr<const Shard> file;
+    size_t offset, bytes;
+    DType dtype;
+    std::vector<size_t> shape;  // exact on-disk axes; no implicit transpose
+    Kind kind = Kind::hot;
+    Encoding encoding = Encoding::plain;
+    std::string scale;          // paired BF16 tensor for compressed weights
+};
+
+struct Table {
+    std::string name;
+    std::array<size_t, heads + 1> starts;  // concatenated heads, final entry = row count
+};
+
+// Specific to the Hy4.1 Flash mixed-precision checkpoint. No payload mmap.
+class Catalog {
+public:
+    explicit Catalog(const std::string& directory);
+    const auto& tensors() const { return tensors_; }
+    const auto& tables() const { return tables_; }  // zero-based checkpoint layer
+    const Tensor& at(const std::string& name) const { return tensors_.at(name); }
+
+private:
+    std::map<std::string, Tensor> tensors_;
+    std::map<int, Table> tables_;
+};
+
+struct Lookup {
+    int layer;
+    size_t head;
+    size_t row;  // head-local, already hashed/modulo vocabulary
+};
+using Row = std::array<std::byte, row_bytes>;
+
+class EngramReader {
+public:
+    explicit EngramReader(const Catalog&);
+    ~EngramReader();
+    // Linux direct AIO; one reader per concurrent caller. Output in request order.
+    static constexpr size_t max_batch = 64;
+    void gather(const Lookup* requests, Row* output, size_t count);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+struct View {
+    const std::byte* data;
+    size_t bytes;
+    int device;  // host (-1), HIP 0 or HIP 1
+};
+
+struct Weight {
+    Encoding encoding;
+    View values;
+    View scales;  // empty for plain
+};
+
+struct Budget {
+    std::array<size_t, 2> gpu_reserve{768 * MiB, 768 * MiB};
+    size_t host_reserve = 2 * GiB;
+    unsigned readers = 8;
+};
+
+struct Placement {
+    std::array<size_t, 2> gpu_bytes{};   // payload, excluding alignment
+    std::array<size_t, 2> gpu_experts{}; // per layer; GPU0 prefix, then GPU1
+    size_t host_bytes = 0;
+    size_t ssd_bytes = 0;
+};
+
+// Uses live HIP free memory and Linux MemAvailable, fails closed on pressure.
+// Construction materializes every resident byte or throws and releases all arenas.
+class Model {
+public:
+    explicit Model(const Catalog&, Budget = {});
+    ~Model();
+    const Placement& placement() const;
+    // Raw, non-owning view. For experts, supply an ID; no concatenation or
+    // requantization. Embedding rows are only accessible via EngramReader.
+    View view(const std::string& name, int expert_id = -1) const;
+    Weight weight(const std::string& name, int expert_id = -1) const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// Reusable portable pinned staging. For host views, upload() bounces in
+// bounded chunks. Device views already on the target need no upload.
+class Pinned {
+public:
+    explicit Pinned(size_t capacity);
+    ~Pinned();
+    Pinned(const Pinned&) = delete;
+    Pinned& operator=(const Pinned&) = delete;
+    std::byte* data() const { return ptr_; }
+    size_t size() const { return size_; }
+    void upload(View cpu, int device, void* dst) const;
+
+private:
+    std::byte* ptr_;
+    size_t size_;
+};
+
+size_t available_ram();
+
+}  // namespace hy4
