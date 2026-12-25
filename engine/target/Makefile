@@ -5,7 +5,7 @@ export CCACHE_DIR ?= /mnt/z/aiproject/hy4-infra/cache/ccache
 ARCH := --offload-arch=gfx1201 --offload-arch=gfx906:sramecc+:xnack-
 FLAGS := -O3 -std=c++17 -Wall -Wextra
 CPU := $(FLAGS) -mavx2 -mfma -fopenmp -D__HIP_PLATFORM_AMD__ -isystem $(ROCM)/include -MMD -MP
-kernels := $(addprefix ../kernels/build/,fp8.o ihc.o indexer.o mla.o moe.o moe_avx2.o)
+kernels := $(addprefix ../kernels/build/,fp8.o ihc.o indexer.o mla.o moe.o moe_avx2.o cold_mixedbit.o)
 objects := build/target.o build/spec.o build/routing.o build/memory.o build/ops.o build/prefill.o build/dispatch.o
 
 .PHONY: all deps cpu-check

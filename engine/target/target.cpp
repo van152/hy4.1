@@ -1,4 +1,5 @@
 #include "../prefill/engine.hpp"
+#include "../kernels/cold_mixedbit.hpp"
 #include <cmath>
 
 namespace hy4::target {
@@ -365,6 +366,10 @@ void Target::enable_graphs(bool enabled) {
 int Target::length() const { return int(impl_->history.size()); }
 
 int Target::chunk_size() const { return impl_->chunk; }
+size_t Target::cold_panel_bytes() const {
+    return impl_->front.w.m.placement().cold_format == ColdFormat::mixedbit
+        ? cold::example_bytes : sizeof(Expert);
+}
 void Target::set_image(Image image) {
     DeviceGuard guard;
     HY4_HIP(hipSetDevice(0));

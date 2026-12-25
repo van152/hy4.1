@@ -11,6 +11,7 @@
 #include <vector>
 
 namespace hy4 {
+namespace cold { struct Panel; }
 
 constexpr size_t KiB = 1024, MiB = KiB * KiB, GiB = KiB * MiB;
 constexpr size_t page = 4096;
@@ -26,6 +27,7 @@ public:
     Shard& operator=(const Shard&) = delete;
     const std::string path;
     int fd() const { return fd_; }
+    std::array<uint64_t,4> identity() const; // open descriptor, local cache invalidation
     size_t size() const { return size_; }
 
     // Borrowed result inside 4 KiB-aligned scratch; allow one extra page
@@ -111,6 +113,7 @@ struct Weight {
 };
 
 enum class Topology { A0, B25 };
+enum class ColdFormat { w4, mixedbit };
 constexpr int split_layer = 25;
 constexpr int layer_device(Topology t, int layer) {
     return t == Topology::B25 && layer >= split_layer ? 1 : 0;
@@ -151,6 +154,8 @@ struct Budget {
     unsigned ring_slots = 16;
     unsigned scatter_workers = 2;
     size_t extra_host_bytes = 0;  // non-overlapping runtime allocations to reserve
+    ColdFormat cold_format = ColdFormat::w4;
+    std::string cold_cache; // required only when materializing mixedbit
 };
 
 struct LoadStats {
@@ -170,6 +175,7 @@ struct Placement {
     Topology topology = Topology::A0;
     size_t host_arena = 0, staging = 0, host_charge = 0; // charge includes reserve
     LoadStats load;
+    ColdFormat cold_format = ColdFormat::w4;
 };
 
 // Dry run; Model repeats this check immediately before allocation.
@@ -182,8 +188,10 @@ public:
     explicit Model(const Catalog&, Budget = {});
     ~Model();
     const Placement& placement() const;
-    // Raw, non-owning view. For experts, supply an ID; no concatenation or
-    // requantization. Embedding rows are only accessible via EngramReader.
+    // Borrowed HYCB panel, only for loaded mixedbit RAM IDs. Raw access to
+    // those IDs is forbidden. GPU views always retain checkpoint layout.
+    cold::Panel cold_panel(int layer, int id) const;
+    // Raw, non-owning view. Embedding rows are only accessible via EngramReader.
     View view(const std::string& name, int expert_id = -1) const;
     Weight weight(const std::string& name, int expert_id = -1) const;
 

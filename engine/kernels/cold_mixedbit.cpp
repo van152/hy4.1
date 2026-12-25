@@ -129,11 +129,11 @@ void dispatch(const Bank& b, int lo, int hi, const Job& job, MoE p) {
 }
 
 template<bool Down>
-void project(const Plan& plan, const View* views, MoE p) {
+void project(const std::vector<Job>& jobs, const View* views, MoE p) {
     constexpr int tile = 64;
     #pragma omp for schedule(static, 4)
-    for (int n = 0; n < int(plan.jobs.size())*(dim/tile); ++n) {
-        const auto& j = plan.jobs[n/(dim/tile)];
+    for (int n = 0; n < int(jobs.size())*(dim/tile); ++n) {
+        const auto& j = jobs[n/(dim/tile)];
         const auto* b = views[j.expert].banks + (Down ? 3 : 0);
         int lo = n%(dim/tile)*tile, hi = lo+tile;
         // A tile can straddle a bank boundary, but a dot never does.
@@ -275,10 +275,10 @@ void Layer::run(int batch, const int* ids, MoE p) const {
     moe(plan,views_.data(),p);
 }
 
-void moe(const Plan& plan, const View* views, MoE p) {
-    if (plan.partial) {
-        std::fill_n(p.part,plan.batch*routes*dim,0.f);
-        if (p.rounded) std::fill_n(p.mid,plan.batch*routes*dim,0.f);
+static void run(const std::vector<Job>& jobs, int batch, bool partial, const View* views, MoE p) {
+    if (partial) {
+        std::fill_n(p.part,batch*routes*dim,0.f);
+        if (p.rounded) std::fill_n(p.mid,batch*routes*dim,0.f);
     }
     const float* input = p.x;
     if (p.rounded) p.x = p.rounded;
@@ -286,18 +286,18 @@ void moe(const Plan& plan, const View* views, MoE p) {
     {
         if (p.rounded) {
             #pragma omp for
-            for (int i = 0; i < plan.batch; ++i)
+            for (int i = 0; i < batch; ++i)
                 round_token(input+i*dim,p.rounded+i*dim);
         }
-        project<false>(plan,views,p);
+        project<false>(jobs,views,p);
         if (p.rounded) {
             #pragma omp for
-            for (int i = 0; i < plan.batch*routes; ++i)
+            for (int i = 0; i < batch*routes; ++i)
                 round_token(p.mid+i*dim,p.mid+i*dim);
         }
-        project<true>(plan,views,p);
+        project<true>(jobs,views,p);
         #pragma omp for collapse(2)
-        for (int t = 0; t < plan.batch; ++t)
+        for (int t = 0; t < batch; ++t)
             for (int d = 0; d < dim; d += 64) {
                 float acc[64]{};
                 for (int r = t*routes; r < (t+1)*routes; ++r)
@@ -306,5 +306,12 @@ void moe(const Plan& plan, const View* views, MoE p) {
                 std::copy_n(acc,64,p.out+t*dim+d);
             }
     }
+}
+void moe(const Plan& plan, const View* views, MoE p) {
+    run(plan.jobs,plan.batch,plan.partial,views,p);
+}
+
+void grouped(const std::vector<Job>& jobs, int batch, const View* views, MoE p) {
+    run(jobs,batch,true,views,p);
 }
 } // namespace hy4::cold

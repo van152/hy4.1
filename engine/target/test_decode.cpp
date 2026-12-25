@@ -1,6 +1,7 @@
 // c++ -std=c++17 -O2 -Wall -Wextra test_decode.cpp -o build/test_decode
 #include "../server/worker.hpp"
 #include "../runtime/lc_beam.hpp"
+#include "../kernels/cold_mixedbit.hpp"
 #include <cstring>
 #include <iostream>
 #include <numeric>
@@ -45,6 +46,8 @@ struct Fake {
     int chunk = 0, bulk_rows = 0, terminal = 0;
     bool poison_tip = false;
     int chunk_size() const { return chunk; }
+    size_t panel_bytes = sizeof(Expert);
+    size_t cold_panel_bytes() const { return panel_bytes; }
     std::vector<float> prefill(const std::vector<int>& block, bool final) {
         check(!block.empty() && int(block.size()) <= chunk,"bad chunk");
         ids.insert(ids.end(),block.begin(),block.end());
@@ -222,12 +225,14 @@ void beam_checks() {
             }
             return p;
         };
+        if (hit%2) f.panel_bytes = cold::example_bytes;
         auto out = drive(f,{1},9,draft,full);
         check(out.tokens == std::vector<int>({2,3,4,5,6,7,8,9,10}) &&
               f.ids == std::vector<int>({1,2,3,4,5,6,7,8,9}),"beam reject/retry cache");
         auto& r = out.rounds.front();
         check(r.committed == hit+1 && r.predictions.size() == block && r.budget == block &&
               r.stats.cold_jobs == 1700,"same verifier budget");
+        check(r.forecast_bytes == 1700*f.panel_bytes,"wrong cold panel byte forecast");
     }
 
     full.leaf_swap = true;

@@ -120,6 +120,8 @@ int main(int argc, char** argv) try {
     Layout layout{n,k,kv_format(n)};
     layout.reserve(budget);
     expert_policy(budget);
+    if (budget.cold_format == ColdFormat::mixedbit && (mode != "prefill" || policy != "cpu"))
+        throw std::invalid_argument("mixedbit requires prefill mode and CPU cold");
     Model model(catalog,budget);
     auto& p=model.placement();
     cout << "{\"load_s\":" << elapsed(start)/1.e6 << ",\"gpu_experts\":["

@@ -51,6 +51,7 @@ public:
     std::vector<float> append(const std::vector<int>& ids, Profile* = nullptr, Trace = {},
                               StepStats* = nullptr);
     int chunk_size() const;
+    size_t cold_panel_bytes() const;
     void set_image(Image image);
     // A final chunk returns one logits row and installs the matching capture.
     std::vector<float> prefill(const std::vector<int>& ids, bool final);

@@ -119,7 +119,19 @@ inline KVFormat kv_format(int n) {
     throw std::invalid_argument("HY4_KV: fp32 | bf16 | q8_0");
 }
 
+inline ColdFormat cold_format(const char* arg) {
+    if (!arg || std::string(arg) == "w4") return ColdFormat::w4;
+    if (std::string(arg) == "mixedbit") return ColdFormat::mixedbit;
+    throw std::invalid_argument("HY4_COLD_FORMAT: w4 | mixedbit");
+}
+
 inline void expert_policy(Budget& b) {
+    b.cold_format = cold_format(std::getenv("HY4_COLD_FORMAT"));
+    if (b.cold_format == ColdFormat::mixedbit) {
+        const char* path = std::getenv("HY4_COLD_CACHE");
+        if (!path || !*path) throw std::invalid_argument("mixedbit requires HY4_COLD_CACHE");
+        b.cold_cache = path;
+    }
     if (auto path = std::getenv("HY4_EXPERT_MAP")) b.expert_map = path;
     if (auto path = std::getenv("HY4_EXPERT_ORDER")) b.expert_order = path;
     if (auto arg = std::getenv("HY4_BASE_SLOTS")) {

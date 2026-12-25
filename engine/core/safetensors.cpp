@@ -236,6 +236,13 @@ Shard::Shard(std::string p) : path(std::move(p)) {
 
 Shard::~Shard() { close(fd_); }
 
+std::array<uint64_t,4> Shard::identity() const {
+    struct stat st{};
+    if (fstat(fd_,&st)) throw std::system_error(errno,std::generic_category(),path);
+    return {st.st_dev,st.st_ino,uint64_t(st.st_size),
+            uint64_t(st.st_mtim.tv_sec)*1000000000+st.st_mtim.tv_nsec};
+}
+
 const std::byte* Shard::read(size_t off, size_t n, void* buf, size_t capacity) const {
     const size_t skip = off % page;
     if (!buf || !n || off > size_ || n > size_-off || aligned(skip+n) > capacity ||
