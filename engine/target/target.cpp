@@ -97,7 +97,7 @@ struct Workspace {
     Floats streams{batch*4*width}, mix{batch*width}, branch{batch*width};
     Floats post{batch*4}, partial{batch*9*32};
     Floats qa{batch*1024}, q{batch*wide}, gate{batch*wide}, attention{batch*wide};
-    Floats absorbed{64*576}, splits{64*32*514}, context{64*512};
+    Floats absorbed{batch*64*576}, splits{batch*64*32*514}, context{batch*64*512};
     Floats index_q{batch*2048}, factors{batch*16};
     Floats g{batch*dense_width}, up{batch*dense_width}, shared{batch*width};
     Floats packet{batch*(experts+dim)}, merged{batch*dim}, logits{batch*vocab};
@@ -196,8 +196,11 @@ struct Target::Impl {
         if (sparse) r.timed(Profile::dsa_index,[&] { index(r,i,p+"compressed_indexer."); });
         auto kv_b = w.bf(p+"kv_b_proj.weight",448*h*512);
         auto sink = w.fp(p+"learnable_sink_param",h);
-        for (int b = 0; b < r.k; ++b) {
-            int length = r.pos+b+1;
+        // One pair of K/V projection reads per block. At an eviction
+        // boundary each DSA row still gets its own selected history.
+        int group = sparse && r.pos+r.k > 2048 ? 1 : r.k;
+        for (int b = 0; b < r.k; b += group) {
+            int length = r.pos+b+group;
             bool prune = sparse && length > 2048;
             if (prune) r.timed(Profile::dsa_index,[&] {
                 select_keys(a.index_q.p+b*2048,a.factors.p+b*16,
@@ -210,7 +213,7 @@ struct Target::Impl {
                         a.absorbed.p,a.splits.p,a.context.p,a.attention.p+b*size,
                         cache.latent(i),sparse ? 2048 : 512};
                 if (dynamic) job.position = a.position.p;
-                mla(job,r.s);
+                mla(job,r.s,group);
             });
         }
         r.timed(proj,[&] {

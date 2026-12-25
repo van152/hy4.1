@@ -36,7 +36,10 @@ struct MLA {
     const int* position = nullptr;
 };
 // One query. S = ceil(min(length,window)/64) for SWA, 32 for DSA.
-void mla(MLA p, hipStream_t stream);
+// For a contiguous linear prefix, batch queries end at p.length (inclusive
+// count). Scratch and query/gate/output have an extra leading batch axis.
+// All rows use the final row's S; earlier rows mask any surplus tiles.
+void mla(MLA p, hipStream_t stream, int batch = 1);
 
 struct HC {
     const float *fn, *base, *scale; // [8,4*3072], [8], [2]
