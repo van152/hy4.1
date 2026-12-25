@@ -94,7 +94,7 @@ def compare(work, fixture, exact=False):
         if key == "ragged" and got.tobytes() != baseline:
             raise ValueError("fixed-placement 3+2 does not reproduce 5-row logits bit for bit")
         if (stat["max_abs"] > .01 or stat["rel_l2"] > 5e-4 or
-                min(stat["top1"], stat["top5_set"]) != len(expected)):
+                min(stat["top1"], stat["top5_set"], stat["top5_ordered"]) != len(expected)):
             raise ValueError(key + " failed L4's L0 gate")
     emit(l4_tolerance_pass=True, ragged_bit_exact=True, l0_bit_exact=not mismatched,
          differs_from_l0=mismatched)
