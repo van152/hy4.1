@@ -1,0 +1,70 @@
+{
+  "lane": "L0-oracle-and-spec",
+  "branch": "exp/L0-oracle-and-spec",
+  "date": "2026-12-25",
+  "status": "verified_cpu_f32",
+  "model": "/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4",
+  "audit": {
+    "shards": 132,
+    "tensors": 2213,
+    "payload_bytes": 215391551556,
+    "engram_tables_bytes": 126721231872,
+    "routed_experts_bytes": 76611059712,
+    "config_sha256": "2b8f40a51f6e9aae56e5671d1d53a2728609e44a147ab1ed74e885b19b8af001",
+    "index_sha256": "4521c936396e13e5a8a681cb42ee20471b7a83f7c8cca2398816829a1f4533a1",
+    "manifest_sha256": "f1ffc9187e94e3639f0a00ab6ef78b780dbab1233fcdfc6306925f46a0ea6b31",
+    "dsa_zero_based": [0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41],
+    "swa_count": 30,
+    "engram_zero_based": [1, 11, 21, 31]
+  },
+  "host": "oak-direct, Ryzen 3900X, CPU only (no GPU commands)",
+  "env": "Python 3.14.8 / torch 2.16.0+cpu / NumPy 2.5.5 / tokenizers 1.0.1 / 4 threads",
+  "entry": "oracle/run.py",
+  "spec": "docs/model_spec.md",
+  "fixtures": "oracle/golden.json",
+  "replays": "/mnt/z/aiproject/hy4-infra/wt/L0-oracle-and-spec/build-gold/",
+  "verified_cases": 6,
+  "metrics": [
+    "wall_s_excluding_imports",
+    "peak_rss_KiB",
+    "requested_payload_bytes"
+  ],
+  "runs": {
+    "two": [1.813, 519124, 1431314300],
+    "smoke": [2.857, 671948, 1858098380],
+    "a8": [3.685, 579396, 1861747916],
+    "full": [34.418, 672328, 16755419220],
+    "draft": [66.173, 593972, 18033178212],
+    "vit": [0.553, 546332, 933258720]
+  },
+  "parity": {
+    "method": "Pinned eager module bodies with compatibility shims, lazy embeddings/experts, safetensors 0.8.0, separate E4M3 decode and compressed-tensors unpack. Not AutoModel or GPU execution.",
+    "transformers_sha": "aac86b4686cb8d29465a21ff9fb40c3c08b82098",
+    "angelspec_sha": "a82c5bd89cdff9f984692b93e90fb1ebf5777af5",
+    "unpack_helpers_sha256": "d82fde59c26801c6539966ba16267ec7ec96fa1d24263b6b8e57afe85861fb58",
+    "full": {
+      "ids": [802, 8778, 299, 12749, 341],
+      "layers": 42,
+      "compared_streams": [0, 1, 2, 11, 21, 31, 41],
+      "exact_route_id_layers": [1, 2, 11, 21, 31, 41],
+      "index_scores_max_abs_L0_L1": 0,
+      "logits_compared": 604160,
+      "logits_max_abs": 0,
+      "logits_sha256": "9c5a3dc606f71f2842796ae6b97c75b3854f3698d05061dd275f2e0f936d9e89",
+      "last_top5": [5586, 15641, 30558, 220, 30443]
+    },
+    "smoke_probe_max_abs": 0,
+    "vit_64x96_8x3072_max_abs": 0,
+    "draft_given_target_context": {
+      "logits_compared": 845824,
+      "logits_max_abs": 0,
+      "confidence_max_abs": 0
+    },
+    "dsa_mask_equal_lengths": [1, 4, 5, 2048, 2053],
+    "swa_boundary_checked": 512,
+    "wrong_token_rejected": true,
+    "a8_vs_f32_smoke_probe_max_abs": 0.09295058
+  },
+  "limits": "Single unpadded 1..16 token prefill. Vision tower alone, draft teacher forced. No native A8, BF16, long-context end-to-end, sampling, media splice or GPU claims.",
+  "next": "Compare L1 Engram rows and corrected top-16 IDs before checking scores in optimized kernels."
+}
