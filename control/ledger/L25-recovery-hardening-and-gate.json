@@ -1,0 +1,131 @@
+{
+  "lane": "L25-recovery-hardening-and-gate",
+  "status": "PASS",
+  "scope": "offline CPU/mock only; no GPU, SSH or release certification",
+  "totals": {
+    "checks_passed": 26,
+    "python_passed": 82,
+    "powershell_passed": 23,
+    "skipped_external": 11
+  },
+  "checks": {
+    "cpu_canary": {
+      "status": "PASS"
+    },
+    "powershell": {
+      "status": "PASS",
+      "passed": 23
+    },
+    "domain_profiles": {
+      "status": "PASS",
+      "orders": 8,
+      "ids_per_order": 20992,
+      "code_hits": 109378
+    },
+    "memory_envelope": {
+      "status": "PASS",
+      "cases": 64,
+      "host_limit_bytes": 61203283968,
+      "worst_mixed_bytes": 44285140064,
+      "max_panel_bytes": 3399424
+    },
+    "cpp:affinity": {
+      "status": "PASS"
+    },
+    "cpp:loader": {
+      "status": "PASS"
+    },
+    "cpp:engram": {
+      "status": "PASS"
+    },
+    "cpp:decode": {
+      "status": "PASS"
+    },
+    "cpp:kv": {
+      "status": "PASS"
+    },
+    "cpp:hybrid": {
+      "status": "PASS"
+    },
+    "cpp:mixedbit": {
+      "status": "PASS"
+    },
+    "cpp:prefill": {
+      "status": "PASS"
+    },
+    "cpp:hotset": {
+      "status": "PASS"
+    },
+    "build:hycb": {
+      "status": "PASS"
+    },
+    "build:vit_replay": {
+      "status": "PASS"
+    },
+    "python:bench.test_suite": {
+      "status": "PASS",
+      "passed": 14,
+      "skipped_external": {
+        "bench.test_suite.RealTokenizerTests.test_locked": "HY4_MODEL",
+        "bench.test_suite.RealTokenizerTests.test_needles": "HY4_MODEL",
+        "bench.test_suite.RealTokenizerTests.test_qa_template": "HY4_MODEL",
+        "bench.test_suite.RealTokenizerTests.test_stale_cache": "HY4_MODEL"
+      }
+    },
+    "python:bench.test_wire": {
+      "status": "PASS",
+      "passed": 8
+    },
+    "python:bench.test_offline_gate": {
+      "status": "PASS",
+      "passed": 4
+    },
+    "python:engine.server.test_codec": {
+      "status": "PASS",
+      "passed": 8,
+      "skipped_external": {
+        "engine.server.test_codec.CodecTests.test_real_template": "HY4_TEST_MODEL"
+      }
+    },
+    "python:engine.server.test_http": {
+      "status": "PASS",
+      "passed": 13,
+      "skipped_external": {
+        "engine.server.test_http.HTTPTests.test_native_cpu_turns": "HY4_TEST_MODEL",
+        "engine.server.test_http.HTTPTests.test_native_vision": "HY4_TEST_MODEL"
+      }
+    },
+    "python:engine/target/test_compare.py": {
+      "status": "PASS",
+      "passed": 2
+    },
+    "python:engine.vision.test_vision": {
+      "status": "PASS",
+      "passed": 3,
+      "skipped_external": {
+        "engine.vision.test_vision.Vision.test_oracle": "HY4_VIT"
+      }
+    },
+    "python:engine.vision.test_hip": {
+      "status": "PASS",
+      "passed": 3,
+      "skipped_external": {
+        "engine.vision.test_hip.Native.test_full_device": "HY4_VIT_DEVICE",
+        "engine.vision.test_hip.Native.test_rect": "HY4_VIT",
+        "engine.vision.test_hip.Native.test_small": "HY4_VIT"
+      }
+    },
+    "python:engine/kernels/cold_mixedbit.test.py": {
+      "status": "PASS",
+      "passed": 6
+    },
+    "python:control.test_recovery": {
+      "status": "PASS",
+      "passed": 9
+    },
+    "python:control.test_recovery_guard": {
+      "status": "PASS",
+      "passed": 12
+    }
+  }
+}

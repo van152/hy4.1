@@ -77,3 +77,8 @@ Record disproven hypotheses and dead ends here with exact measurements so nobody
 ## L20 — placement caps are not admission (offline)
 
 - The B25 32K W4 slot calculation passes a lower bound for both BF16 and Q8_0. The full loader rejects both at 57 GiB once the padded arena, runtime, page tables, metadata and workers are included. Even A0 4K FP32 service has only 8,738,592 B of budget slack with two empty simulated 16 GiB cards, 8 pinned credits and the 192 MiB runtime charge. Keep the live checks; do not infer a hardware fit from slot counts. See the [L20 ledger](control/ledger/L20-grand-unification-v2.json).
+
+## L25 — a green trace is not a recovery receipt (offline)
+
+- The old verdict accepted a synthetic width of 3, no verified leaf hits and 10^15 B per GPU. Equal Top-5 sets also hid a rank 2/3 swap below the numeric tolerance. Require actual K8, a checked hit and miss when swapping, physical headroom and ordered ranks. The negative suite includes a NaN outside the winning logits.
+- A 30 s child timeout does not limit lock acquisition or prove cleanup. Test failures in every absolute window, stale receipts, a leaked process/lock/AIO and the failure latch separately. CPU/mock regression is not a live Oak drain or a release approval.
