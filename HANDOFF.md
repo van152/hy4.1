@@ -66,7 +66,7 @@ The early rows describe historical results, not reruns on the candidate. “main
 | [L24](control/ledger/L24-cold-mixedbit-e2e.json) · merged | `HY4_COLD_FORMAT=mixedbit` + `HY4_COLD_CACHE` loads one no-shadow HYCB cold arena. Panel bytes 3,649,536 → 2,379,008 (1.534×). The 12 audited BF16/Q8_0 plans at 4K/32K/128K on A0/B25 save **18.19–19.38 GiB of payload**; minimum planning slack 15.78 GiB. Not RSS. |
 | [L25](control/ledger/L25-recovery-hardening-and-gate.json) · merged | PowerShell → shell start → bounded supervisor → strict checker. No automatic publication. Ordered Top-5, physical headroom, append evidence, exit status, drain and latch are mandatory. |
 | L27 · inherited | Paired ABBA/BAAB runner and independent A70R adaptive packer. Offline tests only. |
-| [L28](control/ledger/L28-final-unification-v3.json) · candidate | Unified gate covers 13 C++ executables, two shared libraries, 13 Python suites, PowerShell and planning checks. Separate IR build: 155 kernel definitions / 153 distinct symbols per architecture, matching by TU. No final device link. |
+| [L28](control/ledger/L28-final-unification-v3.json) · candidate | Code `0c1cfe7`: **32/32** offline checks, 13 C++ programs, two libraries, **127 Python passes** (13 suites; only live HIP ViT skipped), **26/26** PowerShell paths. Static and morph-enabled `--profile code`: Chat + Messages HTTP 200 with real tokenizer and test worker. Separate IR: 155 definitions / 153 distinct symbols per arch, matching by TU. No final device link. |
 
 ## Release gates for the next owner
 

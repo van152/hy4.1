@@ -9,6 +9,8 @@ python -B bench/offline_gate.py --no-write
 pwsh -NoProfile -File control/recover_and_verify.ps1 -PlanOnly
 ~~~
 
+本次代码 `0c1cfe7`：**32/32**，Python **127** 项通过，唯一跳过的是 `HY4_VIT_DEVICE` 真机测试，PowerShell **26/26**。两种架构各 155 个 IR 内核定义，153 个唯一符号。复跑时使用当前签收的完整 OID，不要把这里的短哈希当作 `$OID`。
+
 第一条检查退出码、JSON 的 `status` 和每个 `checks`。保留 `--no-write`，否则会替换已提交的综合 ledger。第二条仅检查分支、origin、干净工作树和计划，不接触现场。需 Python ≥3.11、engine/server/requirements.txt、NumPy、Pillow、CPU torch、safetensors、openai、anthropic、pwsh ≥7.2、Bash（Windows 可指定 `HY4_TEST_BASH`）、AVX2/FMA、C++17 驱动（`CXX`，含 Zig）。32 项门禁涵盖 13 个原生测试、两库、13 组 Python、PowerShell、CPU canary、路由与内存预算。双架构 LLVM IR 另验，不等于 ROCm 最终链接。
 
 - 全夹具复跑：`HY4_MODEL` 与 `HY4_TEST_MODEL` 指向锁定的 tokenizer/模板目录，`HY4_VIT` 指向 ViT 权重；`HY4_TEST_TENSORS`、`HY4_TEST_ORDER`、`HY4_TEST_EXPERTS` 分别指向审计 TSV、k1.order 及 L4 ID 1/510 的两对 W4+HYCB 二进制。未提供时明确区分外部跳过和合成数据；真机 HIP 不在本门禁内。非 Oak Linux 默认仅编译 affinity/loader，现场已核实拓扑才可设 `HY4_TEST_OAK=1`。不能用跳过的原生项签收。
