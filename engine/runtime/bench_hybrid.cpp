@@ -103,6 +103,11 @@ void hybrid_checks() {
     d.confidence[0] = 1;
     p = hybrid(s,8,cold,draft);
     check(p.rows == 1 && !p.drafted,"cold penalty should avoid even a perfect draft");
+    VerifyCost startup(1,1);
+    startup.draft_ms = 7;
+    check(!hybrid(s,8,startup,draft).drafted,"draft cannot pay for itself");
+    startup.draft_ms = 6;
+    check(hybrid(s,8,startup,draft).rows == 8,"do not charge a sunk draft twice");
     d.confidence[3] = std::numeric_limits<float>::quiet_NaN();
     check(hybrid(s,8,cheap,draft).rows == 4,"bad head truncates");
     d.ids[2] = 120025;

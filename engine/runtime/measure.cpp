@@ -75,6 +75,13 @@ void hybrid_cache_check() {
         rejects([&]{ plan.verify(cache,s,y); });
         check(s.size() == length,"abort moved suffix");
         stage(cache,plan.rows,0,plan.ids);
+        auto wrong = plan;
+        wrong.ids[1]++;
+        rejects([&]{ wrong.verify(cache,s,y); });
+        y[a] = -1;
+        rejects([&]{ plan.verify(cache,s,y); });
+        check(cache.active() && cache.size() == length && s.size() == length,"bad verify committed");
+        y[a] = 77;
         check(plan.verify(cache,s,y) == a && cache.size() == length+a+1 &&
               cache.size() == s.size() && cache.history().prev == plan.ids[a] &&
               cache.view(25).selected[0] == plan.ids[a],"hybrid commit");

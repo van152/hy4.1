@@ -84,6 +84,7 @@ public:
     void commit(int rows);           // 0 aborts even a partially executed block
     void verify(int accepted);       // commit anchor + accepted proposals
     bool active() const { return n_ != 0; }
+    bool pending(const int* ids, int n) const;  // exact active transaction
 
 private:
     struct Layer {

@@ -100,6 +100,7 @@ private:
 struct VerifyCost {
     double tokens_per_ms, bytes_per_ms = 46.4443e6;  // L1 DDR proxy, not wall
     double cold_bytes[block]{}, other_ms[block]{};
+    double draft_ms = 0;  // optional causal forecast, only before calling DFly
 
     // R2 flat 384-expert cold tail, hot route fraction h and copy rate rho.
     VerifyCost(double lambda, double h, double rho = 0) : tokens_per_ms(lambda) {
@@ -114,10 +115,10 @@ struct VerifyCost {
 
     // Conditional acceptance -> prefix survival -> argmax R_v - lambda*T_v.
     // Scan even after a negative marginal gain. Strict > breaks ties narrow.
-    int select(const double* conditional, int q) const {
+    int select(const double* conditional, int q, double launch_ms = 0) const {
         if (q < 0 || q >= block || (q && !conditional))
             throw std::invalid_argument("proposal count");
-        if (!(tokens_per_ms > 0 && bytes_per_ms > 0) ||
+        if (!(tokens_per_ms > 0 && bytes_per_ms > 0 && launch_ms >= 0) ||
             !std::isfinite(tokens_per_ms) || !std::isfinite(bytes_per_ms)) return 1;
         int rows = 1;
         double survival = 1, reward = 1, best = 0;
@@ -128,7 +129,8 @@ struct VerifyCost {
                 survival *= a;
                 reward += survival;
             }
-            double score = reward - tokens_per_ms*(other_ms[i]+cold_bytes[i]/bytes_per_ms);
+            double ms = other_ms[i]+cold_bytes[i]/bytes_per_ms+(i ? launch_ms : 0);
+            double score = reward - tokens_per_ms*ms;
             if (!std::isfinite(score) || cold_bytes[i] < 0 || other_ms[i] < 0) return 1;
             if (!i || score > best) {
                 best = score;
@@ -163,9 +165,10 @@ struct HybridPlan {
 
     // The transaction must be the one opened with this plan's ids/rows.
     int verify(Cache& cache, SuffixIndex& history, const int* target_argmax) const {
-        if (!cache.active() || cache.size() != history.size())
+        if (!cache.pending(ids,rows) || cache.size() != history.size())
             throw std::logic_error("cache/suffix mismatch");
         int a = accepted(target_argmax);
+        if (unsigned(target_argmax[a]) >= vocab) throw std::invalid_argument("target token");
         cache.verify(a);
         history.append(ids,a+1);
         return a;
@@ -199,7 +202,7 @@ HybridPlan hybrid(const SuffixIndex& history, int anchor, const VerifyCost& cost
         // Upper bound before paying for DFly: even perfect acceptance
         // cannot justify widening at this forecast price.
         constexpr double perfect[block-1] = {1,1,1,1,1,1,1};
-        if (cost.select(perfect,q) == 1) return out;
+        if (cost.select(perfect,q,cost.draft_ms) == 1) return out;
         auto d = draft(anchor);  // Proposal from DFly::propose, one lazy call
         out.drafted = true;
         for (int i = 0; i < q; ++i) {

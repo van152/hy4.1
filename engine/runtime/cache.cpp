@@ -125,6 +125,10 @@ void Cache::begin(const int* ids, int n) {
     n_ = n;
 }
 
+bool Cache::pending(const int* ids, int n) const {
+    return active() && ids && n == n_ && std::equal(tokens_.begin(),tokens_.begin()+n_,ids);
+}
+
 Append Cache::append(int l) {
     auto& a = layer_.at(l);
     if (a.written >= n_) throw std::logic_error("KV transaction full or absent");
