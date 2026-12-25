@@ -42,6 +42,7 @@ inline runtime::TargetPrefix prefix(const Capture& c, bool pre_norm = false) {
         throw std::logic_error("no committed target row");
     runtime::TargetPrefix p{h+(c.k-1)*runtime::width,c.length,{},{}};
     p.lease = c.lease;
+    p.rope_delta = c.rope_delta;
     for (size_t i = 0; i < runtime::shared_layers.size(); ++i) {
         int l = runtime::shared_layers[i];
         p.kv[i] = c.kv[l];
@@ -87,7 +88,7 @@ inline int best(const float* row) {
 // at least one row so the last logits, capture and recall are always fresh.
 template<class Backend>
 Generation drive(Backend& target, const std::vector<int>& prompt, int count,
-                 const Draft& draft, const Options& opt) {
+                 const Draft& draft, const Options& opt) try {
     if (prompt.empty() || count <= 0 || size_t(target.length()) >= prompt.size() ||
         (opt.audit && !draft))
         throw std::invalid_argument("expected uncached prompt tail and positive count");
@@ -108,14 +109,19 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
     };
     Forecast forecast;
     auto started = Clock::now();
-    // Leave one normal target tile for fresh per-tap recall, post-norm
-    // hidden and logits. No replay of the already committed bulk prefix.
+    // One producer for every physical row. A full bulk tip includes its own
+    // post-norm capture and recall; never rewind a ring to replay that row.
     const int chunk = target.chunk_size();
-    while (chunk && prompt.size()-target.length() > max_batch) {
+    while (chunk && size_t(target.length()) < prompt.size()) {
         auto i = prompt.begin()+target.length();
-        int n = std::min(chunk,int(prompt.end()-i)-1);
-        target.prefill({i,i+n});
-        if (!publish(0)) return result;
+        int n = std::min(chunk,int(prompt.end()-i));
+        int end = target.length()+n;
+        bool final = size_t(end) == prompt.size();
+        auto logits = target.prefill({i,i+n},final);
+        if (target.length() != end || logits.size() != size_t(final ? runtime::vocab : 0))
+            throw std::logic_error("incomplete prefill block");
+        if (final) output.push_back(best(logits.data()));
+        if (!publish(final ? 1 : 0)) return result;
     }
     for (size_t i = target.length(); i < prompt.size(); i += max_batch) {
         auto end = std::min(prompt.size(),i+max_batch);
@@ -187,6 +193,11 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
     }
     result.decode_us = us(started);
     return result;
+} catch (...) {
+    // A failed draft, ACK callback, or output validation is not a reusable
+    // commit, even if the last kernel itself completed successfully.
+    target.rewind(0);
+    throw;
 }
 
 } // namespace hy4::target

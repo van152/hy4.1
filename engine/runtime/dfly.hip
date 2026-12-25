@@ -317,7 +317,7 @@ Proposal DFly::propose(int anchor, const TargetPrefix& p, hipStream_t s, double*
     Views views;
     for (size_t i = 0; i < views.size(); ++i)
         views[i] = {p.kv[i],p.selected[i],p.length};
-    impl_->run(anchor,nullptr,p.hidden,views,s,p.length,nullptr);
+    impl_->run(anchor,nullptr,p.hidden,views,s,p.length+p.rope_delta,nullptr);
     using Clock = std::chrono::steady_clock;
     auto start = Clock::now();
     auto result = collect(s);

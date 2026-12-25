@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <string>
@@ -101,11 +102,13 @@ struct Weight {
     View scales;  // empty for plain
 };
 
+constexpr size_t host_ceiling = 57 * GiB;
+
 struct Budget {
     std::array<size_t, 2> gpu_reserve{768 * MiB, 768 * MiB};
     size_t host_reserve = 2 * GiB;
     unsigned readers = 8;
-    size_t host_limit = SIZE_MAX;  // cap inclusive of staging and reserve
+    size_t host_limit = host_ceiling; // can lower, never raise; includes reserve
     bool omit_vision = false;
     bool omit_draft = false;
     // Optional half-open layer slice for checkpointed, watchdog-bounded inference.
@@ -123,6 +126,21 @@ struct Budget {
     std::array<size_t,2> base_slots{SIZE_MAX,SIZE_MAX};
     size_t kv_credit = 0; // GPU0 bytes already saved in gpu_reserve[0], not a second discount
     bool reinvest = true;
+    // HY4_LOAD_SYNC=1 for explicit synchronous A/B, never implicit retry.
+    bool async_load = [] {
+        const char* s = std::getenv("HY4_LOAD_SYNC");
+        return !(s && s[0]=='1' && !s[1]);
+    }();
+    unsigned ring_slots = 16;
+    unsigned scatter_workers = 2;
+    size_t extra_host_bytes = 0;  // non-overlapping runtime allocations to reserve
+};
+
+struct LoadStats {
+    size_t jobs = 0, spans = 0, aligned_read_bytes = 0;
+    std::array<size_t,3> completed{}; // GPU0, GPU1, RAM
+    std::array<unsigned,3> peak_pending{};
+    uint64_t read_ns = 0, credit_wait_ns = 0, pipeline_ns = 0; // sum, sum, wall
 };
 
 struct Placement {
@@ -132,6 +150,8 @@ struct Placement {
     std::array<std::array<int8_t, experts>, moe_layers> owner{}; // [layer-1][id], host/0/1
     size_t host_bytes = 0;
     size_t ssd_bytes = 0;
+    size_t host_arena = 0, staging = 0, host_charge = 0; // charge includes reserve
+    LoadStats load;
 };
 
 // Dry run; Model repeats this check immediately before allocation.
@@ -167,6 +187,7 @@ public:
     void upload(View cpu, int device, void* dst) const;
 
 private:
+    std::byte* base_ = nullptr;
     std::byte* ptr_;
     size_t size_;
 };

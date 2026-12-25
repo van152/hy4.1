@@ -3,6 +3,8 @@ import codecs
 import json
 import uuid
 
+from jsonschema import Draft202012Validator
+
 from .codec import END_THINK, Invalid, loads
 
 CALLS = "<tool_calls:opensource>"
@@ -17,11 +19,8 @@ class OutputError(ValueError):
 
 
 def split(text, markers, final=False):
-    """First complete marker, otherwise withhold only a possible marker suffix."""
+    """Leftmost match (shortest on ties), independent of token boundaries."""
     found = [(p, marker) for marker in markers if (p := text.find(marker)) >= 0]
-    if found:
-        p, marker = min(found)
-        return text[:p], marker, text[p+len(marker):]
     n = 0
     if not final:
         for marker in markers:
@@ -29,6 +28,10 @@ def split(text, markers, final=False):
                 if text.endswith(marker[:i]):
                     n = i
                     break
+    if found:
+        p, marker = min(found)
+        if p <= len(text)-n:
+            return text[:p], marker, text[p+len(marker):]
     return (text[:-n], None, text[-n:]) if n else (text, None, "")
 
 
@@ -59,17 +62,17 @@ class Parser:
         self.state = "reasoning_content" if chat.effort == "high" else "content"
         self.schemas = chat.schemas
         self.stops = chat.stops
-        self.stopped = False
+        self.stop_sequence = None
         self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self.stop_tail = self.tail = self.field = ""
         self.text = {"content": [], "reasoning_content": []}
         self.calls = []
 
-    def _delta(self, **function):
-        self.calls[-1]["function"]["arguments"] += function["arguments"]
-        return {"tool_calls": [{"index": len(self.calls)-1, "function": function}]}
+    @property
+    def stopped(self):
+        return self.stop_sequence is not None
 
-    def _marker(self, marker, deltas):
+    def _marker(self, marker):
         field, self.field = self.field, ""
         if marker == END_THINK:
             self.state = "content"
@@ -91,14 +94,12 @@ class Parser:
                 call = {"id": "call_"+uuid.uuid4().hex, "type": "function",
                         "function": {"name": name, "arguments": ""}}
                 self.calls.append(call)
-                deltas.append({"tool_calls": [dict(call, function=call["function"].copy(),
-                                                   index=len(self.calls)-1)]})
             if marker == KEY:
                 self.state = "key"
             else:
                 if not self.keys.issuperset(self.schema.get("required", [])):
                     raise OutputError("Missing required tool argument")
-                deltas.append(self._delta(arguments="}" if self.keys else "{}"))
+                self.calls[-1]["function"]["arguments"] += "}" if self.keys else "{}"
                 self.state = "calls"
         elif marker == END_KEY:
             if not field or field in self.keys or (self.schema.get("additionalProperties") is False
@@ -115,7 +116,7 @@ class Parser:
             part = ("," if self.keys else "{")+pair[1:-1]
             if len(part.encode()) + len(self.calls[-1]["function"]["arguments"].encode()) > 65535:
                 raise OutputError("Arguments too large")
-            deltas.append(self._delta(arguments=part))
+            self.calls[-1]["function"]["arguments"] += part
             self.keys.add(self.key)
             self.state = "between"
 
@@ -142,7 +143,7 @@ class Parser:
             if not marker:
                 self.tail = rest
                 break
-            self._marker(marker, deltas)
+            self._marker(marker)
             text = rest
         return deltas
 
@@ -151,17 +152,36 @@ class Parser:
             return []
         text = self.stop_tail+self.decoder.decode(chunk)
         part, stop, self.stop_tail = split(text, self.stops)
-        self.stopped = stop is not None
+        self.stop_sequence = stop
         return self._consume(part, False)
 
     def finish(self, reason):
         text = "" if self.stopped else self.stop_tail+self.decoder.decode(b"", final=True)
-        deltas = self._consume(text, True)
+        if not self.stopped:
+            text, self.stop_sequence, _ = split(text, self.stops, final=True)
+        # A truncated structural tag (e.g. half of the next CALL) is not
+        # stray model text. Only flush literal suffixes in visible text;
+        # natural EOS still validates the complete envelope.
+        truncated = self.stopped or reason == "length"
+        deltas = self._consume(text, not truncated)
+        if truncated and self.state in self.text and self.tail:
+            deltas.extend(self._consume("", True))
         if self.stopped:
             reason = "stop"
-        if reason == "stop" and self.state == "closed":
+        elif reason == "stop" and self.state == "closed":
+            # No observable call (even a name or a valid sibling) until the
+            # entire bounded envelope is valid and native completion fenced.
+            for call in self.calls:
+                fn = call["function"]
+                try:
+                    args = loads(fn["arguments"])
+                except Invalid as exc:
+                    raise OutputError("Invalid tool input") from exc
+                if not Draft202012Validator(self.schemas[fn["name"]]).is_valid(args):
+                    raise OutputError("Tool input violates its schema")
+            deltas.append({"tool_calls": [dict(call, index=i) for i, call in enumerate(self.calls)]})
             reason = "tool_calls"
-        elif reason == "stop" and not self.stopped and self.state not in self.text:
+        elif reason == "stop" and self.state not in self.text:
             raise OutputError("Unclosed tool envelope")
         message = {"role": "assistant", "content": "".join(self.text["content"])}
         if self.text["reasoning_content"]:

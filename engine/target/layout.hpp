@@ -11,8 +11,7 @@ struct Layout {
     KVFormat format;
 
     int kv_rows(bool sparse) const {
-        return sparse || capacity <= 4096 ? capacity :
-               runtime::window+std::max(chunk,runtime::block);
+        return sparse || capacity <= 4096 ? capacity : runtime::window+runtime::block;
     }
     int key_rows() const { return capacity <= 4096 ? capacity : 4+runtime::block; }
 
@@ -32,15 +31,25 @@ struct Layout {
         return bytes;
     }
 
-    void reserve(Budget& b) const {
+    void reserve(Budget& b, bool server = false) const {
         if (capacity < 1 || capacity > 131072 || chunk < 0 || chunk > 1024)
             throw std::invalid_argument("invalid session geometry");
-        const size_t bulk = chunk ? 112*MiB+chunk*768*KiB : 0;
+        const size_t staging = chunk > runtime::block ?
+            (runtime::window+chunk)*kv_stride(layer_format(format,false)) : 0;
+        const size_t bulk = chunk ? 112*MiB+chunk*768*KiB+staging : 0;
         // Keep the same safety and workspace above both formats. The credit
         // is a partition of GPU0's real free space, never added to free VRAM.
         b.gpu_reserve[0] = 448*MiB+bulk+cache(b.first_layer,b.end_layer);
         b.gpu_reserve[1] = std::max(b.gpu_reserve[1],384*MiB+chunk*224*KiB);
+        // Split (do not enlarge or discount) the existing 4 GiB envelope.
+        // The loader charges both fields against its cap and live headroom.
         b.host_reserve = 4*GiB+(chunk ? 128*MiB+chunk*320*KiB : 0);
+        if (server) {
+            if (b.extra_host_bytes > host_ceiling-2*GiB)
+                throw std::invalid_argument("server host budget");
+            b.extra_host_bytes += 2*GiB; // HTTP, CPU ViT and the FP32 pipe
+            b.host_reserve -= 2*GiB;
+        }
         b.kv_credit = 0;
         if (format == KVFormat::q8_0_v1) {
             // Available only to the marginal allocator; fixed maps cannot grow.

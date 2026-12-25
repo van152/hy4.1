@@ -55,6 +55,7 @@ struct Run {
     Profile* profile;
     Trace trace;
     StepStats* stats = nullptr;
+    int image_start = 0, image_end = 0;
 
     template<class F> void timed(Profile::Stage stage, F work, bool on_device = true) const {
         if (!profile) return work();

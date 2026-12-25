@@ -78,14 +78,53 @@ struct Context {
     Floats swa, dsa, group;
     vector<int> history;
     int high_water = 0;
+    Image image;
 
-    static void angles(float* dst, int count, int stride, float theta) {
+    void validate(const vector<int>& ids) const {
+        int row = int(history.size());
+        for (int id : ids) {
+            if (id < 0 || id >= vocab || id == runtime::pad || id == 120124 ||
+                (id == Image::pad) != image.contains(row++))
+                throw std::invalid_argument("unexpected padding or image slot");
+        }
+    }
+
+    void bind(Run& r) const {
+        r.image_start = image.start;
+        r.image_end = image.end();
+    }
+
+    void embed_rows(BF table, Tokens ids, float* out, int n, Stream s, int pos,
+                    float* scratch, int* position = nullptr) const {
+        int first = std::max(image.start,pos), end = std::min(image.end(),pos+n);
+        if (first < end) {
+            auto data = image.features.data()+(first-image.start)*width;
+            HY4_HIP(hipMemcpyAsync(scratch,data,(end-first)*width*sizeof(float),
+                                    hipMemcpyHostToDevice,s));
+        }
+        embed(table,ids,out,n,s,pos,position,first < end ? scratch : nullptr,first-pos);
+    }
+
+    void set_image(Image next) {
+        if (!history.empty()) throw std::logic_error("image requires a cold prefix");
+        if (!image.height && !next.height) return;
+        if (next.end() > capacity ||
+            next.features.size() != size_t(next.height)*next.width*width)
+            throw std::invalid_argument("image payload size");
+        image = std::move(next);
+        angles(swa.p,capacity,1,1.e4f);
+        angles(dsa.p,capacity,1,1.e7f);
+        angles(group.p,groups,4,1.e7f);
+    }
+
+    void angles(float* dst, int count, int stride, float theta) {
         vector<float> table(count*64);
         for (int j = 0; j < 32; ++j) {
             float inv = 1.f/std::pow(theta,j/32.f);
             for (int i = 0; i < count; ++i) {
-                table[i*64+j] = std::cos((i*stride)*inv);
-                table[i*64+32+j] = std::sin((i*stride)*inv);
+                float angle = image.position(i*stride,j)*inv;
+                table[i*64+j] = std::cos(angle);
+                table[i*64+32+j] = std::sin(angle);
             }
         }
         upload(dst,table.data(),table.size()*sizeof(float));

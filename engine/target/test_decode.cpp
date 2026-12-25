@@ -1,6 +1,10 @@
 // c++ -std=c++17 -O2 -Wall -Wextra test_decode.cpp -o build/test_decode
 #include "../server/worker.hpp"
 #include <iostream>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 using namespace hy4;
 using namespace hy4::target;
@@ -19,13 +23,23 @@ struct Fake {
     float taps[runtime::layers]{};
     int selected[runtime::layers]{};
 
-    int chunk = 0, bulk_rows = 0;
+    Image image;
+    void set_image(Image next) {
+        check(!length() && next.height && !next.features.empty(),"bad image handoff");
+        image = std::move(next);
+    }
+    int chunk = 0, bulk_rows = 0, terminal = 0;
     int chunk_size() const { return chunk; }
-    void prefill(const std::vector<int>& block) {
+    std::vector<float> prefill(const std::vector<int>& block, bool final) {
         check(!block.empty() && int(block.size()) <= chunk,"bad chunk");
         ids.insert(ids.end(),block.begin(),block.end());
         bulk_rows += int(block.size());
-        k = 0;
+        k = final;
+        if (!final) return {};
+        ++terminal;
+        std::vector<float> logits(runtime::vocab);
+        logits[chat ? greeting(block.back()) : next(block.back())] = 1.f;
+        return logits;
     }
     int length() const { return int(ids.size()); }
     bool reusable(int) const { return true; }
@@ -34,6 +48,7 @@ struct Fake {
         dropped += length()-n;
         k = std::max(0,k-(length()-n));
         ids.resize(n);
+        if (!n) image = {};
     }
     Capture capture() {
         Capture c{hidden.data(),hidden.data()+runtime::width*max_batch,{},length(),k};
@@ -41,6 +56,7 @@ struct Fake {
             c.kv[l] = {taps+l,KVFormat::fp32,length()};
             if (length() > runtime::topk) c.selected[l] = selected+l;
         }
+        c.rope_delta = image.delta();
         return c;
     }
     static int next(int id) { return id == 15 ? 1 : id+1; }
@@ -155,12 +171,49 @@ void run() {
     f.chunk = 127;
     auto bulk = drive(f,std::vector<int>(2047,23),10,draft,full);
     check(std::equal(bulk.tokens.begin(),bulk.tokens.end(),reference.tokens.begin()),"chunk parity");
-    check(f.bulk_rows == 2046 && bulk.tokens.size() == 10 && f.length() == 2056,"bulk handoff");
+    check(f.bulk_rows == 2047 && f.terminal == 1 && bulk.tokens.size() == 10 && f.length() == 2056,"bulk handoff");
     f.rewind(0);
     Options cancel;
     cancel.progress = [](const int*,int n) { check(!n,"expected prefill ACK"); return false; };
-    auto cancelled = drive(f,prompt,2,draft,cancel);
+    auto cancelled = drive(f,std::vector<int>(128,23),2,draft,cancel);
     check(cancelled.cancelled && !f.length(),"chunk cancellation did not drain");
+    for (int n : {1,2,511,512,513,519,520,2047,2048,2050,4097}) {
+        for (int chunk : {1,8,127,1024}) {
+            f.chunk = chunk;
+            f.bulk_rows = f.terminal = 0;
+            int checkpoints = 0;
+            full.progress = [&](const int*,int size) {
+                if (!size) ++checkpoints;
+                return true;
+            };
+            auto out = drive(f,std::vector<int>(n,23),9,draft,full);
+            check(f.bulk_rows == n && f.terminal == 1 && checkpoints == (n-1)/chunk,
+                  "prefill replayed or missed rows");
+            check(f.length() == n+8 && out.rounds.size() == 1 && out.rounds[0].committed == 8 &&
+                  out.tokens.front() == 24 && out.tokens.back() == 32,"wrong first verify block");
+            f.rewind(0);
+        }
+    }
+    full.progress = {};
+    // The image occupies 8 physical positions but advances M-RoPE by 4.
+    f.set_image({2,2,4,std::vector<float>(8*runtime::width)});
+    f.chunk = 3;
+    int visual_drafts = 0;
+    auto image_out = drive(f,{5,120118,120120,120120,120120,120120,120120,120120,120120,120120,
+                              120119,23},9,[&](int a,const runtime::TargetPrefix& p,double* t) {
+        check(p.length == 12 && p.rope_delta == -4 && p.kv[0].capacity == 12,"image prefix");
+        ++visual_drafts;
+        return draft(a,p,t);
+    },full);
+    check(visual_drafts == 1 && image_out.tokens.size() == 9 && f.length() == 20,"image verify");
+    f.rewind(0);
+    check(!f.image.delta(),"image offset survived cold reset");
+    try {
+        drive(f,{1,2},9,[](int,const runtime::TargetPrefix&,double*) -> runtime::Proposal {
+            throw std::domain_error("draft failure");
+        },full);
+        throw std::runtime_error("swallowed draft failure");
+    } catch (const std::domain_error&) { check(!f.length(),"failed draft retained tip"); }
     f.chunk = 0;
     Options audit;
     audit.audit = true;
@@ -188,11 +241,15 @@ void run() {
 
 int main(int argc, char** argv) try {
     if (argc == 4 && std::string(argv[2]) == "serve") {
+#ifdef _WIN32
+        _setmode(_fileno(stdin),_O_BINARY);
+#endif
         Fake f;
         f.chat = true;
         f.chunk = 16;
         int cap = std::stoi(argv[3]);
-        std::cout << "{\"capacity\":" << cap << ",\"chunk\":" << f.chunk << "}" << std::endl;
+        std::cout << "{\"capacity\":" << cap << ",\"chunk\":" << f.chunk
+                  << ",\"full_prefill\":true,\"vision\":true}" << std::endl;
         Draft draft = [](int anchor, const runtime::TargetPrefix&, double*) {
             runtime::Proposal d{};
             for (int i = 0; i < 7; ++i) {

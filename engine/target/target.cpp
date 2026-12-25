@@ -250,7 +250,8 @@ struct Target::Impl {
     vector<float> forward(const Run& r, Tokens ids) {
         r.timed(Profile::engram_io,[&] { memory.prefetch(r,history); },false);
         r.timed(Profile::embed,[&] {
-            embed(w.bf("model.embed_tokens.weight",vocab*width),ids,a.streams.p,r.k,r.s,r.pos,a.position.p);
+            cache.embed_rows(w.bf("model.embed_tokens.weight",vocab*width),ids,
+                             a.streams.p,r.k,r.s,r.pos,a.branch.p,a.position.p);
         });
         for (int i = 0; i < layers; ++i) layer(r,i);
         r.timed(Profile::ihc,[&] {
@@ -283,12 +284,27 @@ void Target::enable_graphs(bool enabled) { impl_->graphs = enabled; }
 int Target::length() const { return int(impl_->history.size()); }
 
 int Target::chunk_size() const { return impl_->chunk; }
-void Target::prefill(const vector<int>& ids) {
+void Target::set_image(Image image) {
+    DeviceGuard guard;
+    HY4_HIP(hipSetDevice(0));
+    impl_->cache.set_image(std::move(image));
+}
+
+vector<float> Target::prefill(const vector<int>& ids, bool final) {
     if (!impl_->bulk) throw std::logic_error("chunked prefill disabled");
     ++*impl_->epoch;
     impl_->last = 0;
     try {
-        impl_->bulk->append(ids,nullptr,nullptr,0);
+        prefill::LastRow row{impl_->a.mix.p,impl_->a.branch.p,{}};
+        if (impl_->cache.capacity > 2048)
+            for (int i = 0; i < layers; ++i)
+                if (runtime::dsa(i)) row.selected[i] = impl_->selection(i,0);
+        auto logits = impl_->bulk->append(ids,nullptr,nullptr,final ? 1 : 0,false,
+                                         final ? &row : nullptr);
+        // The engine fence covers all hidden, recall and cache writes. Do
+        // not expose a capture until every DSA layer has reached this tip.
+        if (final) impl_->last = 1;
+        return logits;
     } catch (...) {
         rewind(0);
         throw;
@@ -304,22 +320,22 @@ void Target::rewind(int n) {
     ++*impl_->epoch;
     impl_->last = std::max(0,impl_->last-(length()-n));
     impl_->history.resize(n);
-    if (!n) impl_->cache.high_water = 0;
+    if (!n) {
+        impl_->cache.high_water = 0;
+        if (impl_->cache.image.height) set_image({});
+    }
 }
 
 vector<float> Target::append(const vector<int>& ids, Profile* prof, Trace trace, StepStats* stats) {
     if (ids.empty() || ids.size() > max_batch || ids.size()+length() > size_t(impl_->cache.capacity))
         throw std::out_of_range("target batch or capacity");
+    impl_->cache.validate(ids);
     Tokens batch_ids{};
-    for (size_t i = 0; i < ids.size(); ++i) {
-        int id = ids[i];
-        if (id < 0 || id >= vocab || id == 120002 || id == 120120 || id == 120124)
-            throw std::invalid_argument("expected unpadded text IDs");
-        batch_ids.id[i] = id;
-    }
+    std::copy(ids.begin(),ids.end(),batch_ids.id);
     DeviceGuard guard;
     HY4_HIP(hipSetDevice(0));
     Run r{length(),int(ids.size()),impl_->queue.s,prof,std::move(trace),stats};
+    impl_->cache.bind(r);
     impl_->history.insert(impl_->history.end(),ids.begin(),ids.end());
     ++*impl_->epoch;
     impl_->last = 0;
@@ -339,6 +355,7 @@ Capture Target::capture() const {
     if (!impl_->last) throw std::logic_error("no live target output");
     Capture result{impl_->a.mix.p,impl_->a.branch.p,{},length(),impl_->last};
     result.lease = {impl_->epoch,*impl_->epoch};
+    result.rope_delta = impl_->cache.image.delta();
     for (int i = 0; i < layers; ++i) {
         result.kv[i] = impl_->cache.layer[i]->view();
         if (length() > 2048 && impl_->cache.layer[i]->dsa)

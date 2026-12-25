@@ -8,7 +8,8 @@ using Stream = hipStream_t;
 
 struct Tokens { int id[max_batch]; };
 
-void embed(BF table, Tokens ids, float* streams, int k, Stream s, int pos = 0, int* position = nullptr);
+void embed(BF table, Tokens ids, float* streams, int k, Stream s, int pos = 0, int* position = nullptr,
+           const float* image = nullptr, int first = 0);
 void swa_rope(float* q, const float* kv, float* cache, const float* angles,
               const int* position, Stream s);
 void bf_linear(BF weight, const float* x, float* y, int rows, int cols, int k,
@@ -18,5 +19,5 @@ void rms(float* data, BF weight, int cols, int stride, int k, Stream s,
 void rotate(float* data, int channels, int heads, const float* angles, int k, Stream s);
 void swiglu(float* gate, const float* up, int elements, Stream s);
 void inject(float* streams, float* delta, const float* key, const float* value,
-            BF query_norm, BF scale, int branch, int k, Stream s);
+            BF query_norm, BF scale, int branch, int k, Stream s, int start, int end);
 } // namespace hy4::target

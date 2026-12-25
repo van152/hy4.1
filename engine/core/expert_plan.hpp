@@ -27,9 +27,10 @@ inline size_t expert_room(const Budget& b, int device, size_t hot,
     return free;
 }
 
-inline void check_slots(const Placement& p, const std::array<size_t,2>& room, size_t count) {
+inline void check_slots(const Placement& p, const std::array<size_t,2>& room, size_t count,
+                        size_t slot = expert_bytes) {
     for (int d : {0,1}) {
-        if (p.gpu_slots[d] > room[d]/expert_bytes || p.gpu_slots[d] > count)
+        if (p.gpu_slots[d] > room[d]/slot || p.gpu_slots[d] > count)
             throw std::runtime_error("expert allocation exceeds GPU "+std::to_string(d)+" capacity");
         count -= p.gpu_slots[d];
     }
@@ -79,18 +80,18 @@ inline void allocate_hot(std::istream& in, Placement& p, int first, int end,
 // Remove the included credit before picking the baseline, then spend whole
 // panels only. The fractional remainder cannot change the VII assignment.
 inline void plan_hot(std::istream& in, Placement& p, const Budget& budget,
-                     std::array<size_t,2> room) {
+                     std::array<size_t,2> room, size_t slot = expert_bytes) {
     const int first = std::max(1,budget.first_layer), end = budget.end_layer;
     const size_t active = end-first, count = active*experts;
     if (room[0] < budget.kv_credit)
         throw std::runtime_error("insufficient BF16 baseline budget");
     room[0] -= budget.kv_credit;
     auto quota = [&](int d, size_t left) {
-        return std::min({room[d]/expert_bytes,budget.base_slots[d],
-                         active*budget.expert_limit[d],left});
+        return std::min({room[d]/slot,budget.base_slots[d],
+                         active*std::min<size_t>(budget.expert_limit[d],experts),left});
     };
     size_t a = quota(0,count), b = quota(1,count-a);
-    size_t extra = budget.reinvest ? budget.kv_credit/expert_bytes : 0;
+    size_t extra = budget.reinvest ? budget.kv_credit/slot : 0;
     allocate_hot(in,p,first,end,a,b,std::min(extra,count-a-b));
 }
 

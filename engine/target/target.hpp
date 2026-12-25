@@ -3,6 +3,7 @@
 #include "ops.hpp"
 #include "../prefill/plan.hpp"
 #include "state.hpp"
+#include "image.hpp"
 #include <functional>
 
 namespace hy4::target {
@@ -44,7 +45,9 @@ public:
     std::vector<float> append(const std::vector<int>& ids, Profile* = nullptr, Trace = {},
                               StepStats* = nullptr);
     int chunk_size() const;
-    void prefill(const std::vector<int>& ids); // no logits; append the final prompt tile normally
+    void set_image(Image image);
+    // A final chunk returns one logits row and installs the matching capture.
+    std::vector<float> prefill(const std::vector<int>& ids, bool final);
     bool reusable(int length) const;
     int length() const;
     // Keeping a nonempty prefix of the last append also trims its capture.

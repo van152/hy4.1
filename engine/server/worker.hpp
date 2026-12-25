@@ -1,5 +1,6 @@
 #pragma once
 #include "../target/decode.hpp"
+#include "../target/image.hpp"
 #include <istream>
 #include <ostream>
 #include <sstream>
@@ -15,17 +16,24 @@ void serve(Backend& target, int capacity, Generate generate, std::istream& in, s
     out << "ready " << capacity << std::endl;
     while (std::getline(in,line)) {
         std::istringstream req(line);
-        int count, reuse, id;
-        if (!(req >> count >> reuse) || count < 1 || count >= capacity ||
+        int count = 0, reuse = 0, id;
+        target::Image image;
+        bool visual = line.rfind("image ",0) == 0;
+        if (visual) {
+            req.ignore(6);
+            req >> image.start >> image.height >> image.width >> count;
+        } else req >> count >> reuse;
+        if (!req || count < 1 || count >= capacity ||
             (reuse != 0 && reuse != 1)) throw std::invalid_argument("worker request");
         std::vector<int> prompt;
         while (req >> id) {
-            if (unsigned(id) >= runtime::vocab || id == runtime::pad || id == 120120 ||
+            if (unsigned(id) >= runtime::vocab || id == runtime::pad || (!visual && id == target::Image::pad) ||
                 id == 120124 || int(prompt.size()) >= capacity-count)
                 throw std::invalid_argument("worker token or capacity");
             prompt.push_back(id);
         }
         if (!req.eof() || prompt.empty()) throw std::invalid_argument("worker prompt");
+        if (visual) image.read(in,prompt);
         // Recompute the last prompt row even
         // on an exact hit: logits and selections live only for one append.
         size_t keep = 0;
@@ -35,6 +43,7 @@ void serve(Backend& target, int capacity, Generate generate, std::istream& in, s
         if (!target.reusable(int(keep))) keep = 0; // older SWA rows have been evicted
         target.rewind(int(keep));
         tip.clear();
+        if (visual) target.set_image(std::move(image));
         out << "begin " << keep << std::endl;
         target::Options options;
         options.progress = [&](const int* ids, int n) {
@@ -46,7 +55,8 @@ void serve(Backend& target, int capacity, Generate generate, std::istream& in, s
             return true;
         };
         auto result = generate(prompt,count,options);
-        if (!result.cancelled) {
+        if (visual) target.rewind(0);
+        else if (!result.cancelled) {
             tip = std::move(prompt);
             tip.insert(tip.end(),result.tokens.begin(),result.tokens.end()-1);
         }

@@ -249,7 +249,7 @@ int main(int argc, char** argv) try {
     }
     expert_policy(budget);
     Layout layout{cap,cfg.chunk,cfg.format};
-    layout.reserve(budget);
+    layout.reserve(budget,worker);
     Model model(catalog,budget);
     auto& p = model.placement();
     cout << R"({"load_s":)" << elapsed(start)/1e6 << R"(,"ranked":)" << !budget.expert_rank.empty();
@@ -260,6 +260,7 @@ int main(int argc, char** argv) try {
          << moe_layers*experts-p.gpu_slots[0]-p.gpu_slots[1]
          << R"(],"payload_bytes":[)" << p.gpu_bytes[0] << ',' << p.gpu_bytes[1] << ',' << p.host_bytes
          << R"(],"capacity":)" << cap << R"(,"chunk":)" << cfg.chunk
+         << R"(,"full_prefill":true,"vision":true,"host_charge":)" << p.host_charge
          << R"(,"kv":")" << name(cfg.format) << R"(","mla_bytes":)" << layout.mla()
          << R"(,"kv_credit":)" << budget.kv_credit << "}\n";
     Target target(catalog,model,cap,{},{},cfg);

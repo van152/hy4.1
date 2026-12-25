@@ -34,6 +34,11 @@ struct History {
     void push(int token) { prev2 = prev; prev = token; }
 };
 
+// Reconstruct from the committed raw prefix, never a speculative hash.
+inline History before(const int* ids, int end) {
+    return {end > 0 ? ids[end-1] : pad, end > 1 ? ids[end-2] : pad};
+}
+
 // All positions are absolute, starting at zero. A block can wrap the ring
 // but never aliases the committed window, even if the whole block is aborted.
 struct LayerView {
