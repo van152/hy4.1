@@ -7,6 +7,7 @@
 #include <fstream>
 #include <limits>
 #include <mutex>
+#include <sstream>
 #include <sys/mman.h>
 #include <thread>
 
@@ -35,6 +36,33 @@ bool excluded(const std::string& name, const Budget& budget) {
            (budget.omit_draft && name.rfind("model.dfly_layers.",0) == 0);
 }
 
+void read_map(const std::string& path, Placement& p) {
+    std::ifstream in(path);
+    if (!in) throw std::runtime_error("cannot open expert map: " + path);
+    std::string line;
+    for (int l = 0; l < moe_layers; ++l) {
+        auto bad = [&] {
+            return std::invalid_argument("invalid expert map " + path + " at layer " +
+                                         std::to_string(l+1));
+        };
+        if (!std::getline(in, line)) throw bad();
+        std::istringstream row(line);
+        int a, b;
+        if (!(row >> a >> b) || a < 0 || a > experts || b < 0 || b > experts-a) throw bad();
+        auto& owner = p.owner[l];
+        owner.fill(host);
+        for (int j = 0; j < a+b; ++j) {
+            int id;
+            if (!(row >> id) || id < 0 || id >= experts || owner[id] != host) throw bad();
+            owner[id] = j < a ? 0 : 1;
+        }
+        if (!(row >> std::ws).eof()) throw bad();
+        p.gpu_slots[0] += a;
+        p.gpu_slots[1] += b;
+    }
+    if (std::getline(in, line) || !in.eof()) throw std::invalid_argument("extra expert map data");
+}
+
 }  // namespace
 
 Placement plan_placement(const Catalog& catalog, const Budget& budget) {
@@ -49,10 +77,13 @@ Placement plan_placement(const Catalog& catalog, const Budget& budget) {
         case Kind::engram: p.ssd_bytes += t.bytes; break;
         }
     }
-    // A column is the same expert ID in all 41 layers (packed + scales).
-    // Keep both projections local to that expert and never split a row.
-    const size_t column = moe / experts;
-    size_t left = experts;
+    // Catalog validates identical gate/up, down and paired scales at every layer.
+    constexpr size_t count = moe_layers*experts;
+    const size_t slot = moe / count;
+    const bool prefix = budget.expert_map.empty();
+    if (!prefix && !budget.expert_rank.empty()) throw std::invalid_argument("multiple expert policies");
+    if (!prefix) read_map(budget.expert_map, p);
+    size_t left = count;
     for (int d : {0,1}) {
         const auto info = gpu_info(d);
         const size_t free = std::min(info.hip_free, info.total-info.used);
@@ -62,11 +93,31 @@ Placement plan_placement(const Catalog& catalog, const Budget& budget) {
         if (free < budget.gpu_reserve[d] || free-budget.gpu_reserve[d] < base ||
             free-budget.gpu_reserve[d]-base < overhead)
             throw std::runtime_error("GPU " + std::to_string(d) + " insufficient VRAM");
-        p.gpu_experts[d] = std::min(left, (free-budget.gpu_reserve[d]-base-overhead)/column);
-        p.gpu_bytes[d] = base + p.gpu_experts[d]*column;
-        left -= p.gpu_experts[d];
+        const size_t capacity = (free-budget.gpu_reserve[d]-base-overhead)/slot;
+        if (prefix) {
+            p.gpu_experts[d] = std::min(left, capacity)/moe_layers;
+            p.gpu_slots[d] = p.gpu_experts[d]*moe_layers;
+        } else if (p.gpu_slots[d] > capacity) {
+            throw std::runtime_error("expert map GPU " + std::to_string(d) + " needs " +
+                                     std::to_string(p.gpu_slots[d]) + " slots, available " +
+                                     std::to_string(capacity));
+        }
+        p.gpu_bytes[d] = base + p.gpu_slots[d]*slot;
+        left -= p.gpu_slots[d];
     }
-    p.host_bytes = left*column;
+    if (prefix) {
+        for (auto& row : p.owner) {
+            auto end = std::fill_n(row.begin(), p.gpu_experts[0], 0);
+            end = std::fill_n(end, p.gpu_experts[1], 1);
+            std::fill(end, row.end(), host);
+            if (!budget.expert_rank.empty()) {
+                const auto physical = row;
+                const auto& rank = budget.expert_rank.at(int(&row-p.owner.data())+1);
+                for (int id = 0; id < experts; ++id) row[id] = physical.at(rank[id]);
+            }
+        }
+    }
+    p.host_bytes = left*slot;
     const size_t need = p.host_bytes + budget.readers*scratch_bytes;
     if (budget.host_limit < budget.host_reserve || need > budget.host_limit-budget.host_reserve)
         throw std::runtime_error("RAM cap exceeded; reduce context or workspace");
@@ -119,23 +170,6 @@ struct Entry {
     Tensor tensor;
     std::vector<Slice> slices;
 };
-
-// Keep slices in logical (checkpoint) order, changing only the destination
-// addresses. view() and every packed/scale pair keep using the original ID.
-void permute(Entry& e, const std::array<int,experts>& rank) {
-    size_t stride = e.tensor.bytes/experts;
-    auto physical = std::move(e.slices);
-    e.slices.clear();
-    e.slices.reserve(experts);
-    for (int id = 0; id < experts; ++id) {
-        size_t pos = rank[id]*stride;
-        auto it = std::find_if(physical.begin(),physical.end(),[&](const Slice& s) {
-            return pos >= s.offset && pos < s.offset+s.bytes;
-        });
-        if (it == physical.end()) throw std::logic_error("expert offset");
-        e.slices.push_back({it->arena,it->start+(pos-it->offset),id*stride,stride});
-    }
-}
 
 struct Job {
     const Shard* file;
@@ -260,6 +294,7 @@ struct Model::Impl {
             }
         }
         layout = plan_placement(catalog, budget);
+        std::array<size_t,3> payload{}; // host, GPU0, GPU1 (before arena alignment)
         for (const auto& [name, t] : catalog.tensors()) {
             if (t.kind == Kind::engram || excluded(name,budget)) continue;
             auto& e = entries.emplace(name, Entry{t,{}}).first->second;
@@ -270,25 +305,25 @@ struct Model::Impl {
                 arena.size = (arena.size+255) & ~size_t(255);
                 e.slices.push_back({&arena, arena.size, offset, bytes});
                 arena.size += bytes;
+                payload[d+1] += bytes;
             };
             if (t.kind == Kind::hot) {
                 add(0, 0, t.bytes);
             } else {
-                size_t offset = 0;
-                for (int d : {0,1}) {
-                    const size_t bytes = layout.gpu_experts[d]*(t.bytes/experts);
-                    add(d, offset, bytes);
-                    offset += bytes;
-                }
-                add(host, offset, t.bytes-offset);
-                if (!budget.expert_rank.empty()) {
-                    const std::string prefix = "model.layers.";
-                    if (name.rfind(prefix,0) != 0) throw std::invalid_argument("expert key");
-                    int layer = std::stoi(name.substr(prefix.size()));
-                    permute(e,budget.expert_rank.at(layer));
+                // Walk checkpoint order, not heat order: coalesce adjacent IDs on
+                // the same tier and stream directly to their sole final arena.
+                const auto& row = layout.owner.at(t.expert_layer-1);
+                const size_t stride = t.bytes/experts;
+                for (int first = 0; first < experts;) {
+                    int last = first+1;
+                    while (last < experts && row[last] == row[first]) ++last;
+                    add(row[first], first*stride, (last-first)*stride);
+                    first = last;
                 }
             }
         }
+        if (payload != std::array{layout.host_bytes, layout.gpu_bytes[0], layout.gpu_bytes[1]})
+            throw std::logic_error("resident slices do not match the planned payload");
         for (auto& [key, arena] : arenas) arena.allocate();
         check_ram(layout.host_bytes + budget.readers*scratch_bytes, budget.host_reserve);
         std::vector<Job> work;

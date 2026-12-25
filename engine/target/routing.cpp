@@ -13,7 +13,8 @@ Resident from_model(const Model& m, int layer, int id) {
     auto a = m.weight(p+"gate_up_proj_packed",id);
     auto b = m.weight(p+"down_proj_packed",id);
     int d = a.values.device;
-    if (d != b.values.device || d != a.scales.device || d != b.scales.device)
+    if (d != m.placement().owner.at(layer-1).at(id) || d != b.values.device ||
+        d != a.scales.device || d != b.scales.device)
         throw std::runtime_error("split expert");
     return {d,{reinterpret_cast<const uint32_t (*)[dim/8]>(a.values.data),
                reinterpret_cast<const uint16_t (*)[dim/128]>(a.scales.data),
@@ -144,6 +145,7 @@ struct Routing::Impl {
             r.profile->jobs[0] += a.jobs.size();
             r.profile->jobs[1] += b.jobs.size();
             r.profile->jobs[cpu] += c.jobs.size();
+            for (const auto& j : c.jobs) ++r.profile->cold_m[j.count-1];
         }
         if (observe) observe(layer,r.pos,r.k,ids,gains);
         if (r.trace && layer <= 2) {

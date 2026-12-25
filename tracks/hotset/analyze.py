@@ -3,6 +3,8 @@
 With NumPy and a C++17 compiler this uses the shipped routes.npz, or a new
 build/trace.npz if present. Output in build/: stats.json, report.json, sim.tsv
 and one ASCII layout per policy (41 lines: n0 n1 gpu0_ids... gpu1_ids...).
+--slots N0 N1 writes only hot.txt and block8.txt at those total GPU budgets;
+use a separate --out directory, not the fixed-capacity L5 replay directory.
 
 For GPU replay on oak-direct, first run collect.py with L0 CPU Python, then
 make && make metrics PYTHON=$P. Example: bash run.sh 21 2 1 prefix hot probation
@@ -19,6 +21,7 @@ import numpy as np
 LAYERS, EXPERTS, TOP = 41, 512, 16
 BYTES = 3649536
 GPU0, GPU1 = 26, 101
+SLOTS = (LAYERS*GPU0, LAYERS*GPU1)
 
 
 def default_trace():
@@ -92,21 +95,25 @@ def distribution(counts):
     return np.column_stack([entropy, -slope, r2, p[:, :16].sum(1), p[:, :127].sum(1)])
 
 
-def place(counts, fixed=False, g0=GPU0, g1=GPU1):
+def place(counts, fixed=False, g0=GPU0, g1=GPU1, *, slots=None):
     """Choose residency by marginal cold panels saved. Then balance GPU load."""
     rank = np.argsort(-counts, axis=1, kind="stable")
     heat = np.take_along_axis(counts, rank, 1)
     if fixed:
+        if slots is not None:
+            raise ValueError("fixed layout requires per-layer quotas")
         return [list(map(int, row[:g0+g1])) for row in rank], [g0]*LAYERS
+    if slots is None:
+        slots = (g0*LAYERS, g1*LAYERS)
     # Equal costs. At the global cutoff prefer smaller within-layer rank.
-    order = np.argsort(-heat.T.ravel(), kind="stable")[:(g0+g1)*LAYERS]
+    order = np.argsort(-heat.T.ravel(), kind="stable")[:sum(slots)]
     sizes = np.bincount(order % LAYERS, minlength=LAYERS)
     # L2 measured 114.84 / 147.18 us per 16 W4-F32 experts. Give next
     # GPU0 slot to the most GPU1-heavy layer; take its hottest remaining ID.
     remaining = (heat * (np.arange(EXPERTS) < sizes[:, None])).sum(1)
     imbalance = remaining * 147.18
     cut = np.zeros(LAYERS, int)
-    for _ in range(g0 * LAYERS):
+    for _ in range(slots[0]):
         l = np.where(cut < sizes, imbalance, -np.inf).argmax()
         imbalance[l] -= heat[l, cut[l]] * (114.84 + 147.18)
         cut[l] += 1
@@ -123,7 +130,7 @@ def layouts(train):
     }
 
 
-def save_layout(out, name, placement):
+def save_layout(out, name, placement, slots=SLOTS):
     ids, cut = placement
     owners = np.full((LAYERS, EXPERTS), 2, np.int8)
     with (out / (name + ".txt")).open("w") as f:
@@ -131,7 +138,7 @@ def save_layout(out, name, placement):
             owners[l, a[:n]] = 0
             owners[l, a[n:]] = 1
             print(n, len(a)-n, *a, file=f)
-    if not np.array_equal(np.bincount(owners.ravel())[:2], [LAYERS*GPU0, LAYERS*GPU1]):
+    if not np.array_equal(np.bincount(owners.ravel(), minlength=3)[:2], slots):
         raise ValueError("placement capacity")
     return owners
 
@@ -175,10 +182,20 @@ def main():
     p.add_argument("trace", type=Path, nargs="?", default=default_trace())
     p.add_argument("--out", type=Path, default=Path("build"))
     p.add_argument("--verification", type=Path, help="optional verify_block.py result")
+    p.add_argument("--slots", nargs=2, type=int, metavar=("GPU0", "GPU1"),
+                   help="export train-only maps for target; total slots, not per layer")
     args = p.parse_args()
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
     train, test, meta = read_trace(args.trace)
+    if args.slots is not None:
+        if min(args.slots) < 0 or sum(args.slots) > LAYERS*EXPERTS:
+            p.error("invalid slot budget")
+        counts, _, _ = windows(train)
+        for name, k in (("hot", 1), ("block8", 8)):
+            placement = place(counts[k-1], slots=args.slots)
+            save_layout(out, name, placement, args.slots)
+        return
     owners = {name: save_layout(out, name, placement) for name, placement in layouts(train).items()}
     with (out / "test.txt").open("w") as f:
         for label, ids in test:

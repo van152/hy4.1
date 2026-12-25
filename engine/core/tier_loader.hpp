@@ -15,6 +15,7 @@ constexpr size_t KiB = 1024, MiB = KiB * KiB, GiB = KiB * MiB;
 constexpr size_t page = 4096;
 constexpr size_t heads = 16, row_bytes = 96 * 2;
 constexpr int host = -1;
+constexpr int moe_layers = 41;
 
 class Shard {
 public:
@@ -47,6 +48,7 @@ struct Tensor {
     Kind kind = Kind::hot;
     Encoding encoding = Encoding::plain;
     std::string scale;          // paired BF16 tensor for compressed weights
+    int expert_layer = 0;       // checkpoint layer 1..41 for expert values and scales
 };
 
 struct Table {
@@ -110,11 +112,16 @@ struct Budget {
     // Optional logical ID -> physical slot permutation per MoE layer. Slots
     // still fill GPU0, GPU1, RAM in that order under live capacity checks.
     std::map<int,std::array<int,experts>> expert_rank;
+    // L5 ASCII: one line per layer 1..41, n0 n1 gpu0_ids... gpu1_ids...
+    // Unlisted IDs live only on the host. Empty path keeps the prefix policy.
+    std::string expert_map;
 };
 
 struct Placement {
     std::array<size_t, 2> gpu_bytes{};   // payload, excluding alignment
-    std::array<size_t, 2> gpu_experts{}; // per layer; GPU0 prefix, then GPU1
+    std::array<size_t, 2> gpu_experts{}; // legacy prefix columns only (zero for a map)
+    std::array<size_t, 2> gpu_slots{};   // total layer-experts on each GPU, all policies
+    std::array<std::array<int8_t, experts>, moe_layers> owner{}; // [layer-1][id], host/0/1
     size_t host_bytes = 0;
     size_t ssd_bytes = 0;
 };

@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -101,7 +102,7 @@ struct Measurement {
         calls.push_back(elapsed(start));
         return result;
     }
-    template<class T> static void print(const vector<T>& values) {
+    template<class T> static void print(const T& values) {
         cout << "[";
         for (size_t i = 0; i < values.size(); ++i) cout << (i ? "," : "") << values[i];
         cout << "]";
@@ -137,7 +138,9 @@ struct Measurement {
         cout << R"("other":)" << total-accounted
              << R"(},"nested_moe_us":[)" << p.gpu_us[0] << ',' << p.gpu_us[1] << ',' << p.cpu_us
              << R"(],"unique_jobs":[)" << p.jobs[0] << ',' << p.jobs[1] << ',' << p.jobs[2]
-             << R"(],"pcie_bytes":)" << p.transfers << "}\n";
+             << R"(],"cold_m_1_to_8":)";
+        print(p.cold_m);
+        cout << R"(,"pcie_bytes":)" << p.transfers << "}\n";
     }
 };
 
@@ -304,11 +307,15 @@ int main(int argc, char** argv) try {
                 if (!(file >> rank)) throw std::runtime_error("missing expert ranks");
         if (!(file >> std::ws).eof()) throw std::runtime_error("extra expert ranks");
     }
+    if (const char* path = std::getenv("HY4_EXPERT_MAP")) budget.expert_map = path;
     Model model(catalog,budget);
     auto& p = model.placement();
-    cout << R"({"load_s":)" << elapsed(start)/1e6 << R"(,"ranked":)"
-         << !budget.expert_rank.empty() << R"(,"experts":[)" << p.gpu_experts[0]
-         << ',' << p.gpu_experts[1] << ',' << experts-p.gpu_experts[0]-p.gpu_experts[1]
+    cout << R"({"load_s":)" << elapsed(start)/1e6 << R"(,"ranked":)" << !budget.expert_rank.empty();
+    if (budget.expert_map.empty())
+        cout << R"(,"experts":[)" << p.gpu_experts[0] << ',' << p.gpu_experts[1] << ','
+             << experts-p.gpu_experts[0]-p.gpu_experts[1] << ']';
+    cout << R"(,"expert_slots":[)" << p.gpu_slots[0] << ',' << p.gpu_slots[1] << ','
+         << moe_layers*experts-p.gpu_slots[0]-p.gpu_slots[1]
          << R"(],"payload_bytes":[)" << p.gpu_bytes[0] << ',' << p.gpu_bytes[1] << ',' << p.host_bytes
          << R"(],"capacity":)" << cap << "}\n";
     Target target(catalog,model,cap);

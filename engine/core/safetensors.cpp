@@ -209,11 +209,15 @@ void pair_weights(std::map<std::string, Tensor>& ts) {
         check(s.shape == scale && s.dtype == DType::BF16, "bad scales: " + t.scale);
     }
     check(n_moe == 82 && n_draft == 4 && n_fp8 == 154, "incomplete Hy4.1 quantized weights");
-    for (int i = 1; i <= 41; ++i) {
+    for (int i = 1; i <= moe_layers; ++i) {
         const auto base = "model.layers." + std::to_string(i) + ".mlp.experts.";
         check(ts.at(base + "gate_up_proj_packed").shape == Shape{experts,3072,192} &&
               ts.at(base + "down_proj_packed").shape == Shape{experts,1536,192},
               "wrong expert layout: " + base);
+        for (auto key : {"gate_up_proj_packed", "down_proj_packed"}) {
+            auto& weight = ts.at(base + key);
+            weight.expert_layer = ts.at(weight.scale).expert_layer = i;
+        }
     }
 }
 
