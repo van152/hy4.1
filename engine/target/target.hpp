@@ -21,6 +21,7 @@ struct Profile {
     // Nested, not additive: device event spans and CPU duration inside parallel_moe.
     double gpu_us[2]{}, cpu_us = 0;
     size_t jobs[3]{}, transfers = 0;
+    std::array<size_t,max_batch> cold_m{}; // CPU jobs with exactly m=index+1 active rows
 };
 
 struct Capture {

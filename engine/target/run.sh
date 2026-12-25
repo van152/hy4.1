@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # bash engine/target/run.sh parity | bench [blocks] | speed [blocks] | decode N ID...
+# HY4_EXPERT_MAP=hot (default), block8, prefix (L4), or path to L5 ASCII map.
+# The binary itself accepts a file path; unset means budgeted prefix.
 set -euo pipefail
+start_dir=$PWD
 cd "$(dirname "$0")"
 q=/mnt/z/aiproject/qwen4-infra2
 export PATH="$q/rocm102/bin:$PATH"
 export LD_LIBRARY_PATH="$q/rocm102/lib:${LD_LIBRARY_PATH:-}"
 export CCACHE_DIR=/mnt/z/aiproject/hy4-infra/cache/ccache
-export OMP_NUM_THREADS=12 OMP_PLACES=cores OMP_PROC_BIND=close
+export OMP_NUM_THREADS=${OMP_NUM_THREADS:-12} OMP_PLACES=${OMP_PLACES:-cores} OMP_PROC_BIND=close
+echo "CPU threads: $OMP_NUM_THREADS places: $OMP_PLACES" >&2
 model=${MODEL:-/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4}
 oracle=/mnt/z/aiproject/hy4-infra/wt/L0-oracle-and-spec
 case ${1:-} in
@@ -16,6 +20,21 @@ case ${1:-} in
     *) echo 'usage: bash run.sh parity | bench [blocks] | speed [blocks] | decode N ID...' >&2; exit 2 ;;
 esac
 make -s -j4 >&2
+case ${HY4_EXPERT_MAP:-hot} in
+    prefix) unset HY4_EXPERT_MAP ;;
+    hot|block8)
+        # Match the L4 text-only 38/100-column budget; fit only on L5 train.
+        src=../../tracks/hotset
+        map=build/l5-1558-4100/${HY4_EXPERT_MAP:-hot}.txt
+        if [[ ! -s $map || $src/analyze.py -nt $map || $src/routes.npz -nt $map ]]; then
+            "${PYTHON:-$oracle/.small/bin/python}" "$src/analyze.py" "$src/routes.npz" \
+                --slots 1558 4100 --out "${map%/*}"
+        fi
+        export HY4_EXPERT_MAP=$map ;;
+    /*) ;;
+    *) export HY4_EXPERT_MAP="$start_dir/$HY4_EXPERT_MAP" ;;
+esac
+echo "expert map: ${HY4_EXPERT_MAP:-prefix}" >&2
 guard() {
     local file used busy node fd count=0
     for file in /sys/class/drm/card*/device/mem_info_vram_used; do
@@ -52,7 +71,7 @@ if [[ $1 == parity ]]; then
     echo "trace $dir" >&2
     set -- parity "$dir"
 fi
-python3 "$q/cache/gpu_lock.py" --owner L4-e2e-target-engine -- timeout 30s \
+python3 "$q/cache/gpu_lock.py" --owner L8-hotset-and-panel-gemm -- timeout 30s \
     bash -c 'set -eu; guard locked; exec build/target "$@"' _ "$model" "$@"
 if [[ $1 == parity ]]; then
     "${PYTHON:-$oracle/.small/bin/python}" compare.py "$dir" "${GOLD:-$oracle/build-gold/full.npz}" "${EXTENDED:-}"
