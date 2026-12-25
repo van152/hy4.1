@@ -62,9 +62,19 @@ class Scripted:
 def pipe_worker():
     # CPU protocol peer for the real asyncio subprocess adapter.
     tip = []
-    print('{"capacity":4096}')
+    print('{"capacity":4096,"profile":"global","profile_epoch":0}')
+    epoch = 0
     print("ready 4096")
     for line in sys.stdin:
+        if line.startswith("profile "):
+            _, name = line.split()
+            tip = []
+            if name == "math":
+                print("profile-error")
+            else:
+                epoch += 1
+                print("profile", name, epoch + (name == "chat"), 30, 150)
+            continue
         limit, reuse, *prompt = map(int, line.split())
         n = 0
         while reuse and n+1 < len(prompt) and n < len(tip) and prompt[n] == tip[n]:
@@ -216,6 +226,49 @@ class HTTPTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(b'"error"', body)
         self.assertNotIn(b"[DONE]", body)
 
+    async def test_profile_boundary(self):
+        path = "/v1/expert-profile"
+        self.assertEqual((await self.send({"profile": "code"}, path))[0], 400)
+        cmd = [sys.executable, "-u", "-m", "engine.server.test_http", "--worker"]
+        worker = await Worker.launch(cmd, 4096)
+        self.addAsyncCleanup(worker.close)
+        self.app.worker = worker
+        for data in ({"profile": "../bad"}, {"profile": []}, {"profile": "zh", "other": 0}):
+            self.assertEqual((await self.send(data, path))[0], 400)
+
+        async def cached():
+            data = request(messages=[dict(role="user", content="hello")], reasoning_effort="no_think")
+            status, _, raw = await self.send(data, session="trusted")
+            self.assertEqual(status, 200)
+            return json.loads(raw)["usage"]["prompt_tokens_details"]["cached_tokens"]
+
+        self.assertEqual(await cached(), 0)
+        self.assertEqual(await cached(), 4)
+        status, _, raw = await self.send({"profile": "code_zh"}, path)
+        self.assertEqual((status, json.loads(raw)),
+                         (200, dict(profile="code_zh", epoch=1, swaps=[30, 150])))
+        self.assertEqual(await cached(), 0)
+        _, _, raw = await self.send({"profile": "code_zh"}, path)
+        self.assertEqual(json.loads(raw), dict(profile="code_zh", epoch=1, swaps=[0, 0]))
+        self.assertEqual(await cached(), 4)
+        self.assertEqual((await self.send({"profile": "math"}, path))[0], 503)
+        self.assertEqual((worker.profile, worker.epoch, worker.ready), ("code_zh", 1, True))
+        self.assertEqual(await cached(), 0)
+        self.assertEqual((await self.send({"profile": "chat"}, path))[0], 503)
+        self.assertFalse(worker.ready)
+        self.assertEqual(worker.epoch, 1)
+
+    async def test_profile_busy(self):
+        self.worker.resume.clear()
+        task = asyncio.create_task(self.send(request()))
+        await asyncio.wait_for(self.worker.waiting.wait(), 3)
+        try:
+            status, _, _ = await self.send({"profile": "zh"}, "/v1/expert-profile")
+            self.assertEqual(status, 429)
+        finally:
+            self.worker.resume.set()
+            await task
+
     async def test_worker_reuse_and_drain(self):
         cmd = [sys.executable, "-u", "-m", "engine.server.test_http", "--worker"]
         worker = await Worker.launch(cmd, 4096)
@@ -259,6 +312,24 @@ class HTTPTests(unittest.IsolatedAsyncioTestCase):
             await worker.run(list(range(12)), 3, False, fail)
         self.assertTrue(worker.ready)
         self.assertEqual(await run("helloAB"), 0)
+
+    @unittest.skipUnless(os.getenv("HY4_TEST_CPU"), "Optional compiled CPU worker")
+    async def test_native_profile(self):
+        fixture = Path(os.environ["HY4_TEST_CPU"]).resolve()
+        worker = await Worker.launch([str(fixture), "_", "serve", "128", "--profile", "code"], 128)
+        self.addAsyncCleanup(worker.close)
+        self.assertEqual(worker.profile, "code")
+        hits = []
+
+        async def consume(keep, ids):
+            hits.append(keep)
+            return True
+
+        for _ in range(2):
+            await worker.run([1, 2, 3], 1, True, consume)
+        self.assertEqual(await worker.morph("zh"), dict(profile="zh", epoch=1, swaps=[3, 5]))
+        await worker.run([1, 2, 3], 1, True, consume)
+        self.assertEqual(hits, [0, 2, 0])
 
     @unittest.skipUnless(os.getenv("HY4_TEST_MODEL") and os.getenv("HY4_TEST_CPU"),
                          "Optional Hy tokenizer and compiled test_decode fixture")

@@ -38,6 +38,9 @@ public:
     // Long sessions keep a 512-token SWA window plus speculative guard rows.
     Target(const Catalog&, const Model&, int capacity, PlacementFn = {}, RouteFn = {}, Config = {});
     ~Target();
+    // Like append/rewind, single caller only. Retire the request and rewind
+    // to zero first. No borrowed expert views may survive this boundary.
+    MorphResult morph(Model&, const std::string& name);
     void enable_graphs(bool enabled); // SWA, K1 only
     int tail() const;
     // Scratch pass: consumes the current output lease; never advances history.
@@ -55,6 +58,8 @@ public:
     void rewind(int length);
     Capture capture() const;
 private:
+    const Model* bound_ = nullptr;
+    bool custom_ = false;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

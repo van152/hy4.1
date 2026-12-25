@@ -119,6 +119,7 @@ class Routing {
 public:
     Routing(Weights, PlacementFn, RouteFn);
     ~Routing();
+    void rebind();
     void screen(const Run&, int layer, const float* packet, float* merged);
     void apply(const Run&, int layer, const float* packet, float* merged,
                const std::function<void()>& shared);

@@ -1,5 +1,8 @@
-#include "expert_plan.hpp"
+#include "expert_morph.hpp"
+#ifndef HY4_LOADER_TEST
 #include "hip_util.hpp"
+#include <sys/mman.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -8,7 +11,6 @@
 #include <limits>
 #include <mutex>
 #include <sstream>
-#include <sys/mman.h>
 #include <thread>
 
 namespace hy4 {
@@ -17,11 +19,13 @@ namespace {
 constexpr size_t chunk = reader_chunk;
 constexpr size_t scratch_bytes = reader_scratch;
 
+#ifndef HY4_LOADER_TEST
 size_t sys_value(const std::string& path) {
     size_t n;
     if (!(std::ifstream(path) >> n)) throw std::runtime_error("cannot read " + path);
     return n;
 }
+#endif
 
 void check_ram(size_t need, size_t reserve) {
     const size_t available = available_ram();
@@ -97,14 +101,15 @@ Placement plan_placement(const Catalog& catalog, const Budget& budget) {
     constexpr size_t slot = expert_bytes;
     if (moe != count*slot) throw std::runtime_error("unexpected expert payload");
     const bool ordered = !budget.expert_order.empty();
-    if (int(ordered)+!budget.expert_map.empty()+!budget.expert_rank.empty() > 1)
-        throw std::invalid_argument("multiple expert policies");
+    check_policy(budget);
     std::array<size_t,2> room{};
     for (int d : {0,1}) {
         const auto info = gpu_info(d);
         room[d] = expert_room(budget,d,hot[d],info.total,info.used,info.hip_free);
     }
-    if (ordered) {
+    if (!budget.expert_profile.empty()) {
+        plan_profile(p,budget,room);
+    } else if (ordered) {
         std::ifstream order(budget.expert_order);
         if (!order) throw std::runtime_error("cannot open expert order: "+budget.expert_order);
         if (split) plan_split(&order,p,budget,room);
@@ -136,8 +141,8 @@ Placement plan_placement(const Catalog& catalog, const Budget& budget) {
     check_slots(p,room,count);
     for (int d : {0,1}) p.gpu_bytes[d] = hot[d]+p.gpu_slots[d]*slot;
     p.host_bytes = (count-p.gpu_slots[0]-p.gpu_slots[1])*slot;
-    const size_t need = p.host_bytes + budget.readers*scratch_bytes;
-    if (!ram_fits(budget.host_limit,need,budget.host_reserve))
+    const size_t need = p.host_bytes + staging_bytes(budget);
+    if (!ram_fits(ram_limit(budget),need,budget.host_reserve))
         throw std::runtime_error("RAM cap exceeded; reduce context or workspace");
     check_ram(need, budget.host_reserve);
     return p;
@@ -187,6 +192,7 @@ struct Slice {
 struct Entry {
     Tensor tensor;
     std::vector<Slice> slices;
+    size_t part = 0;
 };
 
 struct Job {
@@ -253,6 +259,7 @@ void stream(const std::vector<Job>& work, const Budget& budget) {
 
 }  // namespace
 
+#ifndef HY4_LOADER_TEST
 size_t available_ram() {
     std::ifstream in("/proc/meminfo");
     std::string name;
@@ -278,6 +285,7 @@ GpuInfo gpu_info(int device) {
     if (used > physical) throw std::runtime_error("invalid VRAM telemetry: " + path);
     return {name, id, physical, used, free};
 }
+#endif
 
 Pinned::Pinned(size_t bytes) : ptr_(nullptr), size_(bytes) {
     if (!bytes) throw std::invalid_argument("empty staging buffer");
@@ -301,6 +309,32 @@ struct Model::Impl {
     Placement layout;
     std::map<std::pair<int, std::string>, Arena> arenas;
     std::map<std::string, Entry> entries;
+    Budget profile_budget;
+    PartBytes sizes{};
+    std::vector<Panel> panels;
+    bool poisoned = false;
+
+    void index_panels(const Budget& budget) {
+        profile_budget = budget;
+        panels.resize(moe_layers*experts);
+        // Sorted tensor names give the same four parts in each layer.
+        // Build from final slices only once, after all arenas are stable.
+        std::array<size_t,moe_layers> parts{};
+        for (auto& [name,e] : entries) {
+            if (e.tensor.kind != Kind::expert) continue;
+            int l = e.tensor.expert_layer-1;
+            size_t stride = e.tensor.bytes/experts;
+            e.part = parts.at(l)++;
+            auto& bytes = sizes.at(e.part);
+            if (bytes && bytes != stride) throw std::logic_error("expert shape: "+name);
+            bytes = stride;
+            for (const auto& s : e.slices)
+                for (size_t i = 0; i < s.bytes; i += stride)
+                    panels.at(l*experts+(s.offset+i)/stride)[e.part] = s.arena->ptr+s.start+i;
+        }
+        for (int l = std::max(1,budget.first_layer); l < budget.end_layer; ++l)
+            if (parts[l-1] != sizes.size()) throw std::logic_error("incomplete expert panel");
+    }
 
     void load(const Catalog& catalog, Budget budget) {
         for (const auto& [layer,rank] : budget.expert_rank) {
@@ -318,7 +352,7 @@ struct Model::Impl {
             auto& e = entries.emplace(name, Entry{t,{}}).first->second;
             auto add = [&](int d, size_t offset, size_t bytes) {
                 if (!bytes) return;
-                auto& arena = arenas[{d, d == host ? "" : t.file->path}];
+                auto& arena = arenas[{d, d == host ? "" : e.tensor.file->path}];
                 arena.device = d;
                 arena.size = (arena.size+255) & ~size_t(255);
                 e.slices.push_back({&arena, arena.size, offset, bytes});
@@ -343,7 +377,7 @@ struct Model::Impl {
         if (payload != std::array{layout.host_bytes, layout.gpu_bytes[0], layout.gpu_bytes[1]})
             throw std::logic_error("resident slices do not match the planned payload");
         for (auto& [key, arena] : arenas) arena.allocate();
-        check_ram(layout.host_bytes + budget.readers*scratch_bytes, budget.host_reserve);
+        check_ram(layout.host_bytes + staging_bytes(budget), budget.host_reserve);
         std::vector<Job> work;
         for (const auto& [name, e] : entries) {
             // Read contiguous chunks even when a scale tensor scatters to
@@ -360,6 +394,7 @@ struct Model::Impl {
             return a.offset < b.offset;
         });
         stream(work, budget);
+        if (!layout.expert_profile.empty()) index_panels(budget);
         check_ram(0, budget.host_reserve);
         for (int d : {0,1}) {
             auto g = gpu_info(d);
@@ -376,19 +411,88 @@ struct Model::Impl {
     }
 };
 
-Model::Model(const Catalog& catalog, Budget budget) : impl_(std::make_unique<Impl>()) {
+Model::Model(const Catalog& catalog, Budget budget)
+    : profiled_(!budget.expert_profile.empty()), impl_(std::make_unique<Impl>()) {
     DeviceGuard guard;
     impl_->load(catalog, budget);
 }
 
 Model::~Model() = default;
-const Placement& Model::placement() const { return impl_->layout; }
+const Placement& Model::placement() const {
+    if (impl_->poisoned) throw ProfileFatal();
+    return impl_->layout;
+}
+
+MorphResult Model::morph(const std::string& name, const std::function<void()>& rebind) {
+    auto& m = *impl_;
+    auto& live = m.layout;
+    if (m.poisoned) throw ProfileFatal();
+    if (live.expert_profile.empty()) throw std::invalid_argument("start with --profile first");
+    if (name == live.expert_profile) return {live.profile_epoch,{}};
+    auto b = m.profile_budget;
+    b.expert_profile = name;
+    // No reallocation and no second spend of the Q8 credit. Re-plan with
+    // exactly the already resident slots, not today's transient free memory.
+    b.kv_credit = 0;
+    b.base_slots = live.gpu_slots;
+    check_ram(morph_workspace,b.host_reserve);
+    if (!ram_fits(ram_limit(b),live.host_bytes+morph_workspace,b.host_reserve))
+        throw std::runtime_error("profile RAM cap");
+    Placement desired;
+    plan_profile(desired,b,{live.gpu_slots[0]*expert_bytes,live.gpu_slots[1]*expert_bytes});
+    auto pairs = profile_delta(live,desired);
+    DeviceGuard guard;
+    auto drain = [] {
+        for (int d : {0,1}) {
+            HY4_HIP(hipSetDevice(d));
+            HY4_HIP(hipDeviceSynchronize());
+        }
+    };
+    try { drain(); }
+    catch (...) {
+        m.poisoned = true;
+        throw ProfileFatal();
+    }
+    Pinned stage(2*expert_bytes);
+    check_ram(0,b.host_reserve);
+    auto read = [](int d, void* dst, const void* src, size_t n) {
+        HY4_HIP(hipSetDevice(d));
+        HY4_HIP(hipMemcpy(dst,src,n,hipMemcpyDeviceToHost));
+    };
+    auto write = [](int d, void* dst, const void* src, size_t n) {
+        HY4_HIP(hipSetDevice(d));
+        HY4_HIP(hipMemcpy(dst,src,n,hipMemcpyHostToDevice));
+    };
+    try {
+        return exchange_profile(live,m.panels,m.sizes,pairs,name,stage.data(),stage.size(),
+                                read,write,[&] { rebind(); drain(); });
+    } catch (const ProfileFatal&) {
+        m.poisoned = true;
+        throw;
+    } catch (...) {
+        // Even a recoverable partial DMA must have retired before the
+        // scratch is freed or the old epoch can accept a new request.
+        try { drain(); }
+        catch (...) {
+            m.poisoned = true;
+            throw ProfileFatal();
+        }
+        throw;
+    }
+}
 
 View Model::view(const std::string& name, int id) const {
     const auto& e = impl_->entries.at(name);
     const bool moe = e.tensor.kind == Kind::expert;
     if (moe ? id < 0 || id >= int(experts) : id != -1) throw std::out_of_range("expert ID");
     const size_t bytes = moe ? e.tensor.bytes/experts : e.tensor.bytes;
+    if (impl_->poisoned) throw ProfileFatal();
+    if (moe && !impl_->panels.empty()) {
+        int l = e.tensor.expert_layer-1;
+        auto ptr = impl_->panels.at(l*experts+id)[e.part];
+        if (!ptr) throw std::logic_error("incomplete panel: "+name);
+        return {ptr,bytes,impl_->layout.owner[l][id]};
+    }
     const size_t offset = moe ? size_t(id)*bytes : 0;
     for (const auto& s : e.slices) {
         if (offset >= s.offset && offset-s.offset+bytes <= s.bytes)

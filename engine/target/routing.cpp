@@ -116,8 +116,15 @@ struct Routing::Impl {
             HY4_HIP(hipSetDevice(d));
             Weights local{w.c,w.m,d};
             download(map[l].bias,local.fp(name,experts),sizeof(map[l].bias));
+        }
+        bind(place);
+    }
+
+    void bind(const PlacementFn& place) {
+        for (int l = 1; l < layers; ++l) {
+            int d = layer_device(topology,l);
             for (int id = 0; id < experts; ++id) {
-                auto a = place ? place(l,id) : from_model(w.m,l,id);
+                auto a = place ? place(l,id) : from_model(weights.m,l,id);
                 int owner = a.device == host ? cpu : a.device;
                 if (a.device < host || a.device > 1 || !a.view.gu || !a.view.down ||
                     !a.view.gu_scale || !a.view.down_scale)
@@ -248,6 +255,7 @@ struct Routing::Impl {
 Routing::Routing(Weights w, PlacementFn p, RouteFn f)
     : impl_(std::make_unique<Impl>(w,std::move(p),std::move(f))) {}
 Routing::~Routing() = default;
+void Routing::rebind() { impl_->bind({}); }
 void Routing::screen(const Run& r, int layer, const float* packet, float* merged) {
     impl_->screen(r,layer,packet,merged);
 }

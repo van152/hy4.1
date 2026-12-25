@@ -349,9 +349,31 @@ Target::Target(const Catalog& c, const Model& m, int cap, PlacementFn p, RouteFn
     if (cfg.chunk && (p || f)) throw std::invalid_argument("custom hooks require decode-only mode");
     DeviceGuard guard;
     HY4_HIP(hipSetDevice(0));
-    impl_ = std::make_unique<Impl>(Weights{c,m},cap,std::move(p),std::move(f),cfg);
+    custom_ = bool(p);
+    if (m.profiled_) {
+        if (m.bound_.test_and_set()) throw std::logic_error("profiled model already bound");
+        bound_ = &m;
+    }
+    try {
+        impl_ = std::make_unique<Impl>(Weights{c,m},cap,std::move(p),std::move(f),cfg);
+    } catch (...) {
+        if (bound_) bound_->bound_.clear();
+        throw;
+    }
 }
-Target::~Target() = default;
+Target::~Target() {
+    impl_.reset();
+    if (bound_) bound_->bound_.clear();
+}
+
+MorphResult Target::morph(Model& model, const string& name) {
+    if (&model != bound_ || custom_ || length() || impl_->last)
+        throw std::logic_error("profile change requires an idle, native profiled target");
+    return model.morph(name,[&] {
+        impl_->routing.rebind();
+        if (impl_->bulk) impl_->bulk->rebind(model);
+    });
+}
 int Target::tail() const { return impl_->tail().w.device; }
 void Target::enable_graphs(bool enabled) {
     impl_->front.graphs = impl_->tail().graphs = enabled;

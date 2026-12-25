@@ -1,5 +1,6 @@
 #pragma once
 #include "../target/decode.hpp"
+#include "../core/expert_morph.hpp"
 #include <istream>
 #include <ostream>
 #include <sstream>
@@ -9,12 +10,33 @@ namespace hy4::server {
 // Private lock-step protocol over pipes. Each response is at most one
 // completed prefill/verify block ahead. No model or socket reader thread.
 template<class Backend, class Generate>
-void serve(Backend& target, int capacity, Generate generate, std::istream& in, std::ostream& out) {
+void serve(Backend& target, int capacity, Generate generate, std::istream& in, std::ostream& out,
+           std::function<MorphResult(const std::string&)> morph = {}) {
     std::vector<int> tip;
     std::string line;
     out << "ready " << capacity << std::endl;
     while (std::getline(in,line)) {
         std::istringstream req(line);
+        // Only the top-level loop can take this command, never a block ACK.
+        // An owner change can alter FP32 merge order: retire KV even if a
+        // recoverable copy fault later rolls the profile back.
+        if (line.rfind("profile ",0) == 0) {
+            std::string name = line.substr(8);
+            target.rewind(0);
+            tip.clear();
+            try {
+                profile_index(name);
+                if (!morph) throw std::logic_error("no profile support");
+                auto result = morph(name);
+                out << "profile " << name << ' ' << result.epoch << ' '
+                    << result.swaps[0] << ' ' << result.swaps[1] << std::endl;
+            } catch (const ProfileFatal&) {
+                throw;
+            } catch (const std::exception&) {
+                out << "profile-error" << std::endl;
+            }
+            continue;
+        }
         int count, reuse, id;
         if (!(req >> count >> reuse) || count < 1 || count >= capacity ||
             (reuse != 0 && reuse != 1)) throw std::invalid_argument("worker request");

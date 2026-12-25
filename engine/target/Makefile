@@ -11,9 +11,13 @@ objects := build/target.o build/spec.o build/routing.o build/memory.o build/ops.
 .PHONY: all deps cpu-check
 all: build/target
 
-cpu-check: build/test_decode build/test_kv
+cpu-check: build/test_decode build/test_kv build/test_profiles build/profiles.bin
 	./build/test_decode
 	./build/test_kv
+	./build/test_profiles build/profiles.bin
+
+build/test_profiles: test_profiles.cpp layout.hpp ../core/expert_morph.hpp | build
+	$(CXX) $(FLAGS) -MMD -MP $< -o $@
 
 build/test_kv: test_kv.cpp layout.hpp ../kv.hpp ../core/expert_plan.hpp ../prefill/history.hpp | build
 	$(CXX) $(FLAGS) -MMD -MP $< -o $@
@@ -45,7 +49,10 @@ build/ops.o: ops.hip ops.hpp ../kv.hpp ../geometry.hpp $(wildcard ../kernels/*.h
 build/libtarget.a: $(objects)
 	$(AR) rcs $@ $^
 
-build/target: build/main.o build/libtarget.a deps
+build/profiles.bin: ../../tracks/hotset/profiles.bin | build
+	cp $< $@
+
+build/target: build/main.o build/libtarget.a build/profiles.bin deps
 	hipcc $(ARCH) build/main.o build/libtarget.a $(kernels) ../runtime/build/libhy4_runtime.a ../core/build/libhy4_tier.a \
 	    -lgomp -l:libjansson.so.4 -pthread -o $@
 

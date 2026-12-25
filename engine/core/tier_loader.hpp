@@ -2,8 +2,10 @@
 #include "../geometry.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -127,6 +129,8 @@ struct Budget {
     std::string expert_map;
     // Alternative train-only priority order; use actual layer-slot capacity.
     std::string expert_order;
+    // Opt-in L5 named policy. The bank is deployed next to the executable.
+    std::string expert_profile, profile_file;
     std::array<size_t,2> base_slots{SIZE_MAX,SIZE_MAX};
     size_t kv_credit = 0; // GPU0 bytes already saved in gpu_reserve[0], not a second discount
     bool reinvest = true;
@@ -142,7 +146,16 @@ struct Placement {
     std::array<std::array<int8_t, experts>, moe_layers> owner{}; // [layer-1][id], host/0/1
     size_t host_bytes = 0;
     size_t ssd_bytes = 0;
+    std::string expert_profile;
+    uint64_t profile_epoch = 0;
     Topology topology = Topology::A0;
+};
+
+namespace target { class Target; }
+
+struct MorphResult {
+    uint64_t epoch;
+    std::array<size_t,2> swaps;
 };
 
 // Dry run; Model repeats this check immediately before allocation.
@@ -161,6 +174,11 @@ public:
     Weight weight(const std::string& name, int expert_id = -1) const;
 
 private:
+    // Only the idle, exclusive Target may invalidate borrowed expert views.
+    friend class target::Target;
+    const bool profiled_;
+    mutable std::atomic_flag bound_ = ATOMIC_FLAG_INIT;
+    MorphResult morph(const std::string&, const std::function<void()>& rebind);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

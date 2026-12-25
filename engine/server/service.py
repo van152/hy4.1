@@ -6,6 +6,7 @@ import uuid
 
 import h11
 
+from .backend import PROFILES
 from .codec import EOS, Invalid, loads, parse, require
 from .parser import OutputError, Parser
 
@@ -171,7 +172,8 @@ class Service:
         if request.method == b"GET" and path in (b"/health/live", b"/health/ready"):
             ok = path == b"/health/live" or (self.worker.ready and not self.active)
             return await http.reply(200 if ok else 503, {"ok": ok})
-        if path != b"/v1/chat/completions" or request.method != b"POST":
+        morph = path == b"/v1/expert-profile"
+        if request.method != b"POST" or not (morph or path == b"/v1/chat/completions"):
             return await http.reply(404, error(404, "Unknown endpoint"))
         if self.active:
             return await http.reply(429, error(429, "One active sequence; retry later"))
@@ -184,7 +186,18 @@ class Service:
         require(not session or len(session) <= 128, "Session key too long")
         self.active = True
         try:
-            chat = parse(loads(body.decode("utf-8")), self.model)
+            data = loads(body.decode("utf-8"))
+            if morph:
+                require(b"content-type" in headers and b"origin" not in headers,
+                        "Local JSON client required")
+                require(isinstance(data, dict) and set(data) == {"profile"}
+                        and data["profile"] in PROFILES, "Expected a known profile")
+                require(getattr(self.worker, "profile", None), "Start with --profile first")
+                if data["profile"] != self.worker.profile:
+                    self.domain = None
+                result = await self.worker.morph(data["profile"])
+                return await http.reply(200, result)
+            chat = parse(data, self.model)
             prompt = await asyncio.to_thread(self.codec.encode, chat)
             require(prompt and len(prompt)+chat.limit <= self.worker.capacity, "Context limit exceeded")
             # Process-local fixed model, tokenizer, template, text positions

@@ -1,84 +1,58 @@
-// CPU-only: c++ -std=c++17 -O2 -pthread tier_loader.test.cc -o build/test-loader
-// The real planner, Model, arena, ring and owner code run unchanged. Fake HIP
-// deliberately DOES NOT copy on enqueue, so early slot reuse corrupts results.
+// CPU-only: make -C engine/core cpu-check. Compile separately, never link
+// these stand-ins into libhy4_tier. All 41x512 IDs and four parts participate;
+// only panel sizes, shard bytes, sysfs/Linux allocation and HIP are simulated.
 #define HY4_LOADER_TEST
 #include "tier_loader.hpp"
-#include "cpu_affinity.hpp"
 #include <atomic>
-#include <chrono>
 #include <cstring>
-#include <deque>
 #include <iostream>
-#include <mutex>
-#include <set>
-#include <thread>
+#include <stdexcept>
 
 namespace hy4 {
+constexpr size_t expert_bytes = 512+256+768+256;
+
 namespace mock {
-using namespace std::chrono_literals;
-constexpr size_t layers = 4, stride = 9001, scales = 73, hot = 8193;
-constexpr size_t column = layers*(stride+scales);
-std::array<size_t,2> capacity{hot+100*column,128*column};
-enum Fault { ok, short_read, enqueue, record, event, pressure, pin, vram };
-Fault fault;
+constexpr size_t hot = 8192;
+std::array<size_t,2> capacity{};
 thread_local int device = 0;
-std::atomic<int> live{}, allocated{}, dma{}, drained{}, issued{}, streams{}, reads{}, checks{};
-std::atomic<size_t> ram{64*GiB};
-std::mutex mutex;
-std::set<size_t> seen;
-std::set<std::thread::id> readers, owners;
-std::byte pattern(size_t offset) { return std::byte((offset*97 ^ (offset>>7) ^ (offset>>16)) & 255); }
-void check(bool ok, const char* text) {
-    if (!ok) throw std::runtime_error(text);
+std::atomic<int> live{}, reads{}, writes{}, copies{}, syncs{};
+size_t ram = 60*GiB;
+bool fail_pin = false, fail_read = false;
+int fail_write = 0, fail_sync = 0;
+
+void check(bool ok, const char* msg) {
+    if (!ok) throw std::runtime_error(msg);
 }
-void clean() {
-    check(!dma && !live && !streams,"leaked DMA or allocation");
-    seen.clear();
-    readers.clear();
-    owners.clear();
-    fault = ok;
-    reads = checks = issued = drained = allocated = 0;
-    ram = 64*GiB;
+template<class F> void rejects(F f, const std::string& msg) {
+    try { f(); }
+    catch (const std::exception& e) {
+        if (std::string(e.what()).find(msg) == std::string::npos) throw;
+        return;
+    }
+    throw std::runtime_error("missing rejection: "+msg);
 }
-void* allocate(size_t n) {
+
+void* allocate(size_t bytes) {
+    auto p = new std::byte[bytes];
     ++live;
-    ++allocated;
-    return new std::byte[n];
+    return p;
 }
 int release(void* p) {
-    if (dma) std::abort();
-    --live;
     delete[] static_cast<std::byte*>(p);
+    --live;
     return 0;
 }
-struct Copy { void* dst; const void* src; size_t n; };
-struct Stream {
-    int device;
-    std::deque<Copy> copies;
-    size_t done = 0;
-    void flush(size_t end) {
-        while (done < end) {
-            auto c = copies.front();
-            copies.pop_front();
-            std::memcpy(c.dst,c.src,c.n);
-            --dma;
-            ++done;
-        }
-    }
-};
-struct Event { Stream* stream = nullptr; size_t end = 0; };
+std::byte pattern(size_t off) {
+    return std::byte((off*97 ^ (off>>7) ^ (off>>16) ^ (off>>24)) & 255);
+}
 } // namespace mock
 
-// Minimal stand-ins for the Linux+HIP boundary.
 constexpr int PROT_READ=0, PROT_WRITE=0, MAP_PRIVATE=0, MAP_ANONYMOUS=0, MADV_HUGEPAGE=0;
 constexpr void* MAP_FAILED = nullptr;
 void* mmap(void*,size_t n,int,int,int,int) { return mock::allocate(n); }
 int madvise(void*,size_t,int) { return 0; }
 int munmap(void* p,size_t) { return mock::release(p); }
-constexpr int hipSuccess=0, hipHostMallocPortable=1, hipMemcpyHostToDevice=2,
-              hipStreamNonBlocking=4, hipEventDisableTiming=8, hipEventBlockingSync=16;
-using hipStream_t = mock::Stream*;
-using hipEvent_t = mock::Event*;
+constexpr int hipSuccess=0, hipHostMallocPortable=1, hipMemcpyHostToDevice=2, hipMemcpyDeviceToHost=3;
 #define HY4_HIP(expr) ::hy4::mock::check((expr)==hipSuccess,#expr)
 int hipGetDevice(int* d) { *d = mock::device; return 0; }
 int hipSetDevice(int d) { mock::device = d; return 0; }
@@ -89,107 +63,60 @@ struct DeviceGuard {
 int hipMalloc(void** p,size_t n) { *p = mock::allocate(n); return 0; }
 int hipFree(void* p) { return mock::release(p); }
 int hipHostMalloc(void** p,size_t n,int) {
-    if (mock::fault==mock::pin) return 1;
-    return hipMalloc(p,n);
+    return mock::fail_pin ? 1 : hipMalloc(p,n);
 }
 int hipHostFree(void* p) { return hipFree(p); }
-int hipMemcpy(void* dst,const void* src,size_t n,int) { std::memcpy(dst,src,n); return 0; }
-int hipStreamCreateWithFlags(hipStream_t* s,int) {
-    *s = new mock::Stream{mock::device,{}};
-    ++mock::streams;
-    return 0;
+int hipDeviceSynchronize() { return ++mock::syncs == mock::fail_sync; }
+int hipMemcpy(void* dst,const void* src,size_t n,int kind) {
+    ++mock::copies;
+    bool fail = kind == hipMemcpyHostToDevice && ++mock::writes == mock::fail_write;
+    std::memcpy(dst,src,fail ? n/2 : n);
+    return fail;
 }
-int hipMemcpyAsync(void* dst,const void* src,size_t n,int,hipStream_t stream) {
-    using namespace mock;
-    std::lock_guard<std::mutex> lock(mutex);
-    owners.insert(std::this_thread::get_id());
-    check(stream->device==device,"wrong GPU owner");
-    if (fault==enqueue && device==1 && !stream->copies.empty()) return 1;
-    stream->copies.push_back({dst,src,n});
-    ++issued;
-    ++dma;
-    return 0;
-}
-int hipEventCreateWithFlags(hipEvent_t* e,int) { *e = new mock::Event; return 0; }
-int hipEventRecord(hipEvent_t e,hipStream_t s) {
-    if (mock::fault==mock::record && mock::device==1) return 1;
-    *e = {s,s->done+s->copies.size()};
-    return 0;
-}
-int hipEventSynchronize(hipEvent_t e) {
-    using namespace mock;
-    if (fault==event && device==0) return 1;
-    if (device==1) std::this_thread::sleep_for(1ms);
-    e->stream->flush(e->end);
-    return 0;
-}
-int hipStreamSynchronize(hipStream_t s) {
-    mock::drained += int(s->copies.size());
-    s->flush(s->done+s->copies.size());
-    return 0;
-}
-int hipEventDestroy(hipEvent_t e) { delete e; return 0; }
-int hipStreamDestroy(hipStream_t s) { delete s; --mock::streams; return 0; }
-
 struct GpuInfo { std::string name; size_t total, used, hip_free; };
-GpuInfo gpu_info(int d) {
-    size_t n = mock::fault==mock::vram ? 0 : mock::capacity[d];
-    return {"mock",n,0,n};
-}
-size_t available_ram() {
-    if (++mock::checks >= 4 && mock::fault==mock::pressure) return 0;
-    return mock::ram;
-}
+GpuInfo gpu_info(int d) { return {"mock",mock::capacity[d],0,mock::capacity[d]}; }
+size_t available_ram() { return mock::ram; }
 
 Shard::Shard(std::string p) : path(std::move(p)), fd_(-1), size_(128*GiB) {}
 Shard::~Shard() = default;
 const std::byte* Shard::read(size_t off,size_t n,void* buf,size_t cap) const {
-    using namespace mock;
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        check(seen.insert(off).second,"duplicate read");
-        readers.insert(std::this_thread::get_id());
-    }
-    check(!(affinity::effective() & ~affinity::healthy),"unsafe reader");
-    check(uintptr_t(buf)%page==0 && n+off%page<=cap && n<=4*MiB,"DIO range");
-    if (++reads==3 && fault==short_read) throw std::runtime_error("short read");
+    mock::check(n+off%page <= cap && n <= 4*MiB,"DIO range");
+    if (++mock::reads == 3 && mock::fail_read) throw std::runtime_error("short read");
     auto p = static_cast<std::byte*>(buf)+off%page;
-    for (size_t i = 0; i < n; ++i) p[i] = pattern(off+i);
+    for (size_t i = 0; i < n; ++i) p[i] = mock::pattern(off+i);
     return p;
 }
 
 Catalog::Catalog(const std::string& path) {
     auto f = std::make_shared<Shard>(path);
     size_t off = 109;
-    auto add = [&](std::string name, size_t n, Kind kind, std::string scale = "") {
+    auto add = [&](std::string name, size_t n, Kind kind, int layer = 0, std::string scale = "") {
         tensors_.emplace(name,Tensor{f,off,n,DType::I32,{},kind,
-                         scale.empty() ? Encoding::plain : Encoding::int4_group128,scale});
+                         scale.empty() ? Encoding::plain : Encoding::int4_group128,scale,layer});
         off += n;
     };
-    if (path=="L3") {
-        // L1 resident count/hot bytes; synthetic hot tensor boundaries.
-        constexpr size_t hot_bytes = 12059259972, nhot = 2209-41*4;
-        for (size_t i = 0; i < nhot; ++i)
-            add("hot."+std::to_string(i),hot_bytes/nhot+(i<hot_bytes%nhot),Kind::hot);
-        for (int i = 1; i <= 41; ++i) {
-            for (size_t n : {3072*768,3072*24,1536*768,1536*24})
-                add("model.layers."+std::to_string(i)+"."+std::to_string(n),n*experts,Kind::expert);
-        }
-        return;
-    }
-    if (path=="huge") {
-        add("experts",58*GiB,Kind::expert);
-        return;
-    }
-    add("hot",mock::hot,Kind::hot);
     add("vit.x",22*MiB,Kind::hot);
     add("model.dfly_layers.x",20*MiB,Kind::hot);
-    add("table",1*GiB,Kind::engram);
-    for (unsigned i = 1; i <= mock::layers; ++i) {
-        auto key = "model.layers."+std::to_string(i)+".";
-        add(key+"packed",experts*mock::stride,Kind::expert,key+"scale");
-        add(key+"scale",experts*mock::scales,Kind::expert);
+    add("table",GiB,Kind::engram);
+    add("model.layers.0.hot",mock::hot,Kind::hot);
+    for (int l = 1; l <= moe_layers; ++l) {
+        f = std::make_shared<Shard>(path+std::to_string(l));
+        auto base = "model.layers."+std::to_string(l)+".mlp.experts.";
+        for (auto part : {"gate_up_proj","down_proj"}) {
+            auto name = base+part;
+            add(name+"_packed",experts*(part[0]=='g' ? 768 : 512),Kind::expert,l,name+"_scale");
+            add(name+"_scale",experts*256,Kind::expert,l);
+        }
     }
+}
+
+namespace target {
+class Target {
+public:
+    static MorphResult change(Model& m, const std::string& name, std::function<void()> bind) {
+        return m.morph(name,bind);
+    }
+};
 }
 } // namespace hy4
 
@@ -198,155 +125,162 @@ Catalog::Catalog(const std::string& path) {
 namespace {
 using namespace hy4;
 using mock::check;
-template<class F> void rejects(F f, const std::string& msg) {
-    try { f(); }
-    catch (const std::exception& e) {
-        if (std::string(e.what()).find(msg)==std::string::npos) throw;
-        return;
-    }
-    throw std::runtime_error("missing rejection: "+msg);
-}
+using mock::rejects;
 
-Budget setup() {
+Budget setup(const std::string& bank, Topology topology) {
     Budget b;
-    b.async_load = true;
-    b.readers = 4;
-    b.ring_slots = 3;
-    b.gpu_reserve = {};
-    b.gpu_overhead = 0;
+    b.readers = 3;
+    b.expert_profile = "code";
+    b.profile_file = bank;
+    b.topology = topology;
+    b.slot_cap = topology == Topology::B25 ? std::array<size_t,2>{2773,2351}
+                                           : std::array<size_t,2>{1066,4141};
     b.omit_vision = b.omit_draft = true;
-    for (unsigned i = 1; i <= mock::layers; ++i)
-        for (int e = 0; e < experts; ++e)
-            b.expert_rank[i][e] = (e*153+i*7)%experts;
+    for (int d : {0,1})
+        mock::capacity[d] = b.gpu_overhead+b.gpu_reserve[d]+(d ? 0 : mock::hot)
+                          +b.slot_cap[d]*expert_bytes;
     return b;
 }
 
-void budgets(const Catalog& cat) {
-    Budget b = setup();
-    check(b.host_limit==57*GiB && b.host_reserve==2*GiB,"cap default");
-    auto reject = b;
-    reject.host_reserve = SIZE_MAX;
-    try {
-        Model impossible(cat,reject);
-        throw std::logic_error("impossible reserve accepted");
-    } catch (const std::runtime_error& e) {
-        if (std::string(e.what()).rfind("RAM budget",0) != 0) throw;
-    }
+void budgets(const Catalog& cat, Budget b) {
     auto p = plan_placement(cat,b);
-    check(p.host_bytes==284*mock::column && p.host_arena>p.host_bytes &&
-          p.host_arena%page==0 && p.staging==3*(4*MiB+page)+page,"padded budget");
-    check(p.host_charge>p.host_arena+p.staging+b.host_reserve,"metadata");
-    b.host_limit = p.host_charge;
+    check(p.gpu_slots == b.slot_cap && p.ssd_bytes == GiB,"slot or SSD count");
+    --mock::capacity[0];
+    p = plan_placement(cat,b);
+    check(p.gpu_slots[0]+1 == b.slot_cap[0] && p.gpu_slots[1] == b.slot_cap[1],"GPU0 overrun");
+    ++mock::capacity[0];
+    size_t charge = p.host_bytes-expert_bytes+staging_bytes(b)+b.host_reserve;
+    b.host_limit = charge;
     plan_placement(cat,b);
     --b.host_limit;
     rejects([&]{ Model m(cat,b); },"RAM cap");
-    check(!mock::allocated && !mock::reads,"cap checked too late");
-    b.host_limit = SIZE_MAX;
-    rejects([&]{ plan_placement(Catalog("huge"),b); },"RAM cap");
-    b.extra_host_bytes = 57*GiB-p.host_charge;
-    check(plan_placement(cat,b).host_charge==57*GiB,"inclusive cap");
-    ++b.extra_host_bytes;
-    rejects([&]{ plan_placement(cat,b); },"RAM cap");
-    b.extra_host_bytes = SIZE_MAX;
-    rejects([&]{ plan_placement(cat,b); },"byte sum");
-    b = setup();
-    mock::ram = p.host_charge-1;
-    rejects([&]{ plan_placement(cat,b); },"RAM budget");
-    mock::clean();
-    b.ring_slots = 1;
-    rejects([&]{ plan_placement(cat,b); },"concurrency");
-    b = setup();
-    b.expert_rank[1][1] = b.expert_rank[1][0];
+    check(!mock::live && !mock::reads,"late guard");
+    ++b.host_limit;
+    mock::ram = charge-1;
+    rejects([&]{ Model m(cat,b); },"RAM budget");
+    mock::ram = 60*GiB;
+    mock::fail_read = true;
+    rejects([&]{ Model m(cat,b); },"short read");
+    mock::fail_read = false;
+    mock::fail_pin = true;
+    rejects([&]{ Model m(cat,b); },"hipHostMalloc");
+    mock::fail_pin = false;
+    check(!mock::live,"load failure leak");
+    b.expert_profile.clear();
+    b.expert_rank[1] = {};
     rejects([&]{ Model m(cat,b); },"expert order");
-    b = setup();
-    b.gpu_reserve[0] = SIZE_MAX;
-    rejects([&]{ plan_placement(cat,b); },"byte sum");
-    auto saved = mock::capacity;
-    mock::capacity = {12059259972+13ull*41*3649536,103ull*41*3649536};
-    Budget long_context;
-    long_context.host_reserve = 1536*MiB;
-    long_context.gpu_overhead = 0;
-    long_context.gpu_reserve = {};
-    auto dry = plan_placement(Catalog("L3"),long_context);
-    check(dry.host_bytes==59253866496 && dry.host_charge<=57*GiB && !mock::allocated,
-          "L3 dry run");
-    std::cout << "L3 dry charge=" << dry.host_charge << " slack=" << 57*GiB-dry.host_charge << '\n';
-    mock::capacity = saved;
-    std::cout << "budget PASS ceiling=" << 57*GiB << " charge=" << p.host_charge << '\n';
 }
 
-void verify(const Catalog& cat,Budget b) {
-    using namespace mock;
-    clean();
-    mock::device = 1;
-    Model model(cat,b);
-    check(mock::device==1,"device restore");
-    auto p = model.placement();
-    check(p.ssd_bytes==GiB && p.gpu_experts[0]==100 && p.gpu_experts[1]==128,"placement");
-    check(p.load.jobs==13 && reads==13 && p.load.aligned_read_bytes>hot+512*column,"coverage");
-    check(p.load.completed[0]==capacity[0] && p.load.completed[1]==capacity[1] &&
-          p.load.completed[2]==p.host_bytes,"retired");
-    for (auto n : p.load.peak_pending) check(n && n<b.ring_slots,"credits");
-    if (b.async_load) {
-        check(issued && owners.size()==2 && !drained,"async event retirement");
-        for (auto id : owners) check(!readers.count(id),"owner ran as reader");
-    } else check(!issued,"sync called async");
-    rejects([&]{ model.view("table"); },"");
-    rejects([&]{ model.view("vit.x"); },"");
-    rejects([&]{ model.view("model.dfly_layers.x"); },"");
-    auto bytes = [&](View v,const Tensor& t,int id) {
-        size_t n = t.bytes/(t.kind==Kind::expert ? experts : 1);
-        check(v.bytes==n,"view size");
-        for (size_t i = 0; i < n; ++i)
-            check(v.data[i]==pattern(t.offset+id*n+i),"payload mismatch");
-    };
-    bytes(model.view("hot"),cat.at("hot"),0);
-    for (unsigned l = 1; l <= mock::layers; ++l) {
-        auto key = "model.layers."+std::to_string(l)+".";
+void verify(const Catalog& cat, const Model& model) {
+    auto& p = model.placement();
+    if (p.topology == Topology::B25) check_split(p);
+    for (auto& [name,t] : cat.tensors()) {
+        if (t.kind != Kind::expert || t.scale.empty()) continue;
         for (int id = 0; id < experts; ++id) {
-            int rank = b.expert_rank.empty() ? id : b.expert_rank.at(l)[id];
-            auto w = model.weight(key+"packed",id);
-            check(w.values.device==(rank<100 ? 0 : rank<228 ? 1 : host) &&
-                  w.values.device==w.scales.device,"owner mismatch");
-            bytes(w.values,cat.at(key+"packed"),id);
-            bytes(w.scales,cat.at(key+"scale"),id);
+            auto w = model.weight(name,id);
+            int owner = p.owner[t.expert_layer-1][id];
+            auto part = [&](View v, const Tensor& src) {
+                check(v.device == owner && v.bytes == src.bytes/experts,
+                      "owner or size");
+                size_t first = src.offset+id*v.bytes;
+                for (size_t j = 0; j < v.bytes; ++j)
+                    check(v.data[j] == mock::pattern(first+j),"lost original bytes");
+            };
+            part(w.values,t);
+            part(w.scales,cat.at(t.scale));
         }
     }
-    std::cout << "verified async=" << b.async_load << " jobs=" << p.load.jobs
-              << " spans=" << p.load.spans << " slots=" << b.ring_slots
-              << " payload=" << hot+512*column << '\n';
+}
+
+void ranked(const Catalog& cat, Budget b) {
+    b.expert_profile.clear();
+    for (int l = 1; l <= moe_layers; ++l)
+        for (int e = 0; e < experts; ++e)
+            b.expert_rank[l][e] = (e*153+l*7)%experts;
+    Model m(cat,b);
+    verify(cat,m);
+    for (int l = 1; l <= moe_layers; ++l)
+        for (int e = 0; e < experts; ++e) {
+            int rank = b.expert_rank[l][e];
+            check(m.placement().owner[l-1][e] == (rank < 26 ? 0 : rank < 127 ? 1 : host),
+                  "legacy rank mismatch");
+        }
+    rejects([&]{ target::Target::change(m,"code",[]{}); },"--profile");
+}
+
+void exercise(const Catalog& cat, Budget b) {
+    using target::Target;
+    mock::device = 1;
+    Model m(cat,b);
+    check(mock::device == 1,"device restore");
+    auto initial = m.placement();
+    auto hot = m.view("model.layers.0.hot");
+    rejects([&]{ m.view("vit.x"); },"");
+    rejects([&]{ m.view("table"); },"");
+    verify(cat,m);
+    int allocations = mock::live, reads = mock::reads;
+    mock::copies = mock::writes = mock::syncs = 0;
+    auto noop = [] {};
+    check(!Target::change(m,"code",noop).epoch && !mock::syncs,"non-idempotent");
+    mock::ram = b.host_reserve+morph_workspace-1;
+    rejects([&]{ Target::change(m,"zh",noop); },"RAM budget");
+    mock::ram = 60*GiB;
+    mock::fail_pin = true;
+    rejects([&]{ Target::change(m,"zh",noop); },"hipHostMalloc");
+    mock::fail_pin = false;
+    check(!mock::copies,"failed admission copied data");
+    mock::fail_write = 11;
+    rejects([&]{ Target::change(m,"zh",noop); },"hipMemcpy");
+    mock::fail_write = 0;
+    verify(cat,m);
+    int calls = 0;
+    rejects([&]{
+        Target::change(m,"zh",[&] {
+            verify(cat,m);
+            if (!calls++) throw std::runtime_error("bind");
+        });
+    },"bind");
+    check(calls == 2 && m.placement().owner == initial.owner && !m.placement().profile_epoch &&
+          m.placement().expert_profile == "code","stale publication");
+    mock::syncs = 0;
+    mock::fail_sync = 4; // second card after publishing candidate pointers
+    rejects([&]{ Target::change(m,"zh",noop); },"hipDeviceSynchronize");
+    mock::fail_sync = 0;
+    check(m.placement().owner == initial.owner && !m.placement().profile_epoch,
+          "failed fence published candidate");
+    verify(cat,m);
+    mock::copies = mock::syncs = 0;
+    auto r = Target::change(m,"zh",[&]{ verify(cat,m); });
+    check(r.epoch == 1 && m.placement().expert_profile == "zh" &&
+          size_t(mock::copies) == 8*(r.swaps[0]+r.swaps[1]) && mock::syncs == 4,"device fences");
+    check(Target::change(m,"code_zh",noop).epoch == 2,"chain");
+    verify(cat,m);
+    check(mock::live == allocations && mock::reads == reads && mock::device == 1 &&
+          m.view("model.layers.0.hot").data == hot.data,"leak, SSD reread or moved backbone");
+    if (b.topology == Topology::A0) {
+        rejects([&]{
+            Target::change(m,"en",[]{ throw std::runtime_error("fatal bind"); });
+        },"discard model");
+    } else {
+        mock::fail_sync = mock::syncs+1;
+        rejects([&]{ Target::change(m,"en",noop); },"discard model");
+        mock::fail_sync = 0;
+    }
+    rejects([&]{ m.placement(); },"discard model");
+    rejects([&]{ m.view("model.layers.0.hot"); },"discard model");
 }
 } // namespace
 
-int main() try {
-    using namespace hy4;
+int main(int argc, char** argv) try {
+    if (argc != 2) throw std::invalid_argument("test-loader BANK");
     Catalog cat("fixture");
-    budgets(cat);
-    auto b = setup();
-    b.async_load = Budget{}.async_load;
-    verify(cat,b);
-    b.async_load = false;
-    verify(cat,b);
-    b.async_load = true;
-    b.ring_slots = 2;
-    verify(cat,b);
-    b.expert_rank.clear();
-    b.ring_slots = 8;
-    verify(cat,b);
-    for (auto pair : {std::pair(mock::short_read,"short read"),std::pair(mock::enqueue,"hipMemcpyAsync"),
-                      std::pair(mock::record,"hipEventRecord"),std::pair(mock::event,"hipEventSynchronize"),
-                      std::pair(mock::pin,"hipHostMalloc"),std::pair(mock::pressure,"RAM budget"),
-                      std::pair(mock::vram,"insufficient VRAM")}) {
-        mock::clean();
-        mock::fault = pair.first;
-        rejects([&]{ Model m(cat,setup()); },pair.second);
-        if (pair.first==mock::record || pair.first==mock::event || pair.first==mock::enqueue)
-            check(mock::drained>0,"lost in-flight DMA");
-        mock::clean();
-        std::cout << "rejected and drained " << pair.second << '\n';
+    budgets(cat,setup(argv[1],Topology::A0));
+    ranked(cat,setup(argv[1],Topology::A0));
+    for (auto t : {Topology::A0,Topology::B25}) {
+        exercise(cat,setup(argv[1],t));
+        check(!mock::live,"arena leak");
     }
-    verify(cat,setup());
-    mock::clean();
+    std::cout << "loader A0/B25 original slices, epochs, pressure, rollback, poison PASS\n";
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

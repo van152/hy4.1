@@ -4,11 +4,15 @@ import json
 
 from .codec import EOS
 
+PROFILES = ("global", "code", "math", "zh", "en", "chat", "code_zh")
+
 
 class Worker:
     def __init__(self, process, capacity):
         self.proc = process
         self.capacity = capacity
+        self.profile = None
+        self.epoch = 0
         self.healthy = False
 
     @property
@@ -24,6 +28,9 @@ class Worker:
             info = json.loads(await self._read(120))
             if info["capacity"] != capacity or await self._read() != f"ready {capacity}":
                 raise RuntimeError("Target capacity mismatch")
+            self.profile = info.get("profile")
+            if self.profile is not None and (self.profile not in PROFILES or info.get("profile_epoch") != 0):
+                raise RuntimeError("Bad initial profile")
             self.chunk = info.get("chunk", 0)
             if type(self.chunk) is not int or not 0 <= self.chunk <= 1024:
                 raise RuntimeError("Bad prefill chunk")
@@ -57,6 +64,31 @@ class Worker:
         if await self._read() != "done 0":
             raise RuntimeError("Target failed to drain")
         self.healthy = True
+
+    async def morph(self, name):
+        if not self.ready or not self.profile or name not in PROFILES:
+            raise RuntimeError("Profile unavailable")
+        if self.profile == name:
+            return dict(profile=name, epoch=self.epoch, swaps=[0, 0])
+        self.healthy = False
+        try:
+            await self._send("profile " + name)
+            line = await self._read(120)
+            if line == "profile-error":
+                self.healthy = True  # Native rollback completed, old profile is still valid.
+                raise RuntimeError("Profile change rejected")
+            kind, applied, epoch, a, b = line.split()
+            swaps = [int(a), int(b)]
+            if (kind != "profile" or applied != name or int(epoch) != self.epoch+1
+                    or min(swaps) < 0 or sum(swaps) > 41*512//2):
+                raise RuntimeError("Bad profile acknowledgement")
+            self.profile, self.epoch = name, int(epoch)
+            self.healthy = True
+            return dict(profile=name, epoch=self.epoch, swaps=swaps)
+        except BaseException:
+            if not self.healthy:  # Indeterminate commit: never send another prompt.
+                await self.close()
+            raise
 
     async def run(self, prompt, limit, reuse, consume):
         if not self.ready:

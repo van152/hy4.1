@@ -102,11 +102,14 @@ struct Dispatch::Impl {
         for (int l = std::max(first,1); l < end; ++l) {
             auto name = "model.layers."+to_string(l)+".mlp.gate.e_score_correction_bias";
             download(bias[l],w.fp(name,experts),sizeof(bias[l]));
-            for (int e = 0; e < experts; ++e) {
-                auto v = from_model(w.m,l,e);
-                table[l*experts+e] = v.view;
-            }
         }
+        bind(w.m,first,end);
+    }
+
+    void bind(const Model& model, int first, int end) {
+        for (int l = std::max(first,1); l < end; ++l)
+            for (int e = 0; e < experts; ++e)
+                table[l*experts+e] = from_model(model,l,e).view;
         for (Gpu* g : {&vii,&local}) {
             HY4_HIP(hipSetDevice(g->queue.device));
             upload(g->views.p,table.data(),table.size()*sizeof(ExpertView));
@@ -217,6 +220,7 @@ struct Dispatch::Impl {
 Dispatch::Dispatch(Weights w, int k, int first, int end, Policy m, Stats& stats)
     : p(std::make_unique<Impl>(w,k,first,end,m,stats)) {}
 Dispatch::~Dispatch() = default;
+void Dispatch::rebind(const Model& model) { p->bind(model,1,layers); }
 void Dispatch::run(const Run& r, int l, const float* logits, const float* x, float* y, bool sweep) {
     p->run(r,l,logits,x,y,sweep);
 }

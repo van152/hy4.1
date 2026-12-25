@@ -5,6 +5,8 @@
 # Example: HY4_TOPOLOGY=B25 HY4_KV=bf16 HY4_VRAM_CASCADE=1 bash run.sh check8 12 802 8778
 # audit: paired serial pre/post-norm proposals. serve [capacity]: locked loopback smoke.
 # bash engine/target/run.sh parity | bench [blocks] | speed [blocks] | decode N ID...
+# Optional leading --profile NAME or HY4_EXPERT_PROFILE=global|code|math|zh|en|chat|code_zh.
+# A named profile is exclusive with an explicit map, order or ranks.
 # HY4_EXPERT_MAP=k1|k8 (live marginal slots), hot|block8 (fixed L8), prefix or file.
 # HY4_KV=fp32|bf16|q8_0 (default fp32 <=4096, bf16 above), HY4_CHUNK=0..1024
 # (default 0 <=4096, 128 above), HY4_COLD=split|cpu|stream. For a controlled
@@ -13,6 +15,13 @@
 # The binary itself accepts a file path; unset means budgeted prefix.
 set -euo pipefail
 start_dir=$PWD
+if [[ ${1:-} == --profile ]]; then
+    export HY4_EXPERT_PROFILE=${2:?expected profile name}
+    shift 2
+fi
+if [[ -n ${HY4_PROFILE_FILE:-} && $HY4_PROFILE_FILE != /* ]]; then
+    export HY4_PROFILE_FILE="$PWD/$HY4_PROFILE_FILE"
+fi
 cd "$(dirname "$0")"
 q=/mnt/z/aiproject/qwen4-infra2
 export PATH="$q/rocm102/bin:$PATH"
@@ -41,7 +50,7 @@ if [[ ${HOT:-0} == 1 && -z ${HY4_RANKS:-} ]]; then
 fi
 
 # Filter a complete training order per owner; fixed A0 maps cannot migrate.
-if [[ ${HY4_TOPOLOGY:-A0} == B25 && -z ${HY4_EXPERT_MAP:-} && -z ${HY4_EXPERT_ORDER:-} && -z ${HY4_RANKS:-} ]]; then
+if [[ ${HY4_TOPOLOGY:-A0} == B25 && -z ${HY4_EXPERT_PROFILE:-} && -z ${HY4_EXPERT_MAP:-} && -z ${HY4_EXPERT_ORDER:-} && -z ${HY4_RANKS:-} ]]; then
     HY4_EXPERT_MAP=k1
 fi
 case ${HY4_EXPERT_MAP:-prefix} in
@@ -70,7 +79,7 @@ esac
 if [[ -n ${HY4_EXPERT_ORDER:-} && $HY4_EXPERT_ORDER != /* ]]; then
     export HY4_EXPERT_ORDER="$start_dir/$HY4_EXPERT_ORDER"
 fi
-echo "expert placement: ${HY4_EXPERT_ORDER:-${HY4_EXPERT_MAP:-prefix}}" >&2
+echo "expert placement: ${HY4_EXPERT_PROFILE:-${HY4_EXPERT_ORDER:-${HY4_EXPERT_MAP:-prefix}}}" >&2
 guard() {
     local file used busy node fd count=0
     for file in /sys/class/drm/card*/device/mem_info_vram_used; do
@@ -107,7 +116,7 @@ if [[ $1 == parity ]]; then
     echo "trace $dir" >&2
     set -- parity "$dir"
 fi
-python3 "$q/cache/gpu_lock.py" --owner L17-vram-cascade-and-b25 -- timeout 30s \
+python3 "$q/cache/gpu_lock.py" --owner L21-domain-hotset-profiles -- timeout 30s \
     bash -c '
         set -eu
         guard locked
