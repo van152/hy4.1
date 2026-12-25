@@ -39,3 +39,7 @@ Record disproven hypotheses and dead ends here with exact measurements so nobody
 - Do not select by L2 or wall alone. Early gfx1201 WMMA + 128-row mixing gave 6595.65/8757.68 µs at 64/2048; full ctx2048 logits rel L2 0.08891317 passed the 0.1 gate but **only 6/7** top-1. Splitting the FP32 latent into two BF16 WMMA operands gave 4879.55/5614.57 µs and still 6/7 at 2048. Keep FP32 attention reductions.
 - gfx906 decoder-wide V_DOT2 cost 11715.9/14276.6 µs and missed one top-1 at 2048. Keep it for the head and INT4 LC, not the decoder. Two-row decoder tiles plus vectorized mix and two-key scores also regressed to 9500.62/11150.2 µs.
 - Fixed-input HIP Graph p50 minus eager including collect was −12.73/+1.89 µs on gfx1201 and +6.09/−10.91 µs on gfx906 (64/2048). Replay is not an advancing-request optimization: it freezes the anchor, position and views. GPU0 2048 score + mix alone took 984.899 µs in separate event passes. See [L6 ledger](control/ledger/L6-dfly-sub3ms.json).
+
+## L9 — double-buffer event reuse (offline)
+
+- A DMA stream wait protects a device slot but does **not** complete its event on the host. Re-recording a still-pending HIP event is undefined. A delayed-event stub rejected the third panel of `7518463`; the corrected feeder repacks after upload and retires the same slot's compute event before its next DMA (96 panels in the stub). This is an ordering check, not a GPU timing or parity result. See the [L9 ledger](control/ledger/L9-fast-prefill-and-longctx.json).
