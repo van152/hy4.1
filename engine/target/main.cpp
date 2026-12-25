@@ -1,6 +1,7 @@
 #include "runtime.hpp"
 #include "spec.hpp"
 #include <atomic>
+#include <cstdlib>
 #include <cmath>
 #include <fstream>
 #include <iomanip>
@@ -283,9 +284,17 @@ int main(int argc, char** argv) try {
     budget.omit_vision = true;
     budget.omit_draft = !speculative;
     budget.gpu_overhead = 512*MiB;
+    if (const char* path = std::getenv("HY4_RANKS")) {
+        std::ifstream file(path);
+        for (int l = 1; l < layers; ++l)
+            for (int& rank : budget.expert_rank[l])
+                if (!(file >> rank)) throw std::runtime_error("missing expert ranks");
+        if (!(file >> std::ws).eof()) throw std::runtime_error("extra expert ranks");
+    }
     Model model(catalog,budget);
     auto& p = model.placement();
-    cout << R"({"load_s":)" << elapsed(start)/1e6 << R"(,"experts":[)" << p.gpu_experts[0]
+    cout << R"({"load_s":)" << elapsed(start)/1e6 << R"(,"ranked":)"
+         << !budget.expert_rank.empty() << R"(,"experts":[)" << p.gpu_experts[0]
          << ',' << p.gpu_experts[1] << ',' << experts-p.gpu_experts[0]-p.gpu_experts[1]
          << R"(],"payload_bytes":[)" << p.gpu_bytes[0] << ',' << p.gpu_bytes[1] << ',' << p.host_bytes
          << R"(],"capacity":)" << cap << "}\n";

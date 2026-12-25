@@ -120,11 +120,28 @@ struct Entry {
     std::vector<Slice> slices;
 };
 
+// Keep slices in logical (checkpoint) order, changing only the destination
+// addresses. view() and every packed/scale pair keep using the original ID.
+void permute(Entry& e, const std::array<int,experts>& rank) {
+    size_t stride = e.tensor.bytes/experts;
+    auto physical = std::move(e.slices);
+    e.slices.clear();
+    e.slices.reserve(experts);
+    for (int id = 0; id < experts; ++id) {
+        size_t pos = rank[id]*stride;
+        auto it = std::find_if(physical.begin(),physical.end(),[&](const Slice& s) {
+            return pos >= s.offset && pos < s.offset+s.bytes;
+        });
+        if (it == physical.end()) throw std::logic_error("expert offset");
+        e.slices.push_back({it->arena,it->start+(pos-it->offset),id*stride,stride});
+    }
+}
+
 struct Job {
     const Shard* file;
     size_t offset, bytes;
-    std::byte* dst;
-    int device;
+    const Slice* first;
+    size_t skip;
 };
 
 void stream(const std::vector<Job>& work, const Budget& budget) {
@@ -143,14 +160,24 @@ void stream(const std::vector<Job>& work, const Budget& budget) {
                 if (i % 64 == 0) check_ram(0, budget.host_reserve);
                 const auto& job = work[i];
                 const auto* src = job.file->read(job.offset, job.bytes, stage.data(), stage.size());
-                if (job.device == host) {
-                    std::memcpy(job.dst, src, job.bytes);
-                } else {
-                    if (current != job.device) {
-                        HY4_HIP(hipSetDevice(job.device));
-                        current = job.device;
+                auto s = job.first;
+                size_t skip = job.skip;
+                for (size_t left = job.bytes; left; ++s) {
+                    size_t bytes = std::min(left,s->bytes-skip);
+                    auto dst = s->arena->ptr+s->start+skip;
+                    int device = s->arena->device;
+                    if (device == host) {
+                        std::memcpy(dst, src, bytes);
+                    } else {
+                        if (current != device) {
+                            HY4_HIP(hipSetDevice(device));
+                            current = device;
+                        }
+                        HY4_HIP(hipMemcpy(dst, src, bytes, hipMemcpyHostToDevice));
                     }
-                    HY4_HIP(hipMemcpy(job.dst, src, job.bytes, hipMemcpyHostToDevice));
+                    src += bytes;
+                    left -= bytes;
+                    skip = 0;
                 }
             }
         } catch (...) {
@@ -224,6 +251,14 @@ struct Model::Impl {
     std::map<std::string, Entry> entries;
 
     void load(const Catalog& catalog, Budget budget) {
+        for (const auto& [layer,rank] : budget.expert_rank) {
+            std::array<bool,experts> seen{};
+            for (int slot : rank) {
+                if (slot < 0 || slot >= experts || seen[slot])
+                    throw std::invalid_argument("invalid expert order at layer "+std::to_string(layer));
+                seen[slot] = true;
+            }
+        }
         layout = plan_placement(catalog, budget);
         for (const auto& [name, t] : catalog.tensors()) {
             if (t.kind == Kind::engram || excluded(name,budget)) continue;
@@ -246,18 +281,25 @@ struct Model::Impl {
                     offset += bytes;
                 }
                 add(host, offset, t.bytes-offset);
+                if (!budget.expert_rank.empty()) {
+                    const std::string prefix = "model.layers.";
+                    if (name.rfind(prefix,0) != 0) throw std::invalid_argument("expert key");
+                    int layer = std::stoi(name.substr(prefix.size()));
+                    permute(e,budget.expert_rank.at(layer));
+                }
             }
         }
         for (auto& [key, arena] : arenas) arena.allocate();
         check_ram(layout.host_bytes + budget.readers*scratch_bytes, budget.host_reserve);
         std::vector<Job> work;
         for (const auto& [name, e] : entries) {
-            for (const auto& s : e.slices) {
-                for (size_t i = 0; i < s.bytes; i += chunk) {
-                    work.push_back({e.tensor.file.get(), e.tensor.offset+s.offset+i,
-                                    std::min(chunk, s.bytes-i), s.arena->ptr+s.start+i,
-                                    s.arena->device});
-                }
+            // Read contiguous chunks even when a scale tensor scatters to
+            // hundreds of slots. Never issue a separate direct read per scale.
+            auto s = e.slices.data();
+            for (size_t i = 0; i < e.tensor.bytes; i += chunk) {
+                while (i >= s->offset+s->bytes) ++s;
+                work.push_back({e.tensor.file.get(),e.tensor.offset+i,
+                                std::min(chunk,e.tensor.bytes-i),s,i-s->offset});
             }
         }
         std::sort(work.begin(), work.end(), [](const Job& a, const Job& b) {

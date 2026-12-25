@@ -107,6 +107,9 @@ struct Budget {
     bool omit_vision = false;
     bool omit_draft = false;
     size_t gpu_overhead = 256 * MiB;  // planning only, above physical reserve
+    // Optional logical ID -> physical slot permutation per MoE layer. Slots
+    // still fill GPU0, GPU1, RAM in that order under live capacity checks.
+    std::map<int,std::array<int,experts>> expert_rank;
 };
 
 struct Placement {

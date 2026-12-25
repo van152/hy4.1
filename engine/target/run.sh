@@ -17,6 +17,15 @@ case ${1:-} in
     *) echo 'usage: bash run.sh parity | bench [blocks] | speed [blocks] | {decode|spec|check|check8} N ID...' >&2; exit 2 ;;
 esac
 make -s -j4 >&2
+# Optional L5 train-only frequency placement. Allow a precomputed table
+# for deployments without the L5 git object and the oracle's NumPy venv.
+if [[ ${HOT:-0} == 1 && -z ${HY4_RANKS:-} ]]; then
+    HY4_RANKS=$(mktemp build/ranks.XXXXXX)
+    export HY4_RANKS
+    git show 42830822e79731fb0e274b2d6636a516366e35d2:tracks/hotset/routes.npz |
+        "${PYTHON:-$oracle/.small/bin/python}" rank.py > "$HY4_RANKS"
+fi
+
 guard() {
     local file used busy node fd count=0
     for file in /sys/class/drm/card*/device/mem_info_vram_used; do
