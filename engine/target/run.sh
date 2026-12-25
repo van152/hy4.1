@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# bash engine/target/run.sh parity | bench [blocks] | decode N ID...
+# bash engine/target/run.sh parity | bench [blocks] | speed [blocks] | decode N ID...
 set -euo pipefail
 cd "$(dirname "$0")"
 q=/mnt/z/aiproject/qwen4-infra2
@@ -11,9 +11,9 @@ model=${MODEL:-/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4}
 oracle=/mnt/z/aiproject/hy4-infra/wt/L0-oracle-and-spec
 case ${1:-} in
     parity) [[ $# == 1 ]] ;;
-    bench) if [[ $# == 1 ]]; then set -- bench 1; fi ;;
+    bench|speed) if [[ $# == 1 ]]; then set -- "$1" 1; fi ;;
     decode) [[ $# -ge 3 ]] ;;
-    *) echo 'usage: bash run.sh parity | bench [blocks] | decode N ID...' >&2; exit 2 ;;
+    *) echo 'usage: bash run.sh parity | bench [blocks] | speed [blocks] | decode N ID...' >&2; exit 2 ;;
 esac
 make -s -j4 >&2
 guard() {
@@ -55,5 +55,5 @@ fi
 python3 "$q/cache/gpu_lock.py" --owner L4-e2e-target-engine -- timeout 30s \
     bash -c 'set -eu; guard locked; exec build/target "$@"' _ "$model" "$@"
 if [[ $1 == parity ]]; then
-    "${PYTHON:-$oracle/.small/bin/python}" compare.py "$dir" "${GOLD:-$oracle/build-gold/full.npz}"
+    "${PYTHON:-$oracle/.small/bin/python}" compare.py "$dir" "${GOLD:-$oracle/build-gold/full.npz}" "${EXTENDED:-}"
 fi

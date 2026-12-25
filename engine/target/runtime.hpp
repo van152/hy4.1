@@ -69,10 +69,10 @@ struct Run {
             if (profile) profile->transfers += bytes;
         },false);
     }
-    void dump(const string& name, const float* ptr, int cols) const {
+    void dump(const string& name, const float* ptr, int cols, int rows = 0) const {
         if (!trace) return;
         sync(s);
-        vector<float> copy(k*cols);
+        vector<float> copy((rows ? rows : k)*cols);
         download(copy.data(),ptr,copy.size()*sizeof(float));
         trace(name,copy.data(),copy.size()*sizeof(float));
     }

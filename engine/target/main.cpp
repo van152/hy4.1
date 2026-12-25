@@ -80,12 +80,14 @@ public:
 };
 
 struct Measurement {
+    bool profile;
+    explicit Measurement(bool enable) : profile(enable) {}
     Profile p;
     vector<double> calls;
     vector<int> predictions;
     vector<float> run(Target& t, const vector<int>& ids, Trace trace = {}) {
         auto start = Clock::now();
-        auto result = t.append(ids,trace ? nullptr : &p,trace);
+        auto result = t.append(ids,profile && !trace ? &p : nullptr,trace);
         for (size_t i = 0; i < ids.size(); ++i) {
             auto row = result.data()+i*vocab;
             auto best = std::max_element(row,row+vocab);
@@ -112,6 +114,10 @@ struct Measurement {
         print(calls);
         cout << R"(,"top1":)";
         print(predictions);
+        if (!profile) {
+            cout << "}\n";
+            return;
+        }
         cout << R"(,"us":{)";
         double accounted = 0;
         for (int i = 0; i < Profile::count; ++i) {
@@ -125,8 +131,8 @@ struct Measurement {
     }
 };
 
-void exercise(Target& target, const vector<int>& prompt, int blocks, const Trace& trace) {
-    Measurement prefill, decode, verify;
+void exercise(Target& target, const vector<int>& prompt, int blocks, const Trace& trace, bool profile) {
+    Measurement prefill(profile), decode(profile), verify(profile);
     prefill.run(target,prompt,trace);
     int next = prefill.predictions.back();
     if (!trace) prefill.report("prefill");
@@ -166,6 +172,8 @@ void exercise(Target& target, const vector<int>& prompt, int blocks, const Trace
     verify.report("verify_k8");
     cout << R"({"replay_max":)" << maxdiff << R"(,"replay_mean":)" << sum/(blocks*8*vocab)
          << R"(,"top1_matches":)" << matches << "}\n";
+    if (matches != 8*blocks || maxdiff > 0.01)
+        throw std::runtime_error("K8 replay diverged from serial decode");
     if (trace) {
         target.rewind(0);
         vector<float> single;
@@ -189,7 +197,7 @@ int main(int argc, char** argv) try {
     using namespace hy4;
     using namespace hy4::target;
     cout << std::unitbuf << std::setprecision(12);
-    if (argc < 4) throw std::invalid_argument("target MODEL parity DIR | bench BLOCKS | decode N ID...");
+    if (argc < 4) throw std::invalid_argument("target MODEL parity DIR | bench BLOCKS | speed BLOCKS | decode N ID...");
     string mode = argv[2];
     Trace trace;
     int count = 1;
@@ -202,7 +210,7 @@ int main(int argc, char** argv) try {
             out.close();
         };
         trace("ids",prompt.data(),prompt.size()*sizeof(int));
-    } else if (mode == "bench" && argc == 4) {
+    } else if ((mode == "bench" || mode == "speed") && argc == 4) {
         count = number(argv[3]);
         if (count < 1 || count > 8) throw std::invalid_argument("expected 1..8 blocks");
     } else if (mode == "decode" && argc >= 5) {
@@ -247,7 +255,7 @@ int main(int argc, char** argv) try {
             if (id == 120025 || i+1 == count) break;
             y = target.append({id});
         }
-    } else exercise(target,prompt,count,trace);
+    } else exercise(target,prompt,count,trace,mode == "bench");
     monitor.report();
     return 0;
 } catch (const std::exception& e) {

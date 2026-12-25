@@ -108,6 +108,7 @@ struct Target::Impl {
                       w.fp(p+"intra_group_ape",4*128),w.fp(p+"key_norm.weight",128),
                       keys+first*4*128,cache.group.p+first*64,pooled+first*128,true};
             pool_keys(pool,complete,r.s);
+            if (r.trace && i < 3) r.dump(tag(i)+"index_k",pool.pooled,128,complete);
         }
         if (r.trace && i < 3) r.dump(tag(i)+"index_token",next,128);
         // Until the first eviction every prior key is selected. Do not score
