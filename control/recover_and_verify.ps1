@@ -67,7 +67,7 @@ try {
     }
     $run = "/mnt/z/aiproject/hy4-infra/wt/$lane/build/recovery/" + [guid]::NewGuid().ToString('N')
     Write-Host "Evidence: oak-direct:$run"
-    $envBlock = "run='$run'; sha='$sha'; cores=$Cores; py='$Python'; reviewed=$([int]$ReviewedPreviousBoot)" + [Environment]::NewLine
+    $envBlock = "run='$run'; sha='$sha'; cores=$Cores; py='$Python'; reviewed=$([int]$ReviewedPreviousBoot.IsPresent)" + [Environment]::NewLine
     $script = (GitChecked show ($sha + ':control/recover_oak.sh')) -join [Environment]::NewLine
     # Bootstrap the CPU gate from the frozen commit, before publishing any ref.
     $probe = foreach ($name in 'cpu_affinity.hpp','cpu_affinity.launch.cc','cpu_affinity.test.cc') {
