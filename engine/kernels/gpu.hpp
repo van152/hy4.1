@@ -1,0 +1,62 @@
+#pragma once
+#include "moe.hpp"
+#include <hip/hip_runtime_api.h>
+
+namespace hy4 {
+// All tensor pointers are 16-byte aligned device addresses in row-major order.
+// Caller owns scratch, stream synchronization and HIP launch error checks.
+void gpu_moe(const Plan& host, MoE p, hipStream_t stream);
+
+void add_shard(const float* peer, float* out, int batch, hipStream_t stream);
+
+// [rows,cols] E4M3FN, [rows/128,cols/128] BF16. Both axes divisible
+// by 128; x and y are token-major, batch 1 or 8. Optional group activation
+// quantize/dequantize is explicit, not silently applied to the FP32 path.
+struct Linear {
+    const uint8_t* weight;
+    const uint16_t* scale;
+    int rows, cols;
+};
+void fp8_linear(Linear w, const float* x, float* y, int batch, hipStream_t stream);
+void fp8_roundtrip(const float* x, float* y, int groups128, hipStream_t stream);
+
+// Per routed latent vector (1536 elements); x == y is allowed.
+void fp8_tokens(const float* x, float* y, int tokens, hipStream_t stream);
+
+struct MLA {
+    const uint16_t* kv_b;  // [H,192+256,512], untransposed BF16
+    const uint16_t* cache; // [capacity,512+64], normalized latent + rotated key
+    const float *query, *gate, *sink; // [H,256] (last 64 rotated), [H,256], [H]
+    const int* ids;        // DSA: [2048], -1 pads; SWA: null
+    int heads, capacity, length; // SWA ring: absolute valid count incl current token
+    float *absorbed, *parts, *context, *output; // [H,576], [H,S,514], [H,512], [H,256]
+};
+// One query. S = ceil(min(length,512)/64) for SWA, 32 for DSA.
+void mla(MLA p, hipStream_t stream);
+
+struct HC {
+    const float *fn, *base, *scale; // [8,4*3072], [8], [2]
+    const float* x;                // [batch,4,3072]
+    float *scratch, *post, *mixed; // [batch,9,32], [batch,4], [batch,3072]
+};
+void hc_pre(HC p, int batch, hipStream_t stream);
+void hc_post(HC p, const float* branch, float* y, int batch, hipStream_t stream);
+
+struct Pool {
+    const float *value, *gate, *ape, *norm; // [128,128] x2, [4,128], [128]
+    const float *keys, *cos_sin; // normalized [N,4,128], group-start [N,2,32]
+    float* pooled; // [N,128], also intermediate workspace
+};
+void pool_keys(Pool p, int groups, hipStream_t stream);
+// Optional long-context workspace: 32 disjoint chunks x 511 local winners.
+struct Selection {
+    struct Entry { unsigned key; int group; };
+    Entry best[32*511];
+};
+// Single unpadded sequence. q [16,128] already rotated, head weights [16]
+// unscaled. tokens includes current token. Scores need floor((tokens-1)/4)
+// floats, ids 2048 ints. The selected set, not score order, is the contract.
+void select_keys(const float* q, const float* heads, const float* pooled,
+                 int tokens, float* scores, int* ids, hipStream_t stream,
+                 Selection* scratch = nullptr);
+} // namespace hy4
