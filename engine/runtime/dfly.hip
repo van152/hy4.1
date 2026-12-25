@@ -131,13 +131,14 @@ struct DFly::Impl {
     Decoder layers[5];
     Correction lc;
     Activations act;
+    int device;
     mla::Scratch scratch;
     DeviceBuffer<BF> hidden{dim}, x{dim}, a{queries*ff}, b{queries*ff}, kv{queries*kv_dim};
     DeviceBuffer<BF> logits{queries*vocab}, delta{vocab};
     DeviceBuffer<float> qdq_buf{queries*ff};
     DeviceBuffer<Output> output{1};
 
-    Impl(Weights& w, Activations mode) : lc(w), act(mode) {
+    Impl(Weights& w, Activations mode) : lc(w), act(mode), device(w.device()) {
         embed = static_cast<const BF*>(dense(w,"model.embed_tokens",vocab,width).weight);
         auto p = prefix+"mtp_fusion.";
         enorm = w.bf(p+"enorm.weight",width);
@@ -151,7 +152,7 @@ struct DFly::Impl {
         head = fp8(w,prefix+"lm_head",vocab,width);
     }
 
-    void decode(Quant q, const Decoder& l, LayerView history, int pos) {
+    void decode(Quant q, const Decoder& l, LayerView history, int pos, Marker mark) {
         auto s = q.stream;
         normalize<<<queries,256,0,s>>>(hidden.ptr,l.input,x.ptr,width,width);
         project(s,l.q_a,x.ptr,a.ptr,queries);
@@ -160,20 +161,24 @@ struct DFly::Impl {
         project(s,l.kv_a,x.ptr,kv.ptr,queries);
         normalize<<<queries,256,0,s>>>(kv.ptr,l.kv_norm,kv.ptr,512,kv_dim);
         q.draft(l.gate,x.ptr,a.ptr);
+        if (mark) mark("QKV+gate",s);
         scratch.attend(s,history,pos,b.ptr,kv.ptr,l.kv_b,l.sink,a.ptr,&output.ptr->invalid);
+        if (mark) mark("MLA",s);
         q.draft(l.o,a.ptr,x.ptr);
         normalize<<<queries,256,0,s>>>(x.ptr,l.attn_norm,x.ptr,width,width);
         add<<<dim/256,256,0,s>>>(hidden.ptr,x.ptr);
         normalize<<<queries,256,0,s>>>(hidden.ptr,l.post,x.ptr,width,width);
+        if (mark) mark("O+norm",s);
         q.draft(l.ff_gate,x.ptr,a.ptr);
         q.draft(l.up,x.ptr,b.ptr);
         swiglu<<<queries*ff/256,256,0,s>>>(a.ptr,b.ptr);
         q.draft(l.down,a.ptr,x.ptr);
         add<<<dim/256,256,0,s>>>(hidden.ptr,x.ptr);
+        if (mark) mark("FFN",s);
     }
 
-    Proposal run(int anchor, const BF* target, const Cache& cache, hipStream_t s, int pos) {
-        if (anchor < 0 || anchor >= vocab || !target || cache.device() != 0 ||
+    Proposal run(int anchor, const BF* target, const Cache& cache, hipStream_t s, int pos, Marker mark) {
+        if (anchor < 0 || anchor >= vocab || !target || cache.device() != device ||
             cache.active() || pos < 0 || pos > 1048576-queries)
             throw std::invalid_argument("draft input");
         Quant q{s,act == Activations::dynamic_fp8 ? qdq_buf.ptr : nullptr};
@@ -182,10 +187,12 @@ struct DFly::Impl {
         normalize<<<1,256,0,s>>>(target,hnorm,x.ptr+width,width,width);
         project(s,eh,x.ptr,a.ptr,1);
         fuse<<<dim/256,256,0,s>>>(anchor,embed,a.ptr,gate[0],gate[1],gate[2],hidden.ptr);
+        if (mark) mark("fusion",s);
         for (int i = 0; i < 5; ++i)
-            decode(q,layers[i],cache.view(shared_layers[i]),pos);
+            decode(q,layers[i],cache.view(shared_layers[i]),pos,mark);
         normalize<<<queries,256,0,s>>>(hidden.ptr,final_norm,hidden.ptr,width,width);
         q.draft(head,hidden.ptr,logits.ptr,true);
+        if (mark) mark("head",s);
         for (int i = 0; i < queries; ++i) {
             auto* h = hidden.ptr+i*width;
             normalize<<<1,256,0,s>>>(h,lc.hn,x.ptr,width,width);
@@ -199,6 +206,7 @@ struct DFly::Impl {
             confidence<<<1,256,0,s>>>(h,x.ptr,lc.w_conf,lc.bias,output.ptr,i);
             correct<<<1,512,0,s>>>(logits.ptr+i*vocab,delta.ptr,output.ptr,i);
         }
+        if (mark) mark("LC",s);
         HY4_HIP(hipGetLastError());
         Output result;
         HY4_HIP(hipMemcpyAsync(&result,output.ptr,sizeof result,hipMemcpyDeviceToHost,s));
@@ -210,8 +218,8 @@ struct DFly::Impl {
 
 DFly::DFly(Weights& w, Activations act) : impl_(std::make_unique<Impl>(w,act)) {}
 DFly::~DFly() = default;
-Proposal DFly::propose(int anchor, const BF* target, const Cache& cache, hipStream_t s, int pos) {
-    return impl_->run(anchor,target,cache,s,pos == -1 ? cache.size() : pos);
+Proposal DFly::propose(int anchor, const BF* target, const Cache& cache, hipStream_t s, int pos, Marker mark) {
+    return impl_->run(anchor,target,cache,s,pos == -1 ? cache.size() : pos,mark);
 }
 const BF* DFly::normalized_hidden() const { return impl_->hidden.ptr; }
 const BF* DFly::logits() const { return impl_->logits.ptr; }

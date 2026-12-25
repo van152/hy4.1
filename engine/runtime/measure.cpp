@@ -298,7 +298,41 @@ void show(const Proposal& p) {
     std::cout << std::endl;
 }
 
+// Separate event-instrumented passes; wall samples below never record events.
+void profile(DFly& draft, const BF* h, Cache& cache) {
+    static hipEvent_t events[64];
+    static const char* names[64];
+    static int count;
+    auto mark = [](const char* name, hipStream_t s) {
+        check(count < 64,"profile capacity");
+        names[count] = name;
+        HY4_HIP(hipEventRecord(events[count++],s));
+    };
+    for (auto& e : events) HY4_HIP(hipEventCreate(&e));
+    std::map<std::string,double> totals;
+    constexpr int passes = 8;
+    for (int k = 0; k < passes; ++k) {
+        count = 0;
+        mark("start",nullptr);
+        draft.propose(120000,h,cache,nullptr,-1,mark);
+        for (int i = 1; i < count; ++i) {
+            float ms;
+            HY4_HIP(hipEventElapsedTime(&ms,events[i-1],events[i]));
+            totals[names[i]] += ms*1000/passes;
+        }
+    }
+    for (auto e : events) HY4_HIP(hipEventDestroy(e));
+    std::cout << "profile mean us:";
+    for (auto& [name,t] : totals) std::cout << ' ' << name << '=' << t;
+    std::cout << std::endl;
+}
+
 void dfly_measure(const Catalog& cat) {
+    int device;
+    HY4_HIP(hipGetDevice(&device));
+    hipDeviceProp_t props{};
+    HY4_HIP(hipGetDeviceProperties(&props,device));
+    std::cout << "GPU" << device << ' ' << props.gcnArchName << std::endl;
     Weights w(cat);
     DFly draft(w), control(w,Activations::bf16);
     std::cout << "resident DFly + embedding bytes " << w.bytes() << std::endl;
@@ -307,15 +341,16 @@ void dfly_measure(const Catalog& cat) {
     for (int i = 0; i < width; ++i) h[i] = sample(i*729);
     HY4_HIP(hipMemcpy(hidden.ptr,h.data(),width*2,hipMemcpyHostToDevice));
     for (int n : {64,2048}) {
-        Cache c(n+block);
+        Cache c(n+block,device);
         synthetic_prefix(c,n);
         for (DFly* d : {&draft,&control}) {
             if (n > 64 && d == &control) continue;
-            auto name = d == &draft ? "A8" : "A16";
+            std::string name = d == &draft ? "A8" : "A16";
             auto p = d->propose(120000,hidden.ptr,c);
             std::cout << "draft " << name << " ctx " << n;
             show(p);
-            if (n == 64) {
+            {
+                if (n != 64) name += "-"+std::to_string(n);
                 dump(std::string("build/hidden-")+name+".bin",d->normalized_hidden(),queries*width);
                 dump(std::string("build/logits-")+name+".bin",d->logits(),queries*vocab);
                 std::vector<BF> logits(queries*vocab);
@@ -341,6 +376,7 @@ void dfly_measure(const Catalog& cat) {
                 if (i >= 0) times.push_back(t);
             }
             report("fuse through D2H",times);
+            if (d == &draft) profile(*d,hidden.ptr,c);
         }
         check(c.size() == n && !c.active(),"draft modified target state");
         for (int l : shared_layers) {
@@ -395,9 +431,10 @@ void live_load(const Catalog& cat, int requested) {
 int main(int argc, char** argv) try {
     std::cout << std::unitbuf;
     if (argc == 2 && std::string(argv[1]) == "cache") { cache_check(); return 0; }
-    if (argc != 3) throw std::invalid_argument("use run_l3.sh");
-    std::string mode = argv[1];
-    HY4_HIP(hipSetDevice(0));
+    std::string mode = argc > 1 ? argv[1] : "";
+    bool second = argc == 4 && mode == "dfly" && std::string(argv[3]) == "1";
+    if (argc != 3 && !second) throw std::invalid_argument("use run_l3.sh or run_l6.sh");
+    HY4_HIP(hipSetDevice(second ? 1 : 0));
     Catalog c(argv[2]);
     if (mode == "plan") plans(c,requested_ctx());
     else if (mode == "dfly") dfly_measure(c);

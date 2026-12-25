@@ -21,6 +21,6 @@ build/%.o: %.cpp
 
 build/%.o: %.hip
 	@mkdir -p build
-	$(ROCM)/bin/hipcc --offload-arch=gfx1201 $(CXXFLAGS) -c $< -o $@
+	$(ROCM)/bin/hipcc --offload-arch=gfx1201 --offload-arch=gfx906 $(CXXFLAGS) -c $< -o $@
 
 -include $(objects:.o=.d) build/measure.d
