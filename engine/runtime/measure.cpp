@@ -223,6 +223,10 @@ void engram_measure(const Catalog& cat) {
 // The last captured selection is reversed by group, with holes at short ctx.
 void synthetic_prefix(Cache& c, int n) {
     int ids[block]{};
+    std::vector<BF> data(n*kv_dim);
+    std::vector<int> indices(topk,-1);
+    for (int j = 0; j < std::min(n,topk); ++j)
+        indices[n < 1024 ? 2*j : j] = n-4-4*(j/4)+j%4;
     while (c.size() < n) {
         c.begin(ids,block);
         for (int l = 0; l < layers; ++l) {
@@ -231,22 +235,38 @@ void synthetic_prefix(Cache& c, int n) {
                 if (!w.position) {
                     HY4_HIP(hipMemset(w.kv,0,c.view(l).capacity*kv_dim*2));
                     if (w.token_key) HY4_HIP(hipMemset(w.token_key,0,12*index_dim*2));
-                    if (w.selected) HY4_HIP(hipMemset(w.selected,255,9*topk*sizeof(int)));
+                    if (w.selected) {
+                        HY4_HIP(hipMemset(w.selected,255,(block+1)*topk*sizeof(int)));
+                        for (int i = 0; i < n*kv_dim; ++i) data[i] = sample(i*157u+l*993u);
+                        HY4_HIP(hipMemcpy(w.kv,data.data(),data.size()*2,hipMemcpyHostToDevice));
+                    }
                 }
+                if (w.position == n-1 && w.selected)
+                    HY4_HIP(hipMemcpy(w.selected,indices.data(),topk*sizeof(int),hipMemcpyHostToDevice));
                 if (w.position == 3 && w.seal) HY4_HIP(hipMemset(w.seal,0,n/4*index_dim*2));
             }
         }
         c.commit(block);
     }
-    std::vector<BF> data(n*kv_dim);
-    for (int l : shared_layers) {
-        auto v = c.view(l);
-        for (int i = 0; i < n*kv_dim; ++i) data[i] = sample(i*157u+l*993u);
-        std::vector<int> indices(topk,-1);
-        for (int j = 0; j < std::min(n,topk); ++j)
-            indices[n < 1024 ? 2*j : j] = n-4-4*(j/4)+j%4;
-        HY4_HIP(hipMemcpy(const_cast<BF*>(v.kv),data.data(),data.size()*2,hipMemcpyHostToDevice));
-        HY4_HIP(hipMemcpy(const_cast<int*>(v.selected),indices.data(),topk*sizeof(int),hipMemcpyHostToDevice));
+}
+
+// Poison every speculative selection with a one-past-end index. It must
+// never be observed after abort, and must raise after commit.
+void poison(Cache& c) {
+    int ids[block]{};
+    int bad = c.size()+block;
+    c.begin(ids,block);
+    for (int l = 0; l < layers; ++l) {
+        for (int j = 0; j < block; ++j) {
+            auto w = c.append(l);
+            HY4_HIP(hipMemsetAsync(w.kv,0,kv_dim*2));
+            if (w.token_key) HY4_HIP(hipMemsetAsync(w.token_key,0,index_dim*2));
+            if (w.seal) HY4_HIP(hipMemsetAsync(w.seal,0,index_dim*2));
+            if (w.selected) {
+                HY4_HIP(hipMemsetAsync(w.selected,255,topk*sizeof(int)));
+                HY4_HIP(hipMemcpy(w.selected,&bad,sizeof bad,hipMemcpyHostToDevice));
+            }
+        }
     }
 }
 
@@ -315,9 +335,16 @@ void dfly_measure(const Catalog& cat) {
             for (int i = 0; i < n*kv_dim; ++i)
                 check(kv[i] == sample(i*157u+l*993u),"draft wrote target KV");
         }
-        auto* sel = const_cast<int*>(c.view(25).selected);
-        HY4_HIP(hipMemcpy(sel,&n,sizeof n,hipMemcpyHostToDevice));
+        auto before = draft.propose(120000,hidden.ptr,c);
+        poison(c);
         rejects([&]{ draft.propose(120000,hidden.ptr,c); });
+        c.commit(0);
+        auto replay = draft.propose(120000,hidden.ptr,c);
+        check(!std::memcmp(&before,&replay,sizeof replay),"rejected selection leaked");
+        poison(c);
+        c.verify(7);
+        rejects([&]{ draft.propose(120000,hidden.ptr,c); });
+        std::cout << "GPU rollback replay and invalid selection PASS" << std::endl;
     }
 }
 

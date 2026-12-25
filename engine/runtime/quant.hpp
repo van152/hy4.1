@@ -42,7 +42,7 @@ __global__ void qdq(const BF* input, float* out, int n) {
 
 // 32 lanes x four adjacent weights = one complete group. Accumulate all
 // seven draft queries per weight load. LC runs one dependent slot at a time.
-template<bool Packed, int M>
+template<bool Packed, int M, bool Dynamic>
 __global__ void lowbit_mm(Linear a, const BF* input, const float* q, BF* y) {
     int row = blockIdx.x*4 + threadIdx.x/32, lane = threadIdx.x%32;
     const auto* scales = a.scales + (Packed ? row : row/128)*(a.k/128);
@@ -52,15 +52,26 @@ __global__ void lowbit_mm(Linear a, const BF* input, const float* q, BF* y) {
         unsigned bits = Packed ? static_cast<const uint16_t*>(a.weight)[offset]
                                : static_cast<const uint32_t*>(a.weight)[offset];
         float scale = fp(scales[j/128]);
+        float w[4];
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            float w = Packed ? float(int((bits>>(4*i))&15)-8) : decode_fn(bits>>(8*i));
-            w *= scale;
-            #pragma unroll
-            for (int m = 0; m < M; ++m) {
-                int at = m*a.k+j+i;
-                sums[m] += w*(q ? q[at] : fp(input[at]));
+            float v = Packed ? float(int((bits>>(4*i))&15)-8) : decode_fn(bits>>(8*i));
+            w[i] = scale*v;
+        }
+        #pragma unroll
+        for (int m = 0; m < M; ++m) {
+            int at = m*a.k+j;
+            float4 v;
+            if constexpr (Dynamic) {
+                v = *reinterpret_cast<const float4*>(q+at);
+            } else {
+                auto p = *reinterpret_cast<const ushort4*>(input+at);
+                v = make_float4(fp(p.x),fp(p.y),fp(p.z),fp(p.w));
             }
+            sums[m] += w[0]*v.x;
+            sums[m] += w[1]*v.y;
+            sums[m] += w[2]*v.z;
+            sums[m] += w[3]*v.w;
         }
     }
     #pragma unroll
@@ -73,16 +84,20 @@ __global__ void lowbit_mm(Linear a, const BF* input, const float* q, BF* y) {
 struct Quant {
     hipStream_t stream;
     float* buf;  // null = BF16 activation control
-    void draft(Linear a, const BF* x, BF* y, bool head = false) const {
+    template<bool Packed, int M>
+    void apply(Linear a, const BF* x, BF* y, int group_size) const {
         if (buf) {
-            int n = queries*a.k;
-            qdq<<<head ? n/128 : 1,256,0,stream>>>(x,buf,head ? 128 : n);
+            qdq<<<M*a.k/group_size,256,0,stream>>>(x,buf,group_size);
+            lowbit_mm<Packed,M,true><<<a.n/4,128,0,stream>>>(a,x,buf,y);
+        } else {
+            lowbit_mm<Packed,M,false><<<a.n/4,128,0,stream>>>(a,x,nullptr,y);
         }
-        lowbit_mm<false,queries><<<a.n/4,128,0,stream>>>(a,x,buf,y);
+    }
+    void draft(Linear a, const BF* x, BF* y, bool head = false) const {
+        apply<false,queries>(a,x,y,head ? 128 : queries*a.k);
     }
     void lc(Linear a, const BF* x, BF* y) const {
-        if (buf) qdq<<<1,256,0,stream>>>(x,buf,a.k);
-        lowbit_mm<true,1><<<a.n/4,128,0,stream>>>(a,x,buf,y);
+        apply<true,1>(a,x,y,a.k);
     }
 };
 

@@ -35,7 +35,9 @@ def tensor(name, start=0, count=None):
     fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
     try:
         with mmap.mmap(-1, span) as buf:
-            assert os.preadv(fd, [buf], offset-skip) >= size+skip
+            nread = os.preadv(fd, [buf], offset-skip)
+            if nread < size+skip:
+                raise IOError(f"short read: {name}")
             dt = {"BF16": "<u2", "I32": "<i4", "F8_E4M3": "u1"}[meta["dtype"]]
             a = np.frombuffer(buf, dt, size//np.dtype(dt).itemsize, skip).copy()
     finally:
@@ -65,7 +67,40 @@ def sigmoid(x):
     return 1 / (1 + np.exp(-x))
 
 
-def engram():
+def tree(x):
+    # XOR shuffles 16,8,4,2,1. The last dimension is a power of two.
+    while x.shape[-1] > 1:
+        half = x.shape[-1]//2
+        x = x[..., :half]+x[..., half:]
+    return x
+
+
+def wave_dot(x, w):
+    # BF16 x BF16 products are exact in FP32. Reproduce the kernel's
+    # strided accumulation, then the lane reduction. Bound temporary space.
+    result = []
+    for tile in np.split(w, 24):
+        products = x[:, None, :]*tile
+        lanes = products.reshape(len(x), len(tile), -1, 32)
+        result.append(tree(np.add.accumulate(lanes, axis=2)[:, :, -1]))
+    return np.concatenate(result, 1)[:, :, 0]
+
+
+def engram(replay):
+    def total(x):
+        if not replay:
+            return x.sum(-1, keepdims=True)
+        if x.shape[-1] == 96:
+            x = np.pad(x, ((0, 0), (0, 32)))
+        lanes = np.add.accumulate(x.reshape(len(x), -1, 256 if x.shape[-1] > 128 else 128), 1)
+        return tree(tree(lanes[:, -1].reshape(len(x), -1, 32))[:, :, 0])
+
+    def inv(x, eps):
+        return 1/np.sqrt(total(x*x)/x.shape[-1]+eps)
+
+    def rms(x, gamma, eps):
+        return bf(x*inv(x, eps)*gamma)
+
     pad = text["engram_pad_id"]
     ids = [120000, pad, 120120, 120124, 17, 61, 345, 60]
     x = sample(np.arange(8*4*3072)*729).reshape(8, 4, -1)
@@ -89,19 +124,20 @@ def engram():
                 assert np.array_equal(raw, actual[i]), f"wrong row IDs at {layer-1}:{i}"
             else:
                 assert not actual[i].any()
-            features.append(norm(raw, gammas, 2.**-23).flatten())
+            features.append(rms(raw, gammas, 2.**-23).flatten())
         e = np.stack(features)
 
         def proj(key):
-            return bf(e @ tensor(p+key+".weight").T + tensor(p+key+".bias"))
+            w = tensor(p+key+".weight")
+            return bf((wave_dot(e, w) if replay else e @ w.T) + tensor(p+key+".bias"))
 
         v = proj("value_proj")
-        signal = tensor(p+"unified_pre_gamma")*v*(1/np.sqrt((v*v).mean(-1, keepdims=True)+2.**-23))
+        signal = tensor(p+"unified_pre_gamma")*v*inv(v, 2.**-23)
         y = x.copy()
         for c in range(4):
-            key = norm(proj(f"key_projs.{c}"), tensor(p+f"norm_key.{c}.weight"), 2.**-7)
-            q = norm(x[:, c], tensor(p+f"norm_query.{c}.weight"), 2.**-7)
-            s = bf(bf(bf(q*key).sum(-1, keepdims=True)) * 3072**-0.5)
+            key = rms(proj(f"key_projs.{c}"), tensor(p+f"norm_key.{c}.weight"), 2.**-7)
+            q = rms(x[:, c], tensor(p+f"norm_query.{c}.weight"), 2.**-7)
+            s = bf(bf(total(bf(q*key))) * 3072**-0.5)
             gate = bf(sigmoid(np.sign(s)*bf(np.sqrt(bf(np.maximum(abs(s), 1e-6))))))
             delta = bf((gate+tensor(p+f"unified_per_hc_scales.{c}"))*signal)
             delta[1:4] = 0
@@ -112,9 +148,11 @@ def engram():
         delta = y[live]-x[live]
         err = got[live]-y[live]
         rel = np.linalg.norm(err)/np.linalg.norm(delta)
-        print("Engram", layer-1, "mismatch", np.count_nonzero(err), "/", err.size,
+        print("Engram", "wave" if replay else "blas", layer-1, "mismatch", np.count_nonzero(err), "/", err.size,
               "max_abs", abs(err).max(), "relative_to_delta", rel, flush=True)
-        assert rel < .01
+        assert rel < .001
+        if replay:
+            assert np.array_equal(got.view(np.uint32), y.view(np.uint32))
 
 
 # Software E4M3FN table, including subnormals.
@@ -248,6 +286,7 @@ def draft(mode):
 
 
 if __name__ == "__main__":
-    engram()
+    engram(False)
+    engram(True)
     draft("A16")
     draft("A8")

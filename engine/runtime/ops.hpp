@@ -44,7 +44,9 @@ __device__ inline float inv_rms(const BF* x, int n, float eps) {
         float v = fp(x[d]);
         s += v*v;
     }
-    return rsqrtf(reduce(s)/n + eps);
+    float mean = reduce(s)/n + eps;
+    // Approximate rsqrt can flip BF16 key/query rounding and the stream gate.
+    return __fdiv_rn(1.f,__fsqrt_rn(mean));
 }
 
 struct Linear {
