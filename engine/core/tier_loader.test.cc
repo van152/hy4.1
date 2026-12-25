@@ -3,6 +3,10 @@
 // deliberately DOES NOT copy on enqueue, so early slot reuse corrupts results.
 #include "loader_mock.hpp"
 #include "../target/layout.hpp"
+#ifdef HY4_TEST_MIXEDBIT
+#include "../target/cold.hpp"
+#include "../prefill/plan.hpp"
+#endif
 
 namespace hy4 {
 Catalog::Catalog(const std::string& path) {
@@ -14,6 +18,29 @@ Catalog::Catalog(const std::string& path) {
                          kind==Kind::expert ? std::stoi(name.substr(13)) : 0});
         off += n;
     };
+    if (path=="raw") {
+        std::string base = "model.layers.4.mlp.experts.";
+        add(base+"gate_up_proj_packed",experts*sizeof(Expert::gu),Kind::expert,base+"gate_up_proj_scale");
+        add(base+"gate_up_proj_scale",experts*sizeof(Expert::gu_scale),Kind::expert);
+        add(base+"down_proj_packed",experts*sizeof(Expert::down),Kind::expert,base+"down_proj_scale");
+        add(base+"down_proj_scale",experts*sizeof(Expert::down_scale),Kind::expert);
+        return;
+    }
+    if (path=="audited") {
+        // Optional L0 manifest export: name, absolute offset, tensor bytes.
+        // Planning never reads payloads; shards need not be resident.
+        std::ifstream in(std::getenv("HY4_TEST_TENSORS"));
+        std::string name;
+        size_t n;
+        while (in >> name >> off >> n) {
+            auto kind = name.find(".mlp.experts.") != std::string::npos ? Kind::expert :
+                        name.find(".multi_head_embedding.embedding.weight") != std::string::npos ?
+                        Kind::engram : Kind::hot;
+            add(name,n,kind);
+        }
+        mock::check(in.eof() && tensors_.size()==2213,"incomplete tensor manifest");
+        return;
+    }
     if (path=="L3" || path=="serve" || path=="geometry") {
         if (path=="L3" || path=="serve") {
             // L1 resident count/hot bytes; synthetic hot tensor boundaries.
@@ -279,6 +306,85 @@ void budgets(const Catalog& cat, const char* bank) {
     std::cout << "budget PASS ceiling=" << 57*GiB << " charge=" << p.host_charge << '\n';
 }
 
+void mixed_budgets(const char* bank) {
+    mock::clean();
+    const bool audited = std::getenv("HY4_TEST_TENSORS");
+    Catalog service(audited ? "audited" : "serve");
+    auto saved = mock::capacity;
+    mock::capacity = {16*GiB,16*GiB};
+    check(Budget{}.cold_format==ColdFormat::w4 && target::cold_format(nullptr)==ColdFormat::w4 &&
+          target::cold_format("w4")==ColdFormat::w4,"lossless default");
+    rejects([] { target::cold_format("mixed"); },"HY4_COLD_FORMAT");
+    for (auto topology : {Topology::A0,Topology::B25})
+    for (int n : {4096,32768,131072})
+    for (auto format : {KVFormat::bf16,KVFormat::q8_0_v1,KVFormat::fp32})
+    for (bool extra_vit : {false,true}) {
+        if (format==KVFormat::fp32 && n!=4096) continue;
+        const bool split = topology==Topology::B25;
+        Budget b;
+        b.async_load = true;
+        b.topology = topology;
+        b.readers = 10;
+        b.ring_slots = 8;
+        b.extra_host_bytes = 192*MiB;
+        b.gpu_overhead = 512*MiB;
+        // Production worker always pays 2 GiB for HTTP + CPU ViT. Also
+        // check a stricter variant retaining a second, device-side copy.
+        b.omit_vision = !extra_vit;
+        if (split && std::getenv("HY4_TEST_ORDER")) b.expert_order = std::getenv("HY4_TEST_ORDER");
+        target::Layout{n,n>4096 ? 128 : 0,format}.reserve(b,true);
+        b.cold_format = target::cold_format("mixedbit");
+        auto p = plan_placement(service,b);
+        if (split) check_split(p);
+        const size_t count = moe_layers*experts-p.gpu_slots[0]-p.gpu_slots[1];
+        const size_t fixed = 11126001252+(extra_vit ? 933258720 : 0);
+        const size_t payload = count*cold::example_bytes;
+        check(!b.omit_draft && p.host_bytes==payload && p.host_arena==align_up(payload,page) &&
+              p.gpu_bytes[0]+p.gpu_bytes[1]==fixed+(moe_layers*experts-count)*expert_bytes &&
+              p.host_charge<host_ceiling && p.host_charge>payload+b.host_reserve+b.extra_host_bytes &&
+              !mock::allocated,"mixedbit service admission");
+        if (bank && !extra_vit && format!=KVFormat::fp32) {
+            // Keep the original L24 envelope above and also exercise L28's
+            // partial stripes and named static placement on the same catalog.
+            auto live = b;
+            live.partial_stripes = true;
+            auto stripe = plan_placement(service,live);
+            live.expert_order.clear();
+            live.expert_profile = "code";
+            live.profile_file = bank;
+            live.ring_slots = target::target_ring(live);
+            auto code = plan_placement(service,live);
+            check(live.ring_slots==7 && code.expert_profile=="code" &&
+                  code.gpu_slots==stripe.gpu_slots && code.gpu_bytes==stripe.gpu_bytes &&
+                  code.host_arena==stripe.host_arena && code.host_charge<=host_ceiling &&
+                  !mock::allocated,"mixedbit static code profile");
+            std::cout << "HYCB static code PASS " << (split ? "B25 " : "A0 ") << n
+                      << ' ' << target::name(format) << '\n';
+        }
+        b.host_limit = p.host_charge;
+        check(plan_placement(service,b).host_charge==b.host_limit,"exact mixedbit charge");
+        --b.host_limit;
+        rejects([&]{ plan_placement(service,b); },"RAM cap");
+        b.host_limit = host_ceiling;
+        b.cold_format = ColdFormat::w4;
+        size_t w4_charge = 0;
+        try {
+            auto raw = plan_placement(service,b);
+            check(raw.owner==p.owner && raw.gpu_bytes==p.gpu_bytes,"changed GPU owners");
+            w4_charge = raw.host_charge;
+        } catch (const std::runtime_error& e) {
+            if (std::string(e.what()).find("RAM cap")==std::string::npos) throw;
+        }
+        std::cout << (audited ? "audited " : "fixture ") << (split ? "B25 " : "A0 ")
+                  << n << ' ' << target::name(format) << " extra_vit=" << extra_vit
+                  << " slots=" << p.gpu_slots[0] << ',' << p.gpu_slots[1] << ',' << count
+                  << " charge=" << p.host_charge << " slack=" << host_ceiling-p.host_charge
+                  << " saved=" << count*(expert_bytes-cold::example_bytes)
+                  << " w4=" << (w4_charge ? std::to_string(w4_charge) : "reject") << '\n';
+    }
+    mock::capacity = saved;
+}
+
 // Use the same non-contiguous logical IDs for rank, map and global order.
 int logical(int l, int r) { return (153*r+7*l)%experts; }
 
@@ -386,6 +492,157 @@ void slices(const Catalog& small) {
     mock::clean();
 }
 
+#ifdef HY4_TEST_MIXEDBIT
+void mixed_model() {
+    mock::clean();
+    auto cores = affinity::startup();
+    check(cores.count==9 || cores.count==10,"expected 9 or 10 healthy workers");
+    Catalog catalog("raw");
+    auto raw = std::make_unique<Expert>();
+    std::array<cold::Panel,experts> reference{};
+    // Optional (raw_expert, Codec.pack(...,"example")) pairs for L4 IDs
+    // 1,510 in that order, as emitted by engine/kernels/cold_mixedbit.py.
+    auto path = std::getenv("HY4_TEST_EXPERTS");
+    std::ifstream in;
+    if (path) in.open(path,std::ios::binary);
+    mock::encoding = true;
+    for (int id : {1,510}) {
+        if (path) {
+            for (auto suffix : {"gate_up_proj_packed","gate_up_proj_scale",
+                                "down_proj_packed","down_proj_scale"}) {
+                auto& t = catalog.at(std::string("model.layers.4.mlp.experts.")+suffix);
+                const size_t n = t.bytes/experts;
+                auto& part = mock::teacher[t.offset+id*n];
+                part.resize(n);
+                check(bool(in.read(reinterpret_cast<char*>(part.data()),n)),"teacher W4");
+            }
+        }
+        auto& record = mock::records[mixedbit::index(4,id)];
+        record = std::make_unique<mixedbit::Buffer>();
+        mixedbit::encode(catalog,4,id,*raw,*record);
+        if (path) {
+            std::vector<char> panel(cold::example_bytes);
+            check(in.read(panel.data(),panel.size()) &&
+                  !std::memcmp(panel.data(),record->data,panel.size()),"teacher HYCB");
+        }
+        reference[id] = {reinterpret_cast<const uint8_t*>(record->data),cold::example_bytes};
+    }
+    check(mock::raw_bytes==2*sizeof(Expert),"four-part gather");
+    mock::encoding = false;
+    mock::teacher.clear();
+    mock::clean();
+    auto b = setup();
+    b.async_load = Budget{}.async_load;
+    b.first_layer = 4;
+    b.expert_rank.clear();
+    auto& rank = b.expert_rank[4];
+    int next = 0;
+    for (int id = 0; id < experts; ++id)
+        rank[id] = id==1 ? 510 : id==510 ? 511 : next++;
+    b.readers = cores.count;
+    b.ring_slots = 2;
+    target::expert_policy(b);
+    check(b.cold_format==ColdFormat::mixedbit && b.cold_cache=="cache","mixedbit environment");
+    mock::capacity = {255*expert_bytes,255*expert_bytes};
+    auto p = plan_placement(catalog,b);
+    check(p.host_bytes==2*cold::example_bytes,"cold size");
+    auto limit = b;
+    limit.host_limit = p.host_charge-1;
+    rejects([&]{ Model m(catalog,limit); },"RAM cap");
+    check(!mock::allocated && !mock::reads,"allocated before cap");
+    limit = b;
+    limit.cold_cache = "short";
+    rejects([&]{ Model m(catalog,limit); },"cache length");
+    check(!mock::allocated && !mock::reads,"allocated before cache length");
+    mock::clean();
+    auto& broken = mock::records.begin()->second;
+    for (size_t pos : {size_t(10),size_t(2048),cold::example_bytes}) {
+        broken->data[pos] ^= std::byte{1};
+        rejects([&]{ Model m(catalog,b); },"corrupt mixedbit");
+        broken->data[pos] ^= std::byte{1};
+        mock::clean();
+    }
+    mock::panel_reads = mock::raw_bytes = 0;
+    Model model(catalog,b);
+    auto& load = model.placement().load;
+    check(mock::raw_bytes==510*expert_bytes && mock::panel_reads==2 &&
+          load.completed==std::array<size_t,3>{p.gpu_bytes[0],p.gpu_bytes[1],p.host_bytes},
+          "cache/raw coverage");
+    for (int id : {0,511}) {
+        rejects([&]{ model.cold_panel(4,id); },"not a resident");
+        for (auto& [name,t] : catalog.tensors()) {
+            auto v = model.view(name,id);
+            check(v.bytes==t.bytes/experts && v.device==(id ? 1 : 0),"hot owner");
+            for (size_t i = 0; i < v.bytes; ++i)
+                check(v.data[i]==mock::pattern(t.offset+id*v.bytes+i),"hot bytes");
+        }
+    }
+    std::array<int,experts> owners{}, slots{};
+    target::ColdDispatch wired;
+    wired.bind(model,4);
+    for (int id = 0; id < experts; ++id) {
+        owners[id] = p.owner[3][id];
+        slots[id] = wired.owns(id) ? id : -1;
+        check(wired.owns(id)==(owners[id]==host),"wrong cold lane");
+        if (owners[id]!=host) continue;
+        rejects([&]{ model.weight("model.layers.4.mlp.experts.down_proj_packed",id); },"no raw");
+        auto panel = model.cold_panel(4,id);
+        check(panel.bytes==cold::example_bytes &&
+              !std::memcmp(panel.data,reference[id].data,panel.bytes),"panel mismatch");
+    }
+    cold::Layer standalone(4,owners,reference);
+#ifdef _OPENMP
+    affinity::verify_openmp(cores);
+#endif
+    constexpr int rows = 17;
+    std::vector<int> ids(rows*routes);
+    std::vector<float> x(rows*dim),gain(rows*routes),mid(rows*routes*dim),part(mid.size());
+    std::vector<float> got(rows*dim),want(rows*dim);
+    for (int i = 0; i < rows*dim; ++i) x[i] = ((i*89)%191-95)*.002f;
+    for (int i = 0; i < rows*routes; ++i) {
+        ids[i] = 20+i%routes;
+        gain[i] = (i%11+1)*.015f;
+    }
+    for (int t = 0; t < rows; ++t) {
+        ids[t*routes+t%routes] = 510;
+        if (t%2==0) ids[t*routes+(t+1)%routes] = 1;
+        ids[t*routes+(t+2)%routes] = 511;
+    }
+    MoE m{nullptr,nullptr,x.data(),gain.data(),mid.data(),part.data(),got.data()};
+    auto compare = [&](int n) {
+        check(std::all_of(want.begin(),want.begin()+n*dim,[](float v){ return std::isfinite(v); }) &&
+              std::any_of(want.begin(),want.begin()+n*dim,[](float v){ return v!=0; }) &&
+              !std::memcmp(want.data(),got.data(),n*dim*sizeof(float)),"cold dispatch parity");
+    };
+    auto oracle = [&](int off, int n) {
+        standalone.run(n,ids.data()+off*routes,{nullptr,nullptr,x.data()+off*dim,
+            gain.data()+off*routes,mid.data(),part.data(),want.data()+off*dim});
+        std::fill(got.begin(),got.end(),-1.f);
+        std::fill(part.begin(),part.end(),-1.f);
+    };
+    for (int n = 1; n <= max_batch; ++n) {
+        oracle(0,n);
+        Plan plan(n,ids.data(),slots.data());
+        check(plan.partial && plan.jobs.size()==2 && plan.jobs.back().count==n,"missing m");
+        m.jobs = plan.jobs.data();
+        wired.run(plan,m);
+        compare(n);
+    }
+    for (int off = 0; off < rows; off += max_batch) oracle(off,std::min(max_batch,rows-off));
+    prefill::Schedule a(rows,ids.data(),p.owner[3],prefill::Policy::cpu);
+    check(!a.streamed && a.cpu.jobs.size()==5 && a.local.hits && a.peer.hits,"bulk plan");
+    m.jobs = a.cpu.jobs.data();
+    wired.grouped(a.cpu.jobs,rows,m,a.offsets,a.mask.data());
+    compare(rows);
+    slots.fill(-1);
+    wired.run(Plan(1,ids.data(),slots.data()),m);
+    check(std::all_of(got.begin(),got.begin()+dim,[](float v){ return v==0; }),"stale CPU");
+    std::cout << "mixedbit PASS workers=" << cores.count << " places=" << cores.places()
+              << " async=" << b.async_load << " teacher=" << bool(path)
+              << " m=1..8 bulk=17 bitwise hot=0,511 cold=1,510 cache faults=4\n";
+}
+#endif
+
 void verify(const Catalog& cat,Budget b) {
     using namespace mock;
     clean();
@@ -433,6 +690,7 @@ int main(int argc, char** argv) try {
     using namespace hy4;
     Catalog cat("fixture");
     budgets(cat,argc == 2 ? argv[1] : nullptr);
+    mixed_budgets(argc == 2 ? argv[1] : nullptr);
     slices(cat);
     auto b = setup();
     b.async_load = Budget{}.async_load;
@@ -459,6 +717,10 @@ int main(int argc, char** argv) try {
     }
     verify(cat,setup());
     mock::clean();
+#ifdef HY4_TEST_MIXEDBIT
+    mixed_model();
+    mock::clean();
+#endif
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

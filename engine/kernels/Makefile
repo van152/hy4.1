@@ -17,6 +17,10 @@ manifest: | build
 build:
 	mkdir -p $@
 
+# Match the standalone HYCB reference's weighted reduction. Explicit
+# AVX2 FMA intrinsics inside each dot are unchanged.
+build/cold_mixedbit.o: CPU += -ffp-contract=off
+
 build/%.o: %.cpp $(wildcard *.hpp) ../kv.hpp | build
 	$(CXX) $(CPU) -c $< -o $@
 

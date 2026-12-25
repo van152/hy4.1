@@ -87,3 +87,18 @@ Record disproven hypotheses and dead ends here with exact measurements so nobody
 
 - A0 4K FP32 on the ten-core fixture left just 8,738,592 B under uniform columns. Filling partial stripes lifts this to 261,048,096 B, but taking 160 MiB away on **each** GPU still spills too many W4 experts into RAM at both core counts. The idle check alone cannot prove fit. Keep the independent loader and READY checks.
 - Low-`m` HYCB is not a blanket speedup: K8/U16 (all experts shared across the batch) had median paired new/old time **1.011**, 23/54 wins, versus **0.899** for K8/U115. Windows synthetic, not oak decode. See the [L23 ledger](control/ledger/L23-l18-merge-and-packaging.json).
+
+## L24 — payload savings are not service headroom (offline)
+
+- Do not carry a B25 CLI admission over to the worker. With audited boundaries, DFly and the HTTP/CPU ViT reserve, even B25 4K BF16/Q8_0 W4 failed the 57 GiB cap. B25 128K BF16 HYCB saves 19.38 GiB of expert payload but leaves **15.78 GiB** after all charges. Neither number is peak RSS. See the [L24 ledger](control/ledger/L24-cold-mixedbit-e2e.json).
+
+## L25 — a green trace is not a recovery receipt (offline)
+
+- The old verdict accepted a synthetic width of 3, no verified leaf hits and 10^15 B per GPU. Equal Top-5 sets also hid a rank 2/3 swap below the numeric tolerance. Require actual K8, a checked hit and miss when swapping, physical headroom and ordered ranks. The negative suite includes a NaN outside the winning logits.
+- W16 reproduced a false K8/leaf PASS with main widths [7,7], sibling appends [1,0] and **zero** eligible misses. Count single-call DFly K8 separately. A pruned slot, earlier rejection, correct main token or EOS is not a sibling miss. Keep both independently failing traces and a true K8 + hit + eligible miss control on the PowerShell → shell → checker path.
+- A 30 s child timeout does not limit lock acquisition or prove cleanup. Test failures in every absolute window, stale receipts, a leaked process/lock/AIO and the failure latch separately. CPU/mock regression is not a live Oak drain or a release approval.
+
+## L28 — cross-lane evidence mismatches
+
+- The older loader verdict rejected a valid seven-slot code profile and a dense HYCB arena with final page padding, yet accepted logs missing current load fields. Bind the ring to profile selection, round HYCB once to 4 KiB, and require the actual format, slack, overlap, greedy and head-return counters. A five-row prefill is not an eight-row head transfer.
+- The old mixed-kernel marker failed despite exit 0 and eight exact F32/QDQ comparisons. Require the current line for **each** multiplicity and the byte ratio, not just a generic PASS. Keep fixed HYCB separate from A70R; a no-shadow cold arena cannot supply a lossless W4 promotion.

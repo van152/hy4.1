@@ -1,6 +1,7 @@
 // c++ -std=c++17 -O2 -Wall -Wextra test_decode.cpp -o build/test_decode
 #include "../server/worker.hpp"
 #include "../runtime/lc_beam.hpp"
+#include "../kernels/cold_mixedbit.hpp"
 #include <cstring>
 #include "layout.hpp"
 #include <iostream>
@@ -27,11 +28,13 @@ struct Fake {
     float taps[runtime::layers]{};
     int selected[runtime::layers]{};
 
+    std::shared_ptr<uint64_t> epoch = std::make_shared<uint64_t>(1);
     int device = 0, screen_calls = 0, next_rows = 0, exact_rows = 0;
     unsigned reject_mask = 0;
     int screen(const int* inputs, int rows) {
         check(k && rows > 1 && rows <= max_batch && !next_rows,"bad screen");
         check(inputs[0] == next(ids.back()),"wrong pending anchor");
+        ++*epoch;
         ++screen_calls;
         k = 0; // the borrowed capture has been overwritten by the scratch pass
         next_rows = screen_width(reject_mask,rows);
@@ -46,9 +49,12 @@ struct Fake {
     int chunk = 0, bulk_rows = 0, terminal = 0;
     bool poison_tip = false;
     int chunk_size() const { return chunk; }
+    size_t panel_bytes = sizeof(Expert);
+    size_t cold_panel_bytes() const { return panel_bytes; }
     std::vector<float> prefill(const std::vector<int>& block, bool final) {
         check(!block.empty() && int(block.size()) <= chunk,"bad chunk");
         ids.insert(ids.end(),block.begin(),block.end());
+        ++*epoch;
         bulk_rows += int(block.size());
         k = final;
         if (!final) return {};
@@ -62,6 +68,7 @@ struct Fake {
     bool reusable(int) const { return true; }
     void rewind(int n) {
         check(n >= 0 && n <= length(),"invalid rewind");
+        ++*epoch;
         dropped += length()-n;
         k = std::max(0,k-(length()-n));
         ids.resize(n);
@@ -70,6 +77,7 @@ struct Fake {
     Capture capture() {
         Capture c{hidden.data(),hidden.data()+runtime::width*max_batch,{},length(),k};
         c.device = device;
+        c.lease = {epoch,*epoch};
         for (int l = 0; l < runtime::layers; ++l) {
             c.kv[l] = {taps+l,KVFormat::fp32,length()};
             if (length() > runtime::topk) c.selected[l] = selected+l;
@@ -90,6 +98,7 @@ struct Fake {
         }
     }
     std::vector<int> greedy(std::vector<int> block, StepStats* stats) {
+        ++*epoch;
         k = int(block.size());
         if (next_rows) {
             check(k == next_rows,"exact append must see only the surviving prefix");
@@ -207,6 +216,7 @@ void beam_checks() {
 
     Options full;
     full.adaptive = false;
+    full.trace_appends = true;
     for (int hit = 0; hit <= queries; ++hit) {
         Fake f;
         Draft draft = [&](int a,const TargetPrefix&,double*) {
@@ -223,12 +233,16 @@ void beam_checks() {
             }
             return p;
         };
+        if (hit%2) f.panel_bytes = cold::example_bytes;
         auto out = drive(f,{1},9,draft,full);
         check(out.tokens == std::vector<int>({2,3,4,5,6,7,8,9,10}) &&
               f.ids == std::vector<int>({1,2,3,4,5,6,7,8,9}),"beam reject/retry cache");
         auto& r = out.rounds.front();
         check(r.committed == hit+1 && r.predictions.size() == block && r.budget == block &&
               r.stats.cold_jobs == 1700,"same verifier budget");
+        check(r.forecast_bytes == 1700*f.panel_bytes,"wrong cold panel byte forecast");
+        check(r.appends.size() == 1 && r.appends[0].ids.size() == block &&
+              r.appends[0].argmax == r.predictions && !r.appends[0].sibling,"one K8 main append");
     }
 
     full.leaf_swap = true;
@@ -257,6 +271,15 @@ void beam_checks() {
               && r.committed == fork+1+(mode == 0) && r.predictions.size() == (mode == 1 ? 3u : 4u)
               && r.stats.cold_jobs == (mode == 0 ? 1000u : mode == 1 ? 700u : 900u),
               "swapped reach, charged split counters, no V+1");
+        check(r.appends.size() == 1u+r.leaf_hit && r.appends[0].id == 1 &&
+              r.appends[0].position == 1 && r.appends[0].ids[fork+1] == 77 &&
+              r.appends[0].argmax[fork+1] == 78,"retain main argmax before sibling insertion");
+        if (r.leaf_hit) {
+            auto& s = r.appends[1];
+            check(s.id == 2 && s.sibling && s.position == 2+fork && s.epoch == r.appends[0].epoch+2 &&
+                  s.ids == std::vector<int>{3+fork} && s.argmax == std::vector<int>{4+fork},
+                  "independent sibling append after rewind");
+        }
         Options screened = full;
         screened.cascade = true;
         for (int device : {0,1}) for (int keep : {1,2,3,4}) {
@@ -271,7 +294,8 @@ void beam_checks() {
             check(first.pruned_rows == std::max(0,first.proposed_rows-keep) &&
                   int(first.predictions.size()) == first.proposed_rows-first.pruned_rows+first.leaf_hit &&
                   int(first.predictions.size()) <= first.budget &&
-                  first.leaf_hit == (mode == 0 && keep > fork),"cascade sibling budget");
+                  first.leaf_hit == (mode == 0 && keep > fork+1) &&
+                  first.appends.size() == 1u+first.leaf_hit,"cascade sibling budget");
         }
     }
 }

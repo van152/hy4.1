@@ -11,6 +11,14 @@ namespace hy4::target {
 constexpr int eos = 120025;
 static_assert(max_batch == runtime::block);
 
+// CLI evidence is captured before a rewind or another append can replace top1.
+struct AppendTrace {
+    int id, position, device;
+    uint64_t epoch;
+    bool sibling;
+    std::vector<int> ids, argmax;
+};
+
 struct Round {
     int position, anchor, committed;
     runtime::Chain draft{}, pre_norm{}, greedy{};
@@ -21,6 +29,7 @@ struct Round {
     int proposed_rows = 1, pruned_rows = 0;
     double screen_us = 0;
     std::vector<int> predictions;
+    std::vector<AppendTrace> appends;
     StepStats stats;
     double forecast_bytes = 0, price = 0, draft_us = 0, readback_us = 0, verify_us, wall_us;
 };
@@ -30,6 +39,7 @@ struct Generation {
     std::vector<Round> rounds;
     double prefill_us = 0, decode_us = 0;
     int bulk_rows = 0, bulk_chunks = 0;
+    size_t panel_bytes = sizeof(Expert);
     bool cancelled = false;
 };
 
@@ -39,6 +49,7 @@ struct Options {
     // Called only after a complete append and rewind. Empty span = prefill
     // checkpoint. Return false to drain without publishing this request's tip.
     std::function<bool(const int*,int)> progress;
+    bool trace_appends = false;
 };
 
 inline runtime::TargetPrefix prefix(const Capture& c, bool pre_norm = false) {
@@ -67,11 +78,11 @@ struct Forecast {
         if (rows == 1) one = .75*one + .25*jobs;
         else extra = .75*extra + .25*std::clamp((jobs-one)/(rows-1),0.,double(routes*41));
     }
-    runtime::VerifyCost cost() const {
+    runtime::VerifyCost cost(size_t panel_bytes) const {
         runtime::VerifyCost c(price,1);
         c.draft_ms = draft_ms;
         for (int i = 0; i < max_batch; ++i) {
-            c.cold_bytes[i] = (one+i*extra)*sizeof(Expert);
+            c.cold_bytes[i] = (one+i*extra)*panel_bytes;
             c.other_ms[i] = 6*i; // marginal non-panel work, shared fixed cost cancels
         }
         return c;
@@ -97,16 +108,27 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         return std::chrono::duration<double,std::micro>(Clock::now()-start).count();
     };
     Generation result{};
+    result.panel_bytes = target.cold_panel_bytes();
     auto& output = result.tokens;
     output.reserve(count);
     result.rounds.reserve(count-1);
     // Every backend must classify all exact rows before commit, even
     // rejected suffixes. Never let a short packet reach plan.accepted().
-    auto greedy = [&](const std::vector<int>& ids, StepStats& stats) {
+    int append_id = 0;
+    auto greedy = [&](const std::vector<int>& ids, StepStats& stats, Round* round = nullptr,
+                      bool sibling = false) {
         auto top = target.greedy(ids,&stats);
         if (top.size() != ids.size() || std::any_of(top.begin(),top.end(),
                 [](int id){ return unsigned(id) >= runtime::vocab; }))
             throw std::runtime_error("invalid target predictions");
+        if (opt.trace_appends && round) {
+            auto c = target.capture();
+            c.lease.validate();
+            if (c.k != int(ids.size()) || c.length != target.length())
+                throw std::logic_error("inconsistent append capture");
+            round->appends.push_back({++append_id,c.length-c.k,c.device,c.lease.version,sibling,
+                                      ids,top});
+        }
         return top;
     };
     auto publish = [&](int n) {
@@ -152,7 +174,7 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         r.position = target.length();
         r.anchor = output.back();
         int cap = std::min(max_batch,count-int(output.size()));
-        auto cost = forecast.cost();
+        auto cost = forecast.cost(result.panel_bytes);
         runtime::Proposal proposal{};
         auto propose = [&](int anchor) {
             auto t = Clock::now();
@@ -217,7 +239,7 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         }
         r.forecast_bytes = cost.cold_bytes[plan.rows-1];
         auto verify = Clock::now();
-        r.predictions = greedy({plan.ids,plan.ids+plan.rows},r.stats);
+        r.predictions = greedy({plan.ids,plan.ids+plan.rows},r.stats,&r);
 
         // Proposals exclude EOS. The last emitted argmax (correction or
         // bonus) is the next pending anchor, not a cached input this round.
@@ -226,8 +248,9 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         // Lazy, ancestor-only verification: never present a sibling to
         // linear SWA, DSA or Engram as a descendant of the rejected branch.
         // A dead sibling costs no row. A hit uses exactly the reserved row.
-        if (r.leaf_slot == r.committed-1 && r.predictions[r.leaf_slot] == r.sibling) {
-            auto sibling = greedy({r.sibling},r.stats);
+        if (r.leaf_slot >= 0 && r.leaf_slot < plan.rows-1 &&
+            r.leaf_slot == r.committed-1 && r.predictions[r.leaf_slot] == r.sibling) {
+            auto sibling = greedy({r.sibling},r.stats,&r,true);
             r.leaf_hit = true;
             plan.ids[r.committed] = r.sibling;
             r.predictions.insert(r.predictions.begin()+r.committed,sibling.front());

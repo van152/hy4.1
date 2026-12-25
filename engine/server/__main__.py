@@ -27,6 +27,8 @@ async def main():
     if args.profile and len(args.profile) != 1:
         p.error("duplicate --profile")
     args.profile = args.profile[0] if args.profile else os.getenv("HY4_EXPERT_PROFILE")
+    if args.allow_profile_morph and os.getenv("HY4_COLD_FORMAT", "w4") != "w4":
+        p.error("--allow-profile-morph requires w4 cold experts")
     if args.allow_profile_morph and not args.profile:
         p.error("--allow-profile-morph requires a profile")
     if args.profile and any(os.getenv(k) for k in ("HY4_EXPERT_MAP", "HY4_EXPERT_ORDER", "HY4_RANKS")):

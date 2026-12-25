@@ -10,24 +10,21 @@ and one inline image.
 including model load**, not a daemon. The systemd user template is disabled.
 Offline checks do not certify ROCm execution, live memory peaks or throughput.
 
-## After reboot: verify oak-direct
+## Verify the L28 candidate
 
-From the clean Windows checkout of `exp/L23-l18-merge-and-packaging` with
-PowerShell 7.2+, Git, a trusted SSH host key and noninteractive access:
+From a clean Windows checkout of `exp/L28-final-unification-v3`:
 
 ```powershell
-pwsh -File control/recover_and_verify.ps1 -Cores 9
+python -B bench/offline_gate.py --no-write
+pwsh -NoProfile -File control/recover_and_verify.ps1 -PlanOnly
 ```
 
-Append `-PlanOnly` to print the pinned ref and plan **offline**. The real
-command reads current and previous boot hardware logs, checks CPU topology,
-affinity and cgroup limits, then **publishes the current experiment ref**
-atomically to the oak bare repository. It checks out that SHA in a detached
-worktree on `/mnt/z`, builds, runs CPU and HTTP tests, and gates both GPUs on
-greedy reduction, ordered A0/B25 parity, LC beam, cascade, chunk handoff,
-serial agreement and checked K8 replay. It does not reboot, change `main`,
-install packages or enable a service. Stop on a failed gate. Inspect the
-printed evidence directory; do not override a hardware error to finish a run.
+These commands are offline. See the [morning card](docs/MORNING-QUICKSTART.md)
+for dependencies and the separately authorized, pre-staged recovery procedure.
+The real run requires a reviewed OID and site manifest, a matching clean NVMe
+checkout, previous-boot RAS review and nine-core isolation. It never rebuilds,
+reboots or changes main. No publication by default; only an explicit
+`-Publish` after GABCDEFH can push the experiment ref. Stop on failure.
 
 Prerequisites on oak: mounted NVMe, Linux cgroup v2 with delegated CPU and
 memory controllers, a user systemd manager, readable journals, both render
@@ -41,13 +38,13 @@ anthropic SDKs against local fixtures.
 
 ## Quickstart on oak-direct
 
-Run from the **verified** source tree. Substitute the full SHA printed by
-recovery. Do not build on the home filesystem. The wrappers require prebuilt
+Run only after site clearance, from the **verified**, same-OID checkout.
+Do not buildDo not build on the home filesystem. The wrappers require prebuilt
 `safe` and `target` and never install dependencies or compile on startup.
 
 ```bash
 base=/mnt/z/aiproject/hy4-infra
-cd "$base/wt/L23-l18-merge-and-packaging/build/recovery/src-<full-sha>"
+cd "$base/wt/L28-final-unification-v3"
 export MODEL=/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4
 export PYTHON="$base/wt/L0-oracle-and-spec/.small/bin/python"
 export HY4_SAFE_CORES=9
@@ -83,7 +80,7 @@ not the HTTP entry point.
 
 ### Expert profiles (L26)
 
-Use a reviewed **L26** build, not the older pinned L23 recovery checkout.
+Use the reviewed L28 build. In-place swaps require lossless W4.
 `make -C engine/target` copies the checked-in L5 bank next to the binary.
 Without a profile the normal placement policy is unchanged; `global` is a
 trained order, **not** the default prefix. Choose one of `global`, `code`,
@@ -210,9 +207,11 @@ setting per run. Compare ordered parity before trusting performance.
 | `HY4_KV`, `HY4_CHUNK` | `fp32` and `0` through 4,096 positions, `bf16` and `128` above. `q8_0` is experimental. A legal size does not guarantee admission. |
 | `HY4_SAFE_CORES`, `HY4_LOAD_SYNC` | Wrappers default to `9` and asynchronous load. Use `10` only after CPU checks; `1` selects synchronous loading for comparison. |
 
-Stock W4 remains the target cold path. The faster low-multiplicity AVX2
-unpacker in `engine/kernels/cold_mixedbit.cpp` is for the separate HYCB
-mixed-bit experiment, **not** a silent requantization or a target speed claim.
+Lossless W4 remains the default. Opt-in `HY4_COLD_FORMAT=mixedbit` requires
+an audited `HY4_COLD_CACHE` sidecar and CPU cold execution. Only CPU-resident
+experts use lossy fixed HYCB; GPU experts retain the original INT4 bytes.
+Static profiles work; morphing requires a new W4 load. This is not the A70R
+packer, a quality result or a measured speedup.
 
 ## Service and evidence
 
@@ -225,4 +224,4 @@ the user manager's effective controllers and environment. The 30-second
 watchdog still applies; persistent use requires a separate safety review.
 
 See [CHARTER.md](CHARTER.md), [SCOREBOARD.md](SCOREBOARD.md) and the
-[L23 evidence ledger](control/ledger/L23-l18-merge-and-packaging.json).
+[L28 evidence ledger](control/ledger/L28-final-unification-v3.json).

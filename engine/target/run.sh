@@ -15,6 +15,13 @@
 # (default 0 <=4096, 128 above), HY4_COLD=split|cpu|stream. For a controlled
 # 128 Ki A/B: HY4_BASE_SLOTS=533,4223 HY4_EXPERT_MAP=k1 HY4_REINVEST=0|1.
 # These are caps, not overrides of the live VRAM/RAM checks.
+# Opt-in lossy RAM only; W4 remains the default. Build once on the same
+# host/checkpoint under the safe cpuset (CPU-only, ~46.53 GiB on NVMe):
+#   make -C engine/core build/pack_mixedbit
+#   HY4_SAFE_CORES=9 engine/core/build/pack_mixedbit "$MODEL" "$PWD/engine/core/build/cold.hycb"
+#   HY4_COLD_FORMAT=mixedbit HY4_COLD_CACHE="$PWD/engine/core/build/cold.hycb" HY4_KV=bf16 \
+#       bash engine/target/run.sh serve 131072
+# Do not set HY4_COLD=split/stream with mixedbit; GPU experts stay raw.
 # The binary itself accepts a file path; unset means budgeted prefix.
 set -euo pipefail
 start_dir=$PWD
@@ -104,7 +111,7 @@ if [[ $1 == parity ]]; then
     echo "trace $dir" >&2
     set -- parity "$dir"
 fi
-python3 "$q/cache/gpu_lock.py" --owner L26-unify-l21-domain-profiles -- timeout 30s \
+python3 "$q/cache/gpu_lock.py" --owner L28-final-unification-v3 -- timeout 30s \
     bash -c '
         set -eu
         idle || exit 75
