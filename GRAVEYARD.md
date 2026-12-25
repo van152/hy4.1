@@ -63,3 +63,8 @@ Record disproven hypotheses and dead ends here with exact measurements so nobody
 ## L13 — rollback and physical budgets (offline)
 
 - A bare 512-row SWA ring overwrites live rows when a whole tile is published before attention. The negative control fails; 512 + max(8, chunk) passes 32K handoff and full/partial rejection. The 128K reference allocation is not a fit guarantee: 16,030 host panels plus reader buffers, staging and reserve require 63,015,174,144 B available at chunk 128, more than 57 GiB. Never add the 720 MiB back to free VRAM after already reducing the KV reserve. See the [L13 ledger](control/ledger/L13-grand-unification-v1.json).
+
+## L19 — WMMA precision and page locality (offline)
+
+- FP32 accumulation does not restore discarded input bits. At 64×96 the 27-layer CPU operand-rounding model missed L11 at V26: max abs 5.204 (BF16) / 0.160 (FP16) vs 0.01. Keep FP32 default; compensated FP16 passed the two CPU fixtures, not yet device-verified. Even at 195 dense FP16 TFLOP/s, 2048² costs ≥242 ms useful and ≥261 ms with the single-component tiles (72→80 attention, 4304→4352 MLP up), before softmax and transfers.
+- Repeating one trigram saved 87.5% of requested pages at V=8, but L7 final + fib8 saved **none** (7,828 → 7,828 over 43 rounds). A single submission creates an overlap window, not proof the SSD met the deadline. Use the synchronized profile's `engram_aio.late_rounds` and `pending_after_l0`, not just row-copy-inclusive `aio_wait_us`. See the [L19 ledger](control/ledger/L19-vit-wmma-and-engram-prefetch.json).
