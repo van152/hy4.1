@@ -70,6 +70,11 @@
     "k1_domain_us": {"prefix":{"chat":1269.703,"code":1277.576,"en":1261.5,"math":1245.409,"zh":1268.142},"hot":{"chat":709.967,"code":957.726,"en":744.503,"math":783.315,"zh":705.952},"probation":{"chat":756.008,"code":996.861,"en":811.859,"math":841.548,"zh":770.174}},
     "validation": "149057 timed dispatches. Every timed row checked vs L0 merged latent (rel L2 <= 2e-5); worst 5.38345e-7. Independent Python replay matched tiers and fills for each of 149057 logged dispatches and all 14 simulation totals by request and layer. Compressed logs reproduced both complete reports byte-for-byte from a clean Git archive."
   },
+  "dfly_probe": {
+    "status": "BLOCKED; no verification.npz, no proposal U(K), acceptance or throughput result. All reported K8 measurements use teacher-forced text.",
+    "attempt": "CPU verify_block.py, 20 held-out prefixes of 16 tokens. Prefill compared 13099/13120 equal top-16 sets vs the full capture before L0 memory_guard (<4 GiB MemAvailable) stopped the draft stage. Retry started with 58920 MiB available but stopped in prefill at the same guard (176.13 s, peak RSS 1287608 KiB). Guard retained; no partial data used.",
+    "retry": "On an idle host, from tracks/hotset: $P verify_block.py && make metrics PYTHON=$P VERIFY=build/verification.npz"
+  },
   "decision": "Prefer hot for K1. Frequency selection accounts for most gain (flat 0.583513). LRU/LFU/probation avoid only 0.254/1.633/4.561 net RAM panels per fill vs static. No throughput claim. K1 wall down 37.87% vs prefix, synchronous probation 6.85% slower than hot. K8 six-layer times are not a 41-layer estimate.",
   "next": "Feed hot.txt into L1/L4 before KV reservation; re-budget, then compare asynchronous, bandwidth-capped H2D on long unseen code sessions. Recheck reference stability.",
   "workdir": "/mnt/z/aiproject/hy4-infra/wt/L5-expert-trace-and-hotset/tracks/hotset",
