@@ -30,6 +30,11 @@ void check_ram(size_t need, size_t reserve) {
                                  std::to_string(reserve/MiB) + " MiB reserve");
 }
 
+bool excluded(const std::string& name, const Budget& budget) {
+    return (budget.omit_vision && name.rfind("vit.",0) == 0) ||
+           (budget.omit_draft && name.rfind("model.dfly_layers.",0) == 0);
+}
+
 }  // namespace
 
 Placement plan_placement(const Catalog& catalog, const Budget& budget) {
@@ -37,6 +42,7 @@ Placement plan_placement(const Catalog& catalog, const Budget& budget) {
     size_t hot = 0, moe = 0;
     Placement p;
     for (auto& [name, t] : catalog.tensors()) {
+        if (excluded(name,budget)) continue;
         switch (t.kind) {
         case Kind::hot: hot += t.bytes; break;
         case Kind::expert: moe += t.bytes; break;
@@ -52,8 +58,9 @@ Placement plan_placement(const Catalog& catalog, const Budget& budget) {
         const size_t free = std::min(info.hip_free, info.total-info.used);
         const size_t base = d == 0 ? hot : 0;
         // HIP granularity, contexts, DMA queues and display usage aren't payload.
-        constexpr size_t overhead = 256*MiB;
-        if (free < budget.gpu_reserve[d] || free-budget.gpu_reserve[d] < base+overhead)
+        const size_t overhead = budget.gpu_overhead;
+        if (free < budget.gpu_reserve[d] || free-budget.gpu_reserve[d] < base ||
+            free-budget.gpu_reserve[d]-base < overhead)
             throw std::runtime_error("GPU " + std::to_string(d) + " insufficient VRAM");
         p.gpu_experts[d] = std::min(left, (free-budget.gpu_reserve[d]-base-overhead)/column);
         p.gpu_bytes[d] = base + p.gpu_experts[d]*column;
@@ -219,7 +226,7 @@ struct Model::Impl {
     void load(const Catalog& catalog, Budget budget) {
         layout = plan_placement(catalog, budget);
         for (const auto& [name, t] : catalog.tensors()) {
-            if (t.kind == Kind::engram) continue;
+            if (t.kind == Kind::engram || excluded(name,budget)) continue;
             auto& e = entries.emplace(name, Entry{t,{}}).first->second;
             auto add = [&](int d, size_t offset, size_t bytes) {
                 if (!bytes) return;

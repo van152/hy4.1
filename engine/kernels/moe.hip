@@ -8,7 +8,7 @@ constexpr int threads = 128;
 template<int B, bool Down>
 __global__ __launch_bounds__(threads) void project(MoE p, int first) {
     const Job& j = p.jobs[first + blockIdx.y];
-    const Expert& e = p.weights[j.expert];
+    const auto e = p.expert(j.expert);
     int row = (blockIdx.x*threads + threadIdx.x) / lanes;
     int lane = threadIdx.x % lanes;
 

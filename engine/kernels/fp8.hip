@@ -81,8 +81,10 @@ void fp8_tokens(const float* x, float* y, int tokens, hipStream_t stream) {
 void fp8_linear(Linear w, const float* x, float* y, int batch, hipStream_t stream) {
     if (w.rows <= 0 || w.cols <= 0 || w.rows%128 || w.cols%128)
         throw std::invalid_argument("128x128 FP8 blocks required");
-    if (batch == 1) linear<1><<<w.rows/8,256,0,stream>>>(w,x,y);
-    else if (batch == 8) linear<8><<<w.rows/8,256,0,stream>>>(w,x,y);
-    else throw std::invalid_argument("FP8 batch must be 1 or 8");
+    if (batch == 8) linear<8><<<w.rows/8,256,0,stream>>>(w,x,y);
+    else if (batch > 0 && batch < 8) {
+        for (int t = 0; t < batch; ++t)
+            linear<1><<<w.rows/8,256,0,stream>>>(w,x+t*w.cols,y+t*w.rows);
+    } else throw std::invalid_argument("FP8 batch must be 1..8");
 }
 } // namespace hy4

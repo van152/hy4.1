@@ -1,4 +1,5 @@
 #pragma once
+#include "../geometry.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -6,7 +7,7 @@
 #include <vector>
 
 namespace hy4 {
-constexpr int dim = 1536, routes = 16, max_batch = 8, experts = 512;
+constexpr int dim = 1536, routes = 16, max_batch = 8;
 
 // No nibble or scale reordering. One copy per miss after a four-range gather at load time.
 struct alignas(64) Expert {
@@ -55,6 +56,14 @@ struct Plan {
     }
 };
 
+// L1 owns four separate row-major arrays per expert. No repacking required.
+struct ExpertView {
+    const uint32_t (*gu)[dim/8];
+    const uint16_t (*gu_scale)[dim/128];
+    const uint32_t (*down)[dim/8];
+    const uint16_t (*down_scale)[dim/128];
+};
+
 struct MoE {
     const Expert* weights;
     const Job* jobs;     // same memory space as weights, in Plan order
@@ -62,6 +71,16 @@ struct MoE {
     const float* gains;  // [batch,16] already normalized and scaled
     float *mid, *part, *out; // out [batch,1536] before routed_expert_up_proj
     float* rounded = nullptr; // optional [batch,1536]: enables per-token E4M3 QDQ on x and mid
+    const ExpertView* views = nullptr; // if supplied, replaces weights; indexed by job.expert
+
+#ifdef __HIPCC__
+    __host__ __device__
+#endif
+    ExpertView expert(int id) const {
+        if (views) return views[id];
+        const auto& e = weights[id];
+        return {e.gu, e.gu_scale, e.down, e.down_scale};
+    }
 };
 
 void cpu_moe(const Plan&, MoE);

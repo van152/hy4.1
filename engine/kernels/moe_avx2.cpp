@@ -69,7 +69,7 @@ inline void dot(const uint32_t* w, const uint16_t* scales, const float* const* x
 
 template<int B, bool Down>
 void chunk(MoE p, const Job& j, int start, int stop) {
-    auto& e = p.weights[j.expert];
+    const auto e = p.expert(j.expert);
     const float* xs[B];
     for (int b = 0; b < B; ++b) {
         int r = j.route[b < j.count ? b : 0];

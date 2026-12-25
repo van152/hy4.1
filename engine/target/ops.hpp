@@ -1,0 +1,20 @@
+#pragma once
+#include "../kernels/gpu.hpp"
+
+namespace hy4::target {
+constexpr int width = 3072, vocab = 120832, layers = 42;
+using BF = const uint16_t*;
+using Stream = hipStream_t;
+
+struct Tokens { int id[max_batch]; };
+
+void embed(BF table, Tokens ids, float* streams, int k, Stream s);
+void bf_linear(BF weight, const float* x, float* y, int rows, int cols, int k,
+               Stream s, BF bias = nullptr);
+void rms(float* data, BF weight, int cols, int stride, int k, Stream s,
+         float eps = 1.e-5f, const float* residual = nullptr);
+void rotate(float* data, int channels, int heads, const float* angles, int k, Stream s);
+void swiglu(float* gate, const float* up, int elements, Stream s);
+void inject(float* streams, float* delta, const float* key, const float* value,
+            BF query_norm, BF scale, int branch, int k, Stream s);
+} // namespace hy4::target

@@ -10,7 +10,7 @@ constexpr int chunks = 32;
 __global__ void partial(HC p) {
     int token = blockIdx.y, row = blockIdx.x / chunks, part = blockIdx.x % chunks;
     auto x = p.x+token*4*hidden;
-    auto w = row == 8 ? x : p.fn+row*4*hidden;
+    auto w = row >= (p.post ? 8 : 4) ? x : p.fn+row*4*hidden;
     float a = 0;
     #pragma unroll
     for (int i = 0; i < 12; ++i) {
@@ -29,7 +29,7 @@ __global__ void mix(HC p) {
         if (!(t%32)) coeff[row] = s;
     }
     __syncthreads();
-    if (t < 8) {
+    if (t < (p.post ? 8 : 4)) {
         float z = coeff[t]*rsqrtf(coeff[8]/(4*hidden)+1.e-5f);
         float v = sigmoid(fmaf(z,p.scale[t/4],p.base[t]));
         if (t < 4) coeff[t] = v+1.e-6f;

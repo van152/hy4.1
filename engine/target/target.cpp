@@ -1,0 +1,283 @@
+#include "runtime.hpp"
+#include <cmath>
+
+namespace hy4::target {
+namespace {
+constexpr int batch = max_batch, wide = 64*256, dense_width = 13824;
+constexpr int dsa_count = 12;
+
+string prefix(int i) { return "model.layers."+to_string(i)+"."; }
+string tag(int i) { return "L"+to_string(i)+"."; }
+
+void angles(float* dst, int count, int stride, float theta) {
+    vector<float> table(count*64);
+    for (int j = 0; j < 32; ++j) {
+        float inv = 1.f/std::pow(theta,j/32.f);
+        for (int i = 0; i < count; ++i) {
+            table[i*64+j] = std::cos((i*stride)*inv);
+            table[i*64+32+j] = std::sin((i*stride)*inv);
+        }
+    }
+    upload(dst,table.data(),table.size()*sizeof(float));
+}
+
+struct Cache {
+    int capacity, groups;
+    int slot[layers];
+    Floats kv, tokens, pooled, swa, dsa, group, scores;
+    Buffer<int> ids{2048};
+    explicit Cache(const Catalog& c, int n)
+        : capacity(n), groups((n+3)/4), kv(layers*n*576), tokens(dsa_count*n*128),
+          pooled(dsa_count*groups*128), swa(n*64), dsa(n*64), group(groups*64), scores(groups) {
+        int sparse = 0;
+        for (int i = 0; i < layers; ++i) {
+            auto shape = c.at(prefix(i)+"self_attn.learnable_sink_param").shape;
+            if (shape.size()!=1 || (shape[0]!=32 && shape[0]!=64))
+                throw std::runtime_error("wrong number of heads");
+            slot[i] = shape[0] == 32 ? sparse++ : -1;
+        }
+        if (sparse != dsa_count) throw std::runtime_error("wrong DSA configuration");
+        angles(swa.p,n,1,1.e4f);
+        angles(dsa.p,n,1,1.e7f);
+        angles(group.p,groups,4,1.e7f);
+    }
+    float* latent(int i) const { return kv.p+i*capacity*576; }
+};
+
+struct Workspace {
+    Floats streams{batch*4*width}, mix{batch*width}, branch{batch*width};
+    Floats post{batch*4}, partial{batch*9*32};
+    Floats qa{batch*1024}, q{batch*wide}, gate{batch*wide}, attention{batch*wide};
+    Floats absorbed{64*576}, splits{64*32*514}, context{64*512};
+    Floats index_q{batch*2048}, factors{batch*16};
+    Floats g{batch*dense_width}, up{batch*dense_width}, shared{batch*width};
+    Floats router{batch*experts}, down{batch*dim}, merged{batch*dim}, logits{batch*vocab};
+};
+} // namespace
+
+void Weights::linear(const Run& r, const string& path, const float* x, float* y,
+                     int rows, int cols, bool bias) const {
+    auto name = path+".weight";
+    const auto& t = c.at(name);
+    if (t.shape.size() != 2 || t.shape[0] != size_t(rows) || t.shape[1] != size_t(cols))
+        throw std::runtime_error("projection shape: "+path);
+    if (t.encoding == Encoding::fp8_block128 && !bias) {
+        Linear l{get<uint8_t>(name,DType::F8_E4M3,rows*cols),bf(t.scale,(rows/128)*(cols/128)),rows,cols};
+        fp8_linear(l,x,y,r.k,r.s);
+    } else {
+        bf_linear(bf(name,rows*cols),x,y,rows,cols,r.k,r.s,bias ? bf(path+".bias",rows) : nullptr);
+    }
+}
+
+struct Target::Impl {
+    Weights w;
+    Queue queue{0};
+    Cache cache;
+    Workspace a;
+    Memory memory;
+    Routing routing;
+    vector<int> history;
+    int last = 0;
+
+    Impl(Weights weights, int n, PlacementFn place, RouteFn trace)
+        : w(weights), cache(w.c,n), memory(w), routing(w,std::move(place),std::move(trace)) {
+        history.reserve(n);
+    }
+
+    HC hyper(const Run& r, const string& base, bool final = false) {
+        int rows = final ? 4 : 8;
+        HC hc{w.fp(base+"fn",rows*4*width),w.fp(base+"base",rows),w.fp(base+"scale",rows/4),
+              a.streams.p,a.partial.p,final ? nullptr : a.post.p,a.mix.p};
+        hc_pre(hc,r.k,r.s);
+        return hc;
+    }
+
+    // Newly complete groups include a possibly partial group from a previous
+    // append. On rewind, any group straddling the boundary is rebuilt on reuse.
+    void index(const Run& r, int i, const string& p) {
+        int slot = cache.slot[i], end = r.pos+r.k;
+        auto keys = cache.tokens.p+slot*cache.capacity*128;
+        auto pooled = cache.pooled.p+slot*cache.groups*128;
+        auto next = keys+r.pos*128;
+        w.linear(r,p+"token_key_projection",a.mix.p,next,128,width);
+        rms(next,w.bf(p+"token_key_norm.weight",128),128,128,r.k,r.s);
+        int first = r.pos/4, complete = end/4-first;
+        if (complete) {
+            Pool pool{w.fp(p+"key_value_projection.weight",128*128),
+                      w.fp(p+"key_gate_projection.weight",128*128),
+                      w.fp(p+"intra_group_ape",4*128),w.fp(p+"key_norm.weight",128),
+                      keys+first*4*128,cache.group.p+first*64,pooled+first*128,true};
+            pool_keys(pool,complete,r.s);
+            if (r.trace && i < 3) r.dump(tag(i)+"index_k",pool.pooled,128,complete);
+        }
+        if (r.trace && i < 3) r.dump(tag(i)+"index_token",next,128);
+        // Until the first eviction every prior key is selected. Do not score
+        // unused queries, but keep advancing the compressed-key cache.
+        if (end <= 2048 && !r.trace) return;
+        w.linear(r,p+"query_projection",a.qa.p,a.index_q.p,2048,1024);
+        rotate(a.index_q.p,128,16,cache.dsa.p+r.pos*64,r.k,r.s);
+        w.linear(r,p+"head_weight_projection",a.mix.p,a.factors.p,16,width);
+        if (r.trace && i < 3) r.dump(tag(i)+"index_q",a.index_q.p,2048);
+    }
+
+    void attention(const Run& r, int i) {
+        bool sparse = cache.slot[i] >= 0;
+        int h = sparse ? 32 : 64, size = h*256;
+        auto p = prefix(i)+"self_attn.";
+        auto rot = (sparse ? cache.dsa.p : cache.swa.p)+r.pos*64;
+        auto kv = cache.latent(i)+r.pos*576;
+        auto proj = sparse ? Profile::dsa_proj : Profile::swa_proj;
+        r.timed(proj,[&] {
+            w.linear(r,p+"q_a_proj",a.mix.p,a.qa.p,1024,width);
+            rms(a.qa.p,w.bf(p+"q_a_layernorm.weight",1024),1024,1024,r.k,r.s);
+            w.linear(r,p+"q_b_proj",a.qa.p,a.q.p,size,1024);
+            rotate(a.q.p,256,h,rot,r.k,r.s);
+            w.linear(r,p+"kv_a_proj_with_mqa",a.mix.p,kv,576,width);
+            rms(kv,w.bf(p+"kv_a_layernorm.weight",512),512,576,r.k,r.s);
+            rotate(kv,576,1,rot,r.k,r.s);
+            w.linear(r,p+"linear_gate",a.mix.p,a.gate.p,size,width);
+        });
+        if (r.trace && i < 3) {
+            r.dump(tag(i)+"q",a.q.p,size);
+            r.dump(tag(i)+"kv_cache",kv,576);
+        }
+        if (sparse) r.timed(Profile::dsa_index,[&] { index(r,i,p+"compressed_indexer."); });
+        auto kv_b = w.bf(p+"kv_b_proj.weight",448*h*512);
+        auto sink = w.fp(p+"learnable_sink_param",h);
+        for (int b = 0; b < r.k; ++b) {
+            int length = r.pos+b+1;
+            bool prune = sparse && length > 2048;
+            if (prune) r.timed(Profile::dsa_index,[&] {
+                select_keys(a.index_q.p+b*2048,a.factors.p+b*16,
+                            cache.pooled.p+cache.slot[i]*cache.groups*128,length,
+                            cache.scores.p,cache.ids.p,r.s);
+            });
+            r.timed(sparse ? Profile::dsa_mla : Profile::swa_mla,[&] {
+                MLA job{kv_b,nullptr,a.q.p+b*size,a.gate.p+b*size,sink,
+                        prune ? cache.ids.p : nullptr,h,cache.capacity,length,
+                        a.absorbed.p,a.splits.p,a.context.p,a.attention.p+b*size,
+                        cache.latent(i),sparse ? 2048 : 512};
+                mla(job,r.s);
+            });
+        }
+        r.timed(proj,[&] {
+            w.linear(r,p+"o_proj",a.attention.p,a.branch.p,width,size);
+            rms(a.branch.p,w.bf(p+"post_proj_norm.weight",width),width,width,r.k,r.s);
+        });
+        if (r.trace && i < 3) r.dump(tag(i)+"attn_out",a.branch.p,width);
+    }
+
+    void ffn(const Run& r, int i) {
+        auto p = prefix(i)+"mlp.";
+        r.timed(Profile::dense_shared,[&] {
+            int size = i ? dim : dense_width;
+            auto base = i ? p+"shared_experts." : p;
+            w.linear(r,base+"gate_proj",a.mix.p,a.g.p,size,width);
+            w.linear(r,base+"up_proj",a.mix.p,a.up.p,size,width);
+            swiglu(a.g.p,a.up.p,r.k*size,r.s);
+            w.linear(r,base+"down_proj",a.g.p,i ? a.shared.p : a.branch.p,width,size);
+            if (!i) rms(a.branch.p,w.bf(p+"post_fc2_norm.weight",width),width,width,r.k,r.s);
+        });
+        if (!i) return;
+        r.timed(Profile::router_latent,[&] {
+            w.linear(r,p+"gate",a.mix.p,a.router.p,experts,width);
+            w.linear(r,p+"routed_expert_down_proj",a.mix.p,a.down.p,dim,width);
+        });
+        routing.apply(r,i,a.router.p,a.down.p,a.merged.p);
+        if (r.trace && i < 3) {
+            r.dump(tag(i)+"merged",a.merged.p,dim);
+            r.dump(tag(i)+"shared",a.shared.p,width);
+        }
+        r.timed(Profile::router_latent,[&] {
+            w.linear(r,p+"routed_expert_up_proj",a.merged.p,a.branch.p,width,dim);
+            rms(a.branch.p,w.bf(p+"combine_output_norm.weight",width),width,width,r.k,r.s,
+                1.e-5f,a.shared.p);
+        });
+    }
+
+    void layer(const Run& r, int i) {
+        memory.add(r,i,history,a.streams.p);
+        auto p = prefix(i);
+        HC hc{};
+        r.timed(Profile::ihc,[&] {
+            hc = hyper(r,p+"hc_attn_layer.hc_pre.hc_");
+            rms(a.mix.p,w.bf(p+"input_layernorm.weight",width),width,width,r.k,r.s);
+        });
+        attention(r,i);
+        r.timed(Profile::ihc,[&] {
+            hc_post(hc,a.branch.p,a.streams.p,r.k,r.s);
+            hc = hyper(r,p+"hc_mlp_layer.hc_pre.hc_");
+            rms(a.mix.p,w.bf(p+"post_attention_layernorm.weight",width),width,width,r.k,r.s);
+        });
+        ffn(r,i);
+        r.timed(Profile::ihc,[&] { hc_post(hc,a.branch.p,a.streams.p,r.k,r.s); });
+        if (r.trace && i < 3) r.dump(tag(i)+"streams",a.streams.p,width*4);
+    }
+
+    vector<float> forward(const Run& r, Tokens ids) {
+        r.timed(Profile::embed,[&] {
+            embed(w.bf("model.embed_tokens.weight",vocab*width),ids,a.streams.p,r.k,r.s);
+        });
+        for (int i = 0; i < layers; ++i) layer(r,i);
+        r.timed(Profile::ihc,[&] {
+            hyper(r,"model.hc_head.hc_head_",true);
+            HY4_HIP(hipMemcpyAsync(a.branch.p,a.mix.p,r.k*width*sizeof(float),
+                                    hipMemcpyDeviceToDevice,r.s));
+            rms(a.branch.p,w.bf("model.norm.weight",width),width,width,r.k,r.s);
+        });
+        r.dump("streams",a.streams.p,4*width);
+        r.dump("collapsed",a.mix.p,width);
+        r.dump("hidden",a.branch.p,width);
+        r.timed(Profile::head,[&] { w.linear(r,"lm_head",a.branch.p,a.logits.p,vocab,width); });
+        vector<float> logits(r.k*vocab);
+        r.transfer(logits.data(),a.logits.p,logits.size()*sizeof(float),hipMemcpyDeviceToHost,r.s);
+        if (r.trace) r.trace("logits",logits.data(),logits.size()*sizeof(float));
+        return logits;
+    }
+};
+
+Target::Target(const Catalog& c, const Model& m, int cap, PlacementFn p, RouteFn f) {
+    if (cap < 1 || cap > 4096) throw std::invalid_argument("capacity must be 1..4096");
+    DeviceGuard guard;
+    impl_ = std::make_unique<Impl>(Weights{c,m},cap,std::move(p),std::move(f));
+}
+Target::~Target() = default;
+int Target::length() const { return int(impl_->history.size()); }
+
+void Target::rewind(int n) {
+    if (n < 0 || n > length()) throw std::out_of_range("rewind");
+    impl_->history.resize(n);
+    impl_->last = 0;
+}
+
+vector<float> Target::append(const vector<int>& ids, Profile* prof, Trace trace) {
+    if (ids.empty() || ids.size() > max_batch || ids.size()+length() > size_t(impl_->cache.capacity))
+        throw std::out_of_range("target batch or capacity");
+    Tokens batch_ids{};
+    for (size_t i = 0; i < ids.size(); ++i) {
+        int id = ids[i];
+        if (id < 0 || id >= vocab || id == 120002 || id == 120120 || id == 120124)
+            throw std::invalid_argument("expected unpadded text IDs");
+        batch_ids.id[i] = id;
+    }
+    DeviceGuard guard;
+    HY4_HIP(hipSetDevice(0));
+    Run r{length(),int(ids.size()),impl_->queue.s,prof,std::move(trace)};
+    impl_->history.insert(impl_->history.end(),ids.begin(),ids.end());
+    try {
+        auto result = impl_->forward(r,batch_ids);
+        impl_->last = r.k;
+        return result;
+    } catch (...) {
+        rewind(r.pos);
+        throw;
+    }
+}
+
+Capture Target::capture() const {
+    if (!impl_->last) throw std::logic_error("no live target output");
+    Capture result{impl_->a.mix.p,impl_->a.branch.p,{},length(),impl_->last};
+    for (int i = 0; i < layers; ++i) result.kv[i] = impl_->cache.latent(i);
+    return result;
+}
+} // namespace hy4::target

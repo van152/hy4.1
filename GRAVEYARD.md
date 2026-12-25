@@ -22,3 +22,9 @@ Record disproven hypotheses and dead ends here with exact measurements so nobody
 ## L3 — 2026-12-25 (oak-direct)
 
 - Approximate `rsqrtf` was not interchangeable with explicit FP32 sqrt/divide at Engram BF16 rounding boundaries. Even after reproducing the wave32 reduction order on CPU, 187 and 71 live outputs differed at layers 21 and 31 (max abs 0.0078125). With `__fdiv_rn(1.f,__fsqrt_rn(mean))` all 245,760 live outputs matched on this fixture; ordinary BLAS reduction still differs in four values. This is a local replay check, not upstream bit parity.
+
+## L4-e2e-target-engine · oak-direct
+
+- The default full L1 residency failed the RAM check (56,319 MiB available vs 54,828 + 2,048 required). Text-only inference omits ViT and draft (2,210,968,560 bytes) before partitioning. A 256 MiB planning allowance also failed the Radeon VII physical reserve check. Use 512 MiB overhead here, keeping the 768 MiB/device and 2 GiB host guards.
+- libgomp with OMP_PLACES=cores and OMP_PROC_BIND=close set both the initial thread and a new thread to CPUs {0,12}, a single physical core, before the parallel MoE. Let the load readers use the union of places and restore the initial binding before decode.
+- The 30 s lock includes cold load and release. Under concurrent CPU work, even 26.258 s load plus 425 ms prefill left insufficient time for a 24-token + replay run. Do not count partial runs, or treat K=8 verified positions/s as accepted generation speed.

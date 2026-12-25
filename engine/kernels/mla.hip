@@ -10,6 +10,11 @@ __device__ inline float2 pair(const uint16_t* p, int i) {
     return make_float2(bf(w & 65535), __uint_as_float(w & 0xffff0000u));
 }
 
+__device__ inline float2 cached(MLA p, int id, int i) {
+    if (p.cache_f32) return reinterpret_cast<const float2*>(p.cache_f32 + id*576)[i];
+    return pair(p.cache + id*576, i);
+}
+
 // (q_nope W_K, q_rot). Leave the cache compressed throughout decode.
 __global__ void absorb(MLA p) {
     int h = blockIdx.y, lane = threadIdx.x, col = blockIdx.x*64+lane;
@@ -41,10 +46,9 @@ __global__ void splits(MLA p, int count) {
         int id = slot[i];
         float s = 0;
         if (id >= 0) {
-            auto key = p.cache + id*576;
             #pragma unroll
             for (int j = lane; j < 288; j += 32) {
-                auto k = pair(key,j);
+                auto k = cached(p,id,j);
                 s = fmaf(k.x,q[j].x,fmaf(k.y,q[j].y,s));
             }
         }
@@ -66,7 +70,7 @@ __global__ void splits(MLA p, int count) {
     #pragma unroll 4
     for (int i = 0; i < tile; ++i) {
         if (slot[i] >= 0) {
-            auto v = pair(p.cache+slot[i]*576,t);
+            auto v = cached(p,slot[i],t);
             a = fmaf(prob[i],v.x,a);
             b = fmaf(prob[i],v.y,b);
         }
@@ -114,7 +118,8 @@ __global__ void expand_value(MLA p) {
 } // namespace
 
 void mla(MLA p, hipStream_t stream) {
-    int count = p.ids ? 2048 : std::min(p.length,512);
+    if (p.window <= 0 || p.window > 2048) throw std::invalid_argument("MLA window");
+    int count = p.ids ? 2048 : std::min(p.length,p.window);
     if (p.length <= 0 || p.capacity < (p.ids ? p.length : count))
         throw std::invalid_argument("MLA cache capacity");
     int n = (count+tile-1)/tile;
