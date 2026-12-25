@@ -4,8 +4,8 @@
   "scope": "offline CPU/mock only; no GPU, SSH or release certification",
   "totals": {
     "checks_passed": 26,
-    "python_passed": 82,
-    "powershell_passed": 23,
+    "python_passed": 85,
+    "powershell_passed": 26,
     "skipped_external": 11
   },
   "checks": {
@@ -14,7 +14,7 @@
     },
     "powershell": {
       "status": "PASS",
-      "passed": 23
+      "passed": 26
     },
     "domain_profiles": {
       "status": "PASS",
@@ -121,7 +121,7 @@
     },
     "python:control.test_recovery": {
       "status": "PASS",
-      "passed": 9
+      "passed": 12
     },
     "python:control.test_recovery_guard": {
       "status": "PASS",
