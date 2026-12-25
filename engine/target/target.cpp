@@ -391,7 +391,11 @@ vector<float> Target::prefill(const vector<int>& ids, bool final) {
                     if (runtime::dsa(i)) row.selected[i] = front.selection(i,0);
             auto logits = impl_->bulk->append(ids,nullptr,nullptr,final ? 1 : 0,false,
                                               final ? &row : nullptr);
-            if (final) impl_->last = 1;
+            if (final) {
+                if (logits.size() != vocab) throw std::logic_error("missing prefill tip");
+                best(logits.data());
+                impl_->last = 1;
+            }
             return logits;
         }
         // B25 keeps every layer on its owner. Only the terminal tile runs

@@ -174,8 +174,17 @@ Catalog::Catalog(const std::string& path) {
             const size_t vit = path=="serve" ? 933258720 : 0; // L11 CPU tower
             const size_t hot_bytes = 12059259972-vit, nhot = 2209-41*4-(vit ? 441 : 0);
             if (vit) add("vit.example",vit,Kind::hot);
-            for (size_t i = 0; i < nhot; ++i)
-                add("hot."+std::to_string(i),hot_bytes/nhot+(i<hot_bytes%nhot),Kind::hot);
+            // Keep the service snapshot's real B25 fixed-byte split. Only
+            // the number and boundaries of tensors per stage are synthetic.
+            auto stage = [&](int layer, size_t total, size_t n) {
+                for (size_t i = 0; i < n; ++i)
+                    add("model.layers."+std::to_string(layer)+".hot."+std::to_string(i),
+                        total/n+(i<total%n),Kind::hot);
+            };
+            if (vit) {
+                stage(0,5124006312,nhot/2);
+                stage(25,hot_bytes-5124006312,nhot-nhot/2);
+            } else stage(0,hot_bytes,nhot);
         } else {
             add("hot",mock::hot,Kind::hot);
             for (int i = 0; i < 42; ++i)
@@ -307,10 +316,37 @@ void budgets(const Catalog& cat) {
     // Production runtime and the HTTP pipe must both fit, not just weights.
     worker.extra_host_bytes += 192*MiB;
     worker.ring_slots = 8;
-    check(plan_placement(service,worker).host_charge<=host_ceiling,"runtime staging");
+    auto production = plan_placement(service,worker);
+    check(production.host_charge<=host_ceiling,"runtime staging");
+    std::cout << "A0 server 4096 fp32 dry charge=" << production.host_charge
+              << " slack=" << host_ceiling-production.host_charge << '\n';
     mock::capacity = {16*GiB,15*GiB};
     rejects([&]{ plan_placement(service,worker); },"RAM cap");
     mock::capacity = {16*GiB,16*GiB};
+    for (int n : {512,4096,32768,131072}) {
+        for (auto format : {KVFormat::fp32,KVFormat::bf16,KVFormat::q8_0_v1}) {
+            if ((n==512) != (format==KVFormat::fp32)) continue;
+            Budget split;
+            split.topology = Topology::B25;
+            split.omit_vision = true;
+            split.extra_host_bytes = 192*MiB;
+            split.readers = 9;
+            split.ring_slots = 8;
+            target::Layout{n,n==512 ? 3 : n>4096 ? 128 : 0,format}.reserve(split);
+            if (n > 4096) {
+                rejects([&]{ plan_placement(service,split); },"RAM cap");
+                continue;
+            }
+            auto p = plan_placement(service,split);
+            check_split(p);
+            check(p.gpu_bytes[0]==5124006312+p.gpu_slots[0]*expert_bytes &&
+                  p.gpu_bytes[1]==6001994940+p.gpu_slots[1]*expert_bytes &&
+                  p.gpu_slots==split.slot_cap && p.host_charge<=host_ceiling && !mock::allocated,
+                  "B25 full dry run");
+            std::cout << "B25 CLI " << n << ' ' << target::name(format) << " dry charge="
+                      << p.host_charge << " slack=" << host_ceiling-p.host_charge << '\n';
+        }
+    }
     Catalog geometry("geometry");
     for (auto topology : {Topology::A0,Topology::B25}) {
         Budget session;

@@ -29,6 +29,7 @@ struct Generation {
     std::vector<int> tokens;
     std::vector<Round> rounds;
     double prefill_us = 0, decode_us = 0;
+    int bulk_rows = 0, bulk_chunks = 0;
     bool cancelled = false;
 };
 
@@ -128,6 +129,8 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         auto logits = target.prefill({i,i+n},final);
         if (target.length() != end || logits.size() != size_t(final ? runtime::vocab : 0))
             throw std::logic_error("incomplete prefill block");
+        result.bulk_rows += n;
+        ++result.bulk_chunks;
         if (final) output.push_back(best(logits.data()));
         if (!publish(final ? 1 : 0)) return result;
     }

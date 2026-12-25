@@ -216,11 +216,13 @@ void split(const char* path) {
                    Case{131072,KVFormat::bf16,2477,2140}, Case{131072,KVFormat::q8_0_v1,2597,2226}}) {
         Budget b;
         b.topology = B;
-        b.readers = 12;
+        b.ring_slots = 8;
         Layout layout{t.n,t.n>4096?128:0,t.kv};
         layout.reserve(b);
         check(b.slot_cap==std::array<size_t,2>{t.a,t.b},"S+ physical caps");
-        auto need = (moe_layers*experts-t.a-t.b)*expert_bytes+b.readers*reader_scratch;
+        // Necessary only: tier_loader.test.cc also charges page tables,
+        // runtime, workers, metadata and the actual padded arena.
+        auto need = (moe_layers*experts-t.a-t.b)*expert_bytes+b.ring_slots*reader_scratch+page;
         check(ram_fits(b.host_limit,need,b.host_reserve)==(t.n!=131072),"RAM pass/fail");
         std::array<size_t,2> room{};
         for (int d : {0,1}) {
@@ -245,7 +247,7 @@ void split(const char* path) {
         check(p.gpu_slots==b.slot_cap,"partial stripe dropped");
         check_slots(p,room,moe_layers*experts);
         if (!path) std::cout << "B25 " << t.n << ' ' << name(t.kv) << " slots=" << t.a << '/'
-                             << t.b << " RAM_fit=" << (t.n!=131072) << '\n';
+                             << t.b << " RAM_lower_bound_fit=" << (t.n!=131072) << '\n';
     }
     Budget b;
     b.topology = B;

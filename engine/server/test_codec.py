@@ -143,6 +143,7 @@ class CodecTests(unittest.TestCase):
             parsed([MULTI.encode()], **options)
 
     def test_every_tool_cut(self):
+        self.assertGreaterEqual(len(MULTI)+1, 849)
         chat = parse(request(tools=tools(), reasoning_effort="no_think", stop="CUT_HERE"), "hy")
         for cut in range(len(MULTI)+1):
             for stop in (True, False):

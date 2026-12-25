@@ -1,5 +1,6 @@
 #include "../kernels/device.hpp"
 #include "ops.hpp"
+#include "state.hpp"
 #include <cfloat>
 
 namespace hy4::target {
@@ -33,12 +34,12 @@ __global__ void screen_rows(const float* logits, Tokens ids, unsigned* rejected)
     int b = blockIdx.x, t = threadIdx.x;
     auto row = logits+b*vocab;
     float candidate = row[ids.id[b+1]];
+    unsigned mask = 0;
     for (int j = t; j < vocab; j += blockDim.x) {
-        if (!isfinite(row[j]) || row[j] > candidate+5.f) {
-            atomicOr(rejected,1u<<b);
-            return;
-        }
+        if (!isfinite(row[j])) mask |= screen_invalid;
+        if (row[j] > candidate+5.f) mask |= 1u<<b;
     }
+    if (mask) atomicOr(rejected,mask);
 }
 
 // Each subwave loads a full 128-channel stripe. Reuse it across verify slots.

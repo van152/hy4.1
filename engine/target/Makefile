@@ -43,7 +43,7 @@ build/prefill.o: ../prefill/engine.cpp | build
 build/dispatch.o: ../prefill/dispatch.cpp | build
 	$(CXX) $(CPU) -c $< -o $@
 
-build/ops.o: ops.hip ops.hpp ../kv.hpp ../geometry.hpp $(wildcard ../kernels/*.hpp) | build
+build/ops.o: ops.hip ops.hpp state.hpp ../runtime/proposal.hpp ../runtime/cache.hpp ../kv.hpp ../geometry.hpp $(wildcard ../kernels/*.hpp) | build
 	hipcc $(FLAGS) $(ARCH) -c $< -o $@
 
 build/libtarget.a: $(objects)

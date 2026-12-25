@@ -2,7 +2,7 @@
 <#
   pwsh -File control/recover_and_verify.ps1 [-Cores 9|10] [-Python /path/to/venv/bin/python]
   Use -PlanOnly to review frozen OIDs offline. Only publishes the current
-  L15 branch by default; opt in to additional reviewed exp/ refs explicitly.
+  L20 branch by default; opt in to additional reviewed exp/ refs explicitly.
   Does not merge, modify main, reboot, install software or start a server.
 #>
 [CmdletBinding()]
@@ -16,7 +16,7 @@ param(
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$lane = 'L15-lc-beam-and-audit-fixes'
+$lane = 'L20-grand-unification-v2'
 $origin = 'oak-direct:/mnt/z/aiproject/hy4-infra/hy4-infra.git'
 $sshOpts = @('-o','BatchMode=yes','-o','ConnectTimeout=5','-o','StrictHostKeyChecking=yes')
 
@@ -34,7 +34,7 @@ function Remote([string]$Stage, [string]$Script) {
 
 Push-Location (Join-Path $PSScriptRoot '..')
 try {
-    if ((GitChecked branch --show-current) -cne "exp/$lane") { throw 'Not in the L15 worktree' }
+    if ((GitChecked branch --show-current) -cne "exp/$lane") { throw 'Not in the L20 worktree' }
     $dest = @(GitChecked remote get-url --push --all origin)
     if ($dest.Count -ne 1 -or $dest[0] -cne $origin -or (GitChecked remote get-url origin) -cne $origin) {
         throw 'Unexpected origin; check push and fetch URLs'
@@ -51,7 +51,7 @@ try {
     })
     $sha = $refs["refs/heads/exp/$lane"]
     $specs | ForEach-Object { Write-Host $_ }
-    Write-Host "oak-direct: RAS -> $Cores cores -> atomic publish -> CPU -> parity -> LC control -> audit -> check8 B1/2/4 + swap -> adaptive -> speed"
+    Write-Host "oak-direct: RAS -> $Cores cores + 57 GiB scope -> atomic publish -> CPU/loader/L9-L10 -> OpenAI/Anthropic/Vision -> A0+B25 ordered parity -> LC control -> audit -> B1/2/4 + swap -> adaptive -> handoff x cascade off/on -> speed"
     if ($PlanOnly) { return }
 
     # Inspect only the worktrees to be published. Never stage/stash or
@@ -90,7 +90,7 @@ try {
         if ($remote[$name] -cne $refs[$name]) { throw "Published SHA mismatch for $name" }
     }
     Remote 'pinned build and gated smoke suite' (($envBlock,$script,'suite') -join [Environment]::NewLine)
-    Write-Host "L15 smoke passed: $sha, oak-direct:$run (not a long-context or service certification)"
+    Write-Host "L20 smoke passed: $sha, oak-direct:$run (not a long-context or service certification)"
 } finally {
     Pop-Location
 }

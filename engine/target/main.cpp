@@ -191,6 +191,7 @@ void report(const Generation& g, const string& mode) {
     size_t decoded = g.tokens.size()-1;
     cout << R"({"mode":")" << mode << R"(","rounds":)" << g.rounds.size()
          << R"(,"decoded":)" << decoded << R"(,"prefill_us":)" << g.prefill_us
+         << R"(,"bulk_rows":)" << g.bulk_rows << R"(,"bulk_chunks":)" << g.bulk_chunks
          << R"(,"wall_us":)" << g.decode_us << R"(,"cpu_us":)" << cpu
          << R"(,"sync_us":)" << sync << R"(,"waits":)" << waits
          << R"(,"cold_bytes":)" << cold << R"(,"copy_bytes":)" << copies
@@ -314,6 +315,8 @@ int main(int argc, char** argv) try {
          << moe_layers*experts-p.gpu_slots[0]-p.gpu_slots[1]
          << R"(],"payload_bytes":[)" << p.gpu_bytes[0] << ',' << p.gpu_bytes[1] << ',' << p.host_bytes
          << R"(],"host_limit":)" << budget.host_limit << R"(,"host_charge":)" << p.host_charge
+         << R"(,"async_load":)" << budget.async_load << R"(,"ring_slots":)" << budget.ring_slots
+         << R"(,"load_jobs":)" << p.load.jobs << R"(,"load_spans":)" << p.load.spans
          << R"(,"cores":)" << cores.count << R"(,"lc_beam":)" << beam
          << R"(,"leaf_swap":)" << leaf << R"(,"capacity":)" << cap << R"(,"chunk":)" << cfg.chunk
          << R"(,"full_prefill":true,"vision":true,"kv":")" << name(cfg.format)

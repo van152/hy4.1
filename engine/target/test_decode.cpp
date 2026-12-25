@@ -276,6 +276,10 @@ void beam_checks() {
 }
 
 void finite_checks() {
+    try {
+        screen_width(screen_invalid | 1u,max_batch);
+        throw std::logic_error("nonfinite proxy treated as ordinary pruning");
+    } catch (const std::runtime_error&) {}
     std::vector<float> rows(2*runtime::vocab);
     rows[2] = rows[4] = 2;
     check(best(rows.data()) == 2,"stable lowest ID");
@@ -457,7 +461,8 @@ void run() {
                 return true;
             };
             auto out = drive(f,std::vector<int>(n,23),9,draft,full);
-            check(f.bulk_rows == n && f.terminal == 1 && checkpoints == (n-1)/chunk,
+            check(out.bulk_rows == n && out.bulk_chunks == checkpoints+1 &&
+                  f.bulk_rows == n && f.terminal == 1 && checkpoints == (n-1)/chunk,
                   "prefill replayed or missed rows");
             check(f.length() == n+8 && out.rounds.size() == 1 && out.rounds[0].committed == 8 &&
                   out.tokens.front() == 24 && out.tokens.back() == 32,"wrong first verify block");

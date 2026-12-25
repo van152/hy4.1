@@ -9,7 +9,11 @@ namespace hy4::target {
 constexpr int moe_legs(bool peer) { return peer ? 4 : 2; }
 constexpr int bridge_legs = 2;
 
+// Low bits prune proposals. A corrupt proxy row must fail even if an
+// earlier proposal has already been rejected.
+constexpr unsigned screen_invalid = 1u << 31;
 inline int screen_width(unsigned rejected, int rows) {
+    if (rejected & screen_invalid) throw std::runtime_error("nonfinite screen logit");
     if (rows < 1 || rows > runtime::block) throw std::invalid_argument("screen width");
     for (int i = 1; i < rows; ++i)
         if (rejected & (1u<<(i-1))) return i;
