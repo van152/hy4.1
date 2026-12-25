@@ -55,8 +55,9 @@ Placement plan(const Catalog& catalog, const Budget& budget) {
         const size_t free = std::min(info.hip_free, info.total-info.used);
         const size_t base = d == 0 ? hot : 0;
         // HIP granularity, contexts, DMA queues and display usage aren't payload.
-        constexpr size_t overhead = 256*MiB;
-        if (free < budget.gpu_reserve[d] || free-budget.gpu_reserve[d] < base+overhead)
+        const size_t overhead = budget.gpu_overhead;
+        if (free < budget.gpu_reserve[d] || free-budget.gpu_reserve[d] < base ||
+            free-budget.gpu_reserve[d]-base < overhead)
             throw std::runtime_error("GPU " + std::to_string(d) + " insufficient VRAM");
         p.gpu_experts[d] = std::min(left, (free-budget.gpu_reserve[d]-base-overhead)/column);
         p.gpu_bytes[d] = base + p.gpu_experts[d]*column;

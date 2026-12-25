@@ -105,6 +105,7 @@ struct Budget {
     unsigned readers = 8;
     bool omit_vision = false;
     bool omit_draft = false;
+    size_t gpu_overhead = 256 * MiB;  // planning only, above physical reserve
 };
 
 struct Placement {

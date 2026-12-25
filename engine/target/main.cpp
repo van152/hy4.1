@@ -225,6 +225,7 @@ int main(int argc, char** argv) try {
     Budget budget;
     budget.omit_vision = true;
     budget.omit_draft = true;
+    budget.gpu_overhead = 512*MiB;
     Model model(catalog,budget);
     auto& p = model.placement();
     cout << R"({"load_s":)" << elapsed(start)/1e6 << R"(,"experts":[)" << p.gpu_experts[0]
