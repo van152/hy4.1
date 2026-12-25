@@ -31,6 +31,10 @@ void check_ram(size_t need, size_t reserve) {
 }
 
 bool excluded(const std::string& name, const Budget& budget) {
+    if ((budget.first_layer || budget.end_layer != 42) && name.rfind("model.layers.",0) == 0) {
+        int i = std::stoi(name.substr(13));
+        return i < budget.first_layer || i >= budget.end_layer;
+    }
     return (budget.omit_vision && name.rfind("vit.",0) == 0) ||
            (budget.omit_draft && name.rfind("model.dfly_layers.",0) == 0);
 }
@@ -39,6 +43,8 @@ bool excluded(const std::string& name, const Budget& budget) {
 
 Placement plan_placement(const Catalog& catalog, const Budget& budget) {
     if (budget.readers == 0 || budget.readers > 32) throw std::invalid_argument("reader count");
+    if (budget.first_layer < 0 || budget.first_layer >= budget.end_layer || budget.end_layer > 42)
+        throw std::invalid_argument("layer interval");
     size_t hot = 0, moe = 0;
     Placement p;
     for (auto& [name, t] : catalog.tensors()) {
@@ -62,7 +68,8 @@ Placement plan_placement(const Catalog& catalog, const Budget& budget) {
         if (free < budget.gpu_reserve[d] || free-budget.gpu_reserve[d] < base ||
             free-budget.gpu_reserve[d]-base < overhead)
             throw std::runtime_error("GPU " + std::to_string(d) + " insufficient VRAM");
-        p.gpu_experts[d] = std::min(left, (free-budget.gpu_reserve[d]-base-overhead)/column);
+        p.gpu_experts[d] = column ? std::min({left,budget.expert_limit[d],
+                                               (free-budget.gpu_reserve[d]-base-overhead)/column}) : 0;
         p.gpu_bytes[d] = base + p.gpu_experts[d]*column;
         left -= p.gpu_experts[d];
     }

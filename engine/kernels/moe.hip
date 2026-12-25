@@ -85,6 +85,19 @@ __global__ void add(const float* peer, float* out) {
 }
 } // namespace
 
+// Flat expert-major 8-route tiles. Keep route indices global: a cold
+// weight slot can be reused immediately after its two projections finish.
+void gpu_tiles(MoE p, int count, hipStream_t stream) {
+    if (!count) return;
+    dim3 grid(dim*lanes/threads,count);
+    project<8,false><<<grid,threads,0,stream>>>(p,0);
+    project<8,true><<<grid,threads,0,stream>>>(p,0);
+}
+
+void gpu_reduce(MoE p, int batch, hipStream_t stream) {
+    combine<<<batch*dim/threads,threads,0,stream>>>(p);
+}
+
 void add_shard(const float* peer, float* out, int batch, hipStream_t stream) {
     add<<<batch*dim/threads,threads,0,stream>>>(peer,out);
 }

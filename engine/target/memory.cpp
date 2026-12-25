@@ -1,6 +1,7 @@
 #include "runtime.hpp"
 #include <cmath>
 #include <cfloat>
+#include <numeric>
 
 namespace hy4::target {
 namespace {
@@ -40,7 +41,9 @@ void feature(const Row& raw, const float* norm, float* out) {
 }
 } // namespace
 
-Memory::Memory(Weights weights) : w(weights), io(w.c) {
+Memory::Memory(Weights weights, int batch, int first, int end)
+    : w(weights), io(w.c), capacity(batch), features(batch*dim), key(batch*width),
+      value(batch*width), delta(batch*4*width), stage(batch*dim*sizeof(float)) {
     // np.random.default_rng(10007*(layer+1)); exact multipliers for this checkpoint.
     constexpr uint64_t mult[4][3] = {
         {81853575799317,39690085502883,24229915018165},
@@ -49,6 +52,7 @@ Memory::Memory(Weights weights) : w(weights), io(w.c) {
         {29128509562787,16745155128523,22474588302733}
     };
     for (const auto& [layer,table] : w.c.tables()) {
+        if (layer < first || layer >= end) continue;
         auto& site = sites[layer];
         auto prefix = "model.layers."+to_string(layer)+".engram_layer.";
         site.lut.resize(120818);
@@ -66,14 +70,20 @@ Memory::Memory(Weights weights) : w(weights), io(w.c) {
 }
 
 void Memory::add(const Run& r, int layer, const vector<int>& history, float* streams) {
-    auto it = sites.find(layer);
-    if (it == sites.end()) return;
-    const Site& site = it->second;
+    if (!sites.count(layer)) return;
+    prepare(r,layer,history);
+    apply(r,layer,streams);
+}
+
+size_t Memory::prepare(const Run& r, int layer, const vector<int>& history) {
+    if (r.k < 1 || r.k > capacity || r.pos < 0 || r.pos+r.k > int(history.size()))
+        throw std::invalid_argument("Engram range");
+    const Site& site = sites.at(layer);
     const auto& starts = w.c.tables().at(layer).starts;
-    Lookup requests[max_batch*heads];
-    int64_t indices[max_batch*heads];
-    Row rows[max_batch*heads];
     const size_t count = r.k*heads;
+    vector<Lookup> requests(count);
+    vector<int64_t> indices(count);
+    vector<Row> rows(count);
     r.timed(Profile::engram_compute,[&] {
         for (int b = 0; b < r.k; ++b) {
             auto hash = [&](int n) {
@@ -89,19 +99,43 @@ void Memory::add(const Run& r, int layer, const vector<int>& history, float* str
             }
         }
     },false);
+    vector<int> slot(count);
+    size_t unique = count;
     r.timed(Profile::engram_io,[&] {
-        for (size_t i = 0; i < count; i += EngramReader::max_batch)
-            io.gather(requests+i,rows+i,std::min(count-i,EngramReader::max_batch));
+        if (r.k > max_batch) {
+            // Collapse repeated n-grams within this table, then gather in
+            // file order. Head ranges are disjoint, so the row is a key.
+            vector<int> order(count);
+            std::iota(order.begin(),order.end(),0);
+            std::sort(order.begin(),order.end(),[&](int a,int b){ return indices[a]<indices[b]; });
+            vector<Lookup> sorted;
+            int64_t last = -1;
+            for (int i : order) {
+                if (last != indices[i]) sorted.push_back(requests[i]);
+                last = indices[i];
+                slot[i] = int(sorted.size())-1;
+            }
+            requests.swap(sorted);
+            unique = requests.size();
+        } else std::iota(slot.begin(),slot.end(),0);
+        for (size_t i = 0; i < unique; i += EngramReader::max_batch)
+            io.gather(requests.data()+i,rows.data()+i,std::min(unique-i,EngramReader::max_batch));
     },false);
     auto z = reinterpret_cast<float*>(stage.data());
     r.timed(Profile::engram_compute,[&] {
         for (size_t i = 0; i < count; ++i)
-            feature(rows[i],site.norm+(i%heads)*columns,z+i*columns);
+            feature(rows[slot[i]],site.norm+(i%heads)*columns,z+i*columns);
     },false);
     if (r.trace && layer == 1) {
-        r.trace("L1.engram_rows",indices,count*sizeof(int64_t));
+        r.trace("L1.engram_rows",indices.data(),count*sizeof(int64_t));
         r.trace("L1.engram_features",z,r.k*dim*sizeof(float));
     }
+    return unique;
+}
+
+void Memory::apply(const Run& r, int layer, float* streams) {
+    if (r.k < 1 || r.k > capacity || !sites.count(layer)) throw std::invalid_argument("Engram site");
+    auto z = reinterpret_cast<float*>(stage.data());
     r.transfer(features.p,z,r.k*dim*sizeof(float),hipMemcpyHostToDevice,r.s);
     r.timed(Profile::engram_compute,[&] {
         auto p = "model.layers."+to_string(layer)+".engram_layer.";

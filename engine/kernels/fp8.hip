@@ -45,6 +45,8 @@ template<int B>
 __global__ void linear(Linear w, const float* __restrict__ x, float* y) {
     int lane = threadIdx.x % 32;
     int r = (blockIdx.x*blockDim.x+threadIdx.x)/32;
+    x += size_t(blockIdx.y)*B*w.cols;
+    y += size_t(blockIdx.y)*B*w.rows;
     auto words = reinterpret_cast<const uint32_t*>(w.weight) + r*(w.cols/4);
     auto s = w.scale + (r/128)*(w.cols/128);
     float acc[B]{};
@@ -81,10 +83,10 @@ void fp8_tokens(const float* x, float* y, int tokens, hipStream_t stream) {
 void fp8_linear(Linear w, const float* x, float* y, int batch, hipStream_t stream) {
     if (w.rows <= 0 || w.cols <= 0 || w.rows%128 || w.cols%128)
         throw std::invalid_argument("128x128 FP8 blocks required");
-    if (batch == 8) linear<8><<<w.rows/8,256,0,stream>>>(w,x,y);
-    else if (batch > 0 && batch < 8) {
-        for (int t = 0; t < batch; ++t)
-            linear<1><<<w.rows/8,256,0,stream>>>(w,x+t*w.cols,y+t*w.rows);
-    } else throw std::invalid_argument("FP8 batch must be 1..8");
+    if (batch < 1 || batch > 32768) throw std::invalid_argument("FP8 batch");
+    int full = batch/8*8;
+    if (full) linear<8><<<dim3(w.rows/8,full/8),256,0,stream>>>(w,x,y);
+    if (batch > full) linear<1><<<dim3(w.rows/8,batch-full),256,0,stream>>>(
+        w,x+size_t(full)*w.cols,y+size_t(full)*w.rows);
 }
 } // namespace hy4

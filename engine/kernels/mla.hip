@@ -27,8 +27,63 @@ __global__ void absorb(MLA p) {
     if (!blockIdx.x) p.absorbed[h*576+512+lane] = q[192+lane];
 }
 
+// Reuse the absorbed K and V projection weights across adjacent queries.
+constexpr int strip = 8;
+__global__ void absorb_strip(MLA p, int queries) {
+    int h = blockIdx.y, t = threadIdx.x, col = blockIdx.x*64+t;
+    int base = blockIdx.z*strip;
+    auto w = p.kv_b+h*448*512;
+    auto q = p.query+(base*p.heads+h)*256;
+    float a[strip]{};
+    #pragma unroll 4
+    for (int i = 0; i < 192; ++i) {
+        float k = bf(w[i*512+col]);
+        #pragma unroll
+        for (int m = 0; m < strip; ++m)
+            if (base+m < queries) a[m] = fmaf(k,q[m*p.heads*256+i],a[m]);
+    }
+    #pragma unroll
+    for (int m = 0; m < strip; ++m) {
+        if (base+m >= queries) break;
+        auto y = p.absorbed+((base+m)*p.heads+h)*576;
+        y[col] = a[m];
+        if (!blockIdx.x) y[512+t] = q[m*p.heads*256+192+t];
+    }
+}
+
+__global__ void expand_strip(MLA p, int queries) {
+    int lane = threadIdx.x%32, row = blockIdx.x*8+threadIdx.x/32;
+    int h = row/256, base = blockIdx.y*strip;
+    auto w = p.kv_b + (h*448+192+row%256)*512;
+    auto x = reinterpret_cast<const float2*>(p.context)+(base*p.heads+h)*256;
+    float a[strip]{};
+    #pragma unroll
+    for (int j = lane; j < 256; j += 32) {
+        auto v = pair(w,j);
+        #pragma unroll
+        for (int m = 0; m < strip; ++m) {
+            if (base+m >= queries) break;
+            auto u = x[m*p.heads*256+j];
+            a[m] = fmaf(v.x,u.x,fmaf(v.y,u.y,a[m]));
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < strip; ++m) {
+        if (base+m >= queries) break;
+        int i = (base+m)*p.heads*256+row;
+        float s = sum<32>(a[m]);
+        if (!lane) p.output[i] = s*sigmoid(p.gate[i]);
+    }
+}
+
 template<bool Sparse>
 __global__ void splits(MLA p, int count) {
+    int query = blockIdx.z;
+    p.length += query;
+    if constexpr (Sparse) p.ids += query*2048;
+    else count = min(p.length,p.window);
+    p.parts += query*p.heads*gridDim.x*514;
+    p.absorbed += query*p.heads*576;
     __shared__ int slot[tile];
     __shared__ float prob[tile];
     int h = blockIdx.y, rank = blockIdx.x, t = threadIdx.x, lane = t%32;
@@ -82,7 +137,8 @@ __global__ void splits(MLA p, int count) {
 __global__ void merge(MLA p, int n) {
     __shared__ float factor[32];
     int h = blockIdx.x, t = threadIdx.x;
-    auto parts = p.parts + h*n*514;
+    auto parts = p.parts + (blockIdx.y*p.heads+h)*n*514;
+    p.context += blockIdx.y*p.heads*512;
     if (t < 32) {
         float sink = p.sink[h];
         float origin = t < n ? parts[t*514+512] : -INFINITY;
@@ -116,6 +172,22 @@ __global__ void expand_value(MLA p) {
     if (!lane) p.output[row] = s*sigmoid(p.gate[row]);
 }
 } // namespace
+
+void mla_tile(MLA p, int queries, hipStream_t stream) {
+    if (queries == 1) return mla(p,stream);
+    int end = p.length+queries-1;
+    if (queries < 1 || p.length < 1 || p.window < 1 || p.window > 2048 ||
+        p.capacity < (p.ids ? end : std::min(end,p.window)))
+        throw std::invalid_argument("MLA tile shape");
+    int n = ((p.ids ? 2048 : std::min(end,p.window))+tile-1)/tile;
+    int strips = (queries+strip-1)/strip;
+    absorb_strip<<<dim3(8,p.heads,strips),64,0,stream>>>(p,queries);
+    dim3 grid(n,p.heads,queries);
+    if (p.ids) splits<true><<<grid,256,0,stream>>>(p,2048);
+    else splits<false><<<grid,256,0,stream>>>(p,0);
+    merge<<<dim3(p.heads,queries),256,0,stream>>>(p,n);
+    expand_strip<<<dim3(p.heads*32,strips),256,0,stream>>>(p,queries);
+}
 
 void mla(MLA p, hipStream_t stream) {
     if (p.window <= 0 || p.window > 2048) throw std::invalid_argument("MLA window");

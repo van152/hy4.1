@@ -96,6 +96,9 @@ struct Weights {
                 bool bias = false) const;
 };
 
+Resident from_model(const Model&, int layer, int id);
+void choose(const float* logits, const float* bias, int* ids, float* gains);
+
 class Routing {
     struct Impl;
     std::unique_ptr<Impl> impl_;
@@ -114,11 +117,15 @@ class Memory {
         uint64_t mult[3];
     };
     std::map<int,Site> sites;
-    Floats features{max_batch*dim}, key{max_batch*width}, value{max_batch*width},
-           delta{max_batch*4*width};
-    Pinned stage{max_batch*dim*sizeof(float)};
+    int capacity;
+    Floats features, key, value, delta;
+    Pinned stage;
 public:
-    explicit Memory(Weights);
+    explicit Memory(Weights, int batch = max_batch, int first = 0, int end = layers);
+    // One outstanding producer per reader. apply() releases host staging
+    // after H2D; subsequent projections only reference device features.
+    size_t prepare(const Run&, int layer, const vector<int>& history);
+    void apply(const Run&, int layer, float* streams);
     void add(const Run&, int layer, const vector<int>& history, float* streams);
 };
 } // namespace hy4::target

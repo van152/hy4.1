@@ -8,6 +8,8 @@ constexpr int n = max_batch*dim;
 constexpr int nr = max_batch*routes;
 constexpr int cpu = 2;
 
+} // namespace
+
 Resident from_model(const Model& m, int layer, int id) {
     auto p = "model.layers."+to_string(layer)+".mlp.experts.";
     auto a = m.weight(p+"gate_up_proj_packed",id);
@@ -21,6 +23,7 @@ Resident from_model(const Model& m, int layer, int id) {
                reinterpret_cast<const uint16_t (*)[dim/128]>(b.scales.data)}};
 }
 
+namespace {
 struct Device {
     Queue q;
     Buffer<ExpertView> table{layers*experts};
@@ -61,6 +64,8 @@ struct Layer {
     int slot[3][experts];
 };
 
+} // namespace
+
 void choose(const float* logits, const float* bias, int* ids, float* gains) {
     float prob[experts], score[experts];
     int order[experts];
@@ -81,7 +86,6 @@ void choose(const float* logits, const float* bias, int* ids, float* gains) {
         gains[j] = (prob[ids[j]]/(total+1.e-20f))*3.998f;
     }
 }
-} // namespace
 
 struct Routing::Impl {
     RouteFn observe;

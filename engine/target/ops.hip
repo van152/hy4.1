@@ -14,6 +14,9 @@ __global__ void lookup(BF table, Tokens ids, float* streams) {
 template<int B>
 __global__ void project(BF w, const float* x, float* y, int rows, int cols, int k, BF bias) {
     int lane = threadIdx.x%32, r = blockIdx.x*8+threadIdx.x/32;
+    x += blockIdx.y*B*cols;
+    y += blockIdx.y*B*rows;
+    k -= blockIdx.y*B;
     float acc[B]{};
     auto words = reinterpret_cast<const uint2*>(w + r*cols);
     for (int i = lane; i < cols/4; i += 32) {
@@ -100,7 +103,7 @@ void embed(BF table, Tokens ids, float* streams, int k, Stream s) {
 void bf_linear(BF w, const float* x, float* y, int rows, int cols, int k, Stream s, BF bias) {
     if (rows%8 || cols%128) throw std::invalid_argument("BF16 projection shape");
     if (k == 1) project<1><<<rows/8,256,0,s>>>(w,x,y,rows,cols,k,bias);
-    else project<8><<<rows/8,256,0,s>>>(w,x,y,rows,cols,k,bias);
+    else project<8><<<dim3(rows/8,(k+7)/8),256,0,s>>>(w,x,y,rows,cols,k,bias);
 }
 void rms(float* data, BF w, int cols, int stride, int k, Stream s, float eps, const float* residual) {
     normalize<<<k,256,0,s>>>(data,w,cols,stride,eps,residual);
