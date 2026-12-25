@@ -22,3 +22,9 @@ Record disproven hypotheses and dead ends here with exact measurements so nobody
 ## L3 — 2026-12-25 (oak-direct)
 
 - Approximate `rsqrtf` was not interchangeable with explicit FP32 sqrt/divide at Engram BF16 rounding boundaries. Even after reproducing the wave32 reduction order on CPU, 187 and 71 live outputs differed at layers 21 and 31 (max abs 0.0078125). With `__fdiv_rn(1.f,__fsqrt_rn(mean))` all 245,760 live outputs matched on this fixture; ordinary BLAS reduction still differs in four values. This is a local replay check, not upstream bit parity.
+
+## L6 — 2026-12-26 (oak-direct)
+
+- Do not select by L2 or wall alone. Early gfx1201 WMMA + 128-row mixing gave 6595.65/8757.68 µs at 64/2048; full ctx2048 logits rel L2 0.08891317 passed the 0.1 gate but **only 6/7** top-1. Splitting the FP32 latent into two BF16 WMMA operands gave 4879.55/5614.57 µs and still 6/7 at 2048. Keep FP32 attention reductions.
+- gfx906 decoder-wide V_DOT2 cost 11715.9/14276.6 µs and missed one top-1 at 2048. Keep it for the head and INT4 LC, not the decoder. Two-row decoder tiles plus vectorized mix and two-key scores also regressed to 9500.62/11150.2 µs.
+- Fixed-input HIP Graph p50 minus eager including collect was −12.73/+1.89 µs on gfx1201 and +6.09/−10.91 µs on gfx906 (64/2048). Replay is not an advancing-request optimization: it freezes the anchor, position and views. GPU0 2048 score + mix alone took 984.899 µs in separate event passes. See [L6 ledger](control/ledger/L6-dfly-sub3ms.json).

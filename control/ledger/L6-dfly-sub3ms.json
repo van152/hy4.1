@@ -1,0 +1,133 @@
+{
+  "lane": "L6-dfly-sub3ms",
+  "branch": "exp/L6-dfly-sub3ms",
+  "code_commit": "507ef4133bf9a6a41ce92e8648bf06684276ec14",
+  "baseline_commit": "95c12efa2bee6d3a9d525471b062a1dc572821f6",
+  "status": "7/7 on all 4 standalone A8 fixtures, faster but NOT sub-3 ms. Greedy host hybrid ready for target integration; no acceptance or decode tok/s claim.",
+  "host": "oak-direct",
+  "run": "2026-12-26 +08:00",
+  "model": "/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4",
+  "environment": "ROCm 10.2, HIP 7.17. GPU0 RX 9070 XT gfx1201; GPU1 Radeon VII gfx906:sramecc+:xnack-. Local weights/KV per standalone run, not a P2P or full-load placement.",
+  "reproduce": "Use separate git archives of baseline_commit (L3 math + dual-device harness) and code_commit on oak NVMe. In engine/runtime: for g in 0 1; do bash run_l6.sh $g && bash run_l6.sh reference || exit 1; done. New code also: bash run_l6.sh hybrid && bash run_l3.sh cache. Both cards checked idle before and inside gpu_lock; 30s GPU timeout. CPU oracle outside lock before dump reuse.",
+  "dfly": {
+    "fixture": "Real weights, fixed anchor 120000, synthetic target hidden and 64/2048 selected BF16 history rows per tap in reversed groups, seven causal queries. No target decode.",
+    "wall": "before_us and after_us: steady_clock p50/p95/p99 (nearest rank), 3 warmups + 32 samples after initial proposal. Resident DFly::propose through corrected greedy IDs, w_conf, D2H and sync; no load, fixture setup, dumps, graph or event instrumentation. Latest paired clean archive runs, not minima.",
+    "graph": "fixed_graph_us: same quantiles, captured enqueue + timed replay/collect, excluded capture/instantiate. Proposal byte-equal to eager. Anchor, position, target and cache views frozen; not safe for an advancing stream.",
+    "parity": "IDs equal across both devices and revisions. CPU NumPy expands K/V, evaluates full decoder and head-only on device hidden with identical LC prefix. Same-prefix top1 counts out of 7. Relative logits L2 and max absolute confidence thresholds: full <0.1, head-only <0.01. Not bit parity.",
+    "errors_order": ["hidden_rel_l2", "full_logits_rel_l2", "full_conf_max_abs", "head_logits_rel_l2", "head_conf_max_abs"],
+    "ids": {
+      "64": [577, 1759, 9646, 33075, 1156, 2193, 4111],
+      "2048": [384, 2064, 1252, 1539, 2644, 795, 24345]
+    },
+    "events": "Mean us summed over layers or slots per draft, 8 separate hipEvent passes; do not sum to estimate wall. After MLA = absorb (incl compact/rotate/gather), score (incl softmax), mix, values. LC_out includes confidence and final reduction.",
+    "before_event_order": ["fusion", "QKV+gate", "MLA", "O+norm", "FFN", "head", "LC"],
+    "after_event_order": ["fusion", "QKV+gate", "absorb", "score", "mix", "values", "O+norm", "FFN", "head", "LC_gate", "LC_down", "LC_out"],
+    "A8": {
+      "gpu0_h64": {
+        "before_us": [10606.9, 10655.7, 10674.1],
+        "after_us": [3930.7, 3982.49, 3982.71],
+        "p50_speedup_x": 2.6985,
+        "fixed_graph_us": [3917.97, 3961.36, 3963.68],
+        "before_top1_full_head": [7, 7],
+        "after_top1_full_head": [7, 7],
+        "top1_vs_L3": 7,
+        "before_errors": [0.08765569, 0.070588954, 0.035235047, 0.000025098148, 1.1920929e-7],
+        "after_errors": [0.0978624, 0.07337984, 0.052462876, 0.000023321954, 0],
+        "before_confidence": [0.92079, 0.413951, 0.731059, 0.66454, 0.703346, 0.880797, 0.92523],
+        "after_confidence": [0.92079, 0.369315, 0.713831, 0.656658, 0.766294, 0.882428, 0.928409],
+        "before_event_us": [129.77, 2230.18, 902.453, 1228.38, 2844.65, 1309.92, 2031.16],
+        "after_event_us": [106.87, 675.933, 197.896, 126.08, 113.39, 208.166, 373.426, 953.438, 635.652, 404.306, 127.065, 310.511],
+        "hybrid_rows": 7
+      },
+      "gpu0_h2048": {
+        "before_us": [14007.7, 14098.9, 14146.1],
+        "after_us": [4725.71, 4752.9, 4765.41],
+        "p50_speedup_x": 2.9641,
+        "fixed_graph_us": [4727.6, 4762.06, 4776.62],
+        "before_top1_full_head": [7, 7],
+        "after_top1_full_head": [7, 7],
+        "top1_vs_L3": 7,
+        "before_errors": [0.11825216, 0.088335164, 0.041216046, 0.000016566308, 0],
+        "after_errors": [0.11976042, 0.08781373, 0.048291177, 0.000024971456, 0],
+        "before_confidence": [0.907312, 0.795658, 0.890294, 0.49048, 0.97631, 0.853913, 0.83762],
+        "after_confidence": [0.894789, 0.785309, 0.894789, 0.483405, 0.970688, 0.865224, 0.867934],
+        "before_event_us": [128.865, 2236.09, 4293.54, 1227.99, 2860.73, 1317.88, 2041.03],
+        "after_event_us": [107.205, 676.798, 221.605, 588.987, 395.912, 210.961, 373.486, 980.084, 634.177, 395.332, 126.805, 309.476],
+        "hybrid_rows": 8
+      },
+      "gpu1_h64": {
+        "before_us": [19465.7, 19553.5, 19588.1],
+        "after_us": [8498.86, 8524.69, 8527.63],
+        "p50_speedup_x": 2.2904,
+        "fixed_graph_us": [8504.95, 8534.53, 8534.67],
+        "before_top1_full_head": [7, 7],
+        "after_top1_full_head": [7, 7],
+        "top1_vs_L3": 7,
+        "before_errors": [0.08765569, 0.070588954, 0.035235047, 0.000025098148, 1.1920929e-7],
+        "after_errors": [0.08842278, 0.072855555, 0.027637959, 0.000023179431, 1.1920929e-7],
+        "before_confidence": [0.92079, 0.413951, 0.731059, 0.66454, 0.703346, 0.880797, 0.92523],
+        "after_confidence": [0.912436, 0.404037, 0.743168, 0.661048, 0.73029, 0.887205, 0.935346],
+        "before_event_us": [198.68, 4583.4, 1533.9, 2529.76, 5028.42, 3193.88, 2718.18],
+        "after_event_us": [127.52, 1484.78, 364.36, 188.08, 114.96, 353.239, 1246.74, 2120.54, 1725.66, 514.26, 125.26, 406.159],
+        "hybrid_rows": 8
+      },
+      "gpu1_h2048": {
+        "before_us": [26337.4, 26507.7, 26519],
+        "after_us": [9868.32, 9903.87, 9907.34],
+        "p50_speedup_x": 2.6689,
+        "fixed_graph_us": [9857.41, 9913.66, 9914.47],
+        "before_top1_full_head": [7, 7],
+        "after_top1_full_head": [7, 7],
+        "top1_vs_L3": 7,
+        "before_errors": [0.11825216, 0.088335164, 0.041216046, 0.000016566308, 0],
+        "after_errors": [0.12059998, 0.084670044, 0.054599702, 0.00002273399, 0],
+        "before_confidence": [0.907312, 0.795658, 0.890294, 0.49048, 0.97631, 0.853913, 0.83762],
+        "after_confidence": [0.907312, 0.805632, 0.913677, 0.478894, 0.979036, 0.815233, 0.882428],
+        "before_event_us": [196.7, 4625.54, 8219.65, 2645.4, 5113.24, 3185.96, 2732.08],
+        "after_event_us": [129.12, 1499.82, 387.04, 955.719, 629.959, 354.7, 1240.7, 2147.58, 1734.44, 520.779, 126.2, 410.18],
+        "hybrid_rows": 7
+      }
+    },
+    "A16_control_h64": {
+      "gpu0": {
+        "after_us": [7774.32, 7848.12, 7855.66],
+        "errors": [0.014318533, 0.010490112, 0.004206121, 0.0007214567, 0],
+        "top1_full_head": [7, 7]
+      },
+      "gpu1": {
+        "after_us": [12522.1, 12619.1, 12625.9],
+        "errors": [0.014318533, 0.010490112, 0.004206121, 0.0007214567, 0],
+        "top1_full_head": [7, 7]
+      }
+    },
+    "checks": "Determinism, host argmax over all corrected logits (after), target KV unchanged, reject active cache, abort/replay byte equality, committed out-of-range selection rejected.",
+    "implementation": "gfx1201 BF16 + E4M3FN WMMA, gfx906 FP32 tiled LDS decode with contiguous K splits and fdot2 head. Share FFN gate/up activation packing; fuse post-projection norms/residual. Gather once per tap, FP32 64-key partials. Fused INT4-g128 LC gate/up, down/scale and correction/argmax. Preallocated buffers, no host sync between slots, one final collect."
+  },
+  "memory": {
+    "resident_dfly_plus_embedding_B": 2020101584,
+    "dfly_B": 1277709840,
+    "lc_matrix_plus_scale_B": 27641856,
+    "scratch_payload_B_per_instance": 22376384,
+    "scratch_budget_B": 33554432,
+    "stream_once_ms_gpu0_gpu1": [1.996422, 1.247764],
+    "stream_plus_six_extra_lc_ms_gpu0_gpu1": [2.255564, 1.409728],
+    "note": "Analytic payload / 640 or 1024 GB/s; cache reuse, activations, KV, compute and synchronization change the result. Scratch from buffer shapes, excluding allocator overhead; not measured peak VRAM."
+  },
+  "hybrid": {
+    "api": "engine/runtime/hybrid.hpp: seed SuffixIndex with committed prompt. hybrid(...) -> cache.begin(plan.ids,plan.rows) -> target -> plan.verify(cache,history,y). Emit y[0..a]; y[a] pending, not indexed. On abort cache.commit(0), no suffix mutation.",
+    "strategy": "Private 8192-token ring, four 3-gram seed positions, exact backward extension to 8. At least two longest matches of order >=6 with >=3 shared continuation IDs bypass DFly, never target. Otherwise use contiguous agreement only; no splicing. Greedy text only, exclude >=120000.",
+    "policy": "Scan feasible V=1..8 (incl anchor), maximize 1+sum(prefix survival)-lambda*(other_ms+cold_bytes/bytes_per_ms). Full predicted union incl rejected rows. Preflight perfect survival with optional draft_ms; after launch cost sunk. Confidence/suffix priors illustrative, not calibrated. Override forecasts and conditional bins.",
+    "smoke": "hybrid_rows: miss at text anchor 17 with real w_conf, lambda=.02 tokens/ms, h=.60, rho=.65. At lambda=.1, h=0 all four choose target-only V=1 without drafting. Synthetic repeated suffix chose V=8 with zero draft calls.",
+    "cpu_checks": "Collision, expiry, overlapping history, special IDs, conflicting sources, pricing, no splice, width limits, EOS; real host Cache: abort, mismatch, invalid correction, accepted lengths 0..7. L3 32 x 42 layer rollback cases pass.",
+    "index_B": 163844,
+    "checksum": 8800712,
+    "cpu_n_p50_us_p95_us": {
+      "initial_reset+build": [64, 33.61, 34.03],
+      "incremental_1": [16384, 0.03, 0.04],
+      "lookup_hit": [8192, 0.06, 0.06],
+      "lookup_miss": [8192, 0.03, 0.06],
+      "warm_lookup+policy_mock": [16384, 0.1, 0.13]
+    }
+  },
+  "next": "GPU0 h2048 MLA 1417.465 us vs 645.532 at h64; target score/mix traffic and serial LC (~0.84 ms), not static graphs. Replay real committed states to fit conditional survival and marginal cold costs before estimating throughput."
+}
