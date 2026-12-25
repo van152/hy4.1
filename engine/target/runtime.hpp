@@ -1,0 +1,124 @@
+#pragma once
+#include "target.hpp"
+#include "../core/hip_util.hpp"
+#include <chrono>
+#include <cstring>
+
+namespace hy4::target {
+using Clock = std::chrono::steady_clock;
+using std::string;
+using std::vector;
+using std::to_string;
+
+inline double elapsed(Clock::time_point start) {
+    return std::chrono::duration<double,std::micro>(Clock::now()-start).count();
+}
+
+struct Queue {
+    int device;
+    Stream s;
+    explicit Queue(int d) : device(d) {
+        HY4_HIP(hipSetDevice(d));
+        HY4_HIP(hipStreamCreateWithFlags(&s,hipStreamNonBlocking));
+    }
+    Queue(const Queue&) = delete;
+    ~Queue() { (void)hipSetDevice(device); (void)hipStreamDestroy(s); }
+};
+
+template<class T> struct Buffer {
+    int device;
+    T* p;
+    explicit Buffer(size_t n) {
+        HY4_HIP(hipGetDevice(&device));
+        HY4_HIP(hipMalloc(reinterpret_cast<void**>(&p),n*sizeof(T)));
+    }
+    Buffer(const Buffer&) = delete;
+    ~Buffer() { (void)hipSetDevice(device); (void)hipFree(p); }
+};
+using Floats = Buffer<float>;
+
+inline void sync(Stream s) {
+    HY4_HIP(hipGetLastError());
+    HY4_HIP(hipStreamSynchronize(s));
+}
+inline void upload(void* dst, const void* src, size_t bytes) {
+    HY4_HIP(hipMemcpy(dst,src,bytes,hipMemcpyHostToDevice));
+}
+inline void download(void* dst, const void* src, size_t bytes) {
+    HY4_HIP(hipMemcpy(dst,src,bytes,hipMemcpyDeviceToHost));
+}
+
+struct Run {
+    int pos, k;
+    Stream s;
+    Profile* profile;
+    Trace trace;
+
+    template<class F> void timed(Profile::Stage stage, F work, bool on_device = true) const {
+        auto start = Clock::now();
+        work();
+        if (!profile) return;
+        if (on_device) sync(s);
+        profile->us[stage] += elapsed(start);
+    }
+    void transfer(void* dst, const void* src, size_t bytes, hipMemcpyKind kind, Stream queue) const {
+        if (!bytes) return;
+        timed(Profile::pcie_sync,[&] {
+            HY4_HIP(hipMemcpyAsync(dst,src,bytes,kind,queue));
+            sync(queue);
+            if (profile) profile->transfers += bytes;
+        },false);
+    }
+    void dump(const string& name, const float* ptr, int cols) const {
+        if (!trace) return;
+        sync(s);
+        vector<float> copy(k*cols);
+        download(copy.data(),ptr,copy.size()*sizeof(float));
+        trace(name,copy.data(),copy.size()*sizeof(float));
+    }
+};
+
+// Typed access also checks the checkpoint before giving a kernel a raw pointer.
+struct Weights {
+    const Catalog& c;
+    const Model& m;
+    template<class T> const T* get(const string& name, DType dtype, size_t count) const {
+        const Tensor& t = c.at(name);
+        if (t.dtype != dtype || t.bytes != count*sizeof(T) || t.kind != Kind::hot)
+            throw std::runtime_error("unexpected weight: "+name);
+        auto v = m.view(name);
+        if (v.device != 0) throw std::runtime_error("not on GPU0: "+name);
+        return reinterpret_cast<const T*>(v.data);
+    }
+    BF bf(const string& name, size_t n) const { return get<uint16_t>(name,DType::BF16,n); }
+    const float* fp(const string& name, size_t n) const { return get<float>(name,DType::F32,n); }
+    void linear(const Run&, const string&, const float*, float*, int rows, int cols,
+                bool bias = false) const;
+};
+
+class Routing {
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+public:
+    Routing(Weights, PlacementFn, RouteFn);
+    ~Routing();
+    void apply(const Run&, int layer, const float* logits, const float* latent, float* merged);
+};
+
+class Memory {
+    Weights w;
+    EngramReader io;
+    struct Site {
+        vector<int> lut;
+        float norm[dim];
+        uint64_t mult[3];
+    };
+    std::map<int,Site> sites;
+    Floats features{max_batch*dim}, key{max_batch*width}, value{max_batch*width},
+           delta{max_batch*4*width};
+    Pinned stage{max_batch*dim*sizeof(float)};
+public:
+    explicit Memory(Weights);
+    void add(const Run&, int layer, const vector<int>& history, float* streams);
+};
+} // namespace hy4::target

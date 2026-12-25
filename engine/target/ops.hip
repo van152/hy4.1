@@ -1,0 +1,118 @@
+#include "../kernels/device.hpp"
+#include "ops.hpp"
+#include <cfloat>
+
+namespace hy4::target {
+namespace {
+__global__ void lookup(BF table, Tokens ids, float* streams) {
+    int b = blockIdx.y, i = blockIdx.x*256+threadIdx.x;
+    float x = bf(table[ids.id[b]*width+i]);
+    for (int j = 0; j < 4; ++j) streams[(b*4+j)*width+i] = x;
+}
+
+// Each subwave loads a full 128-channel stripe. Reuse it across verify slots.
+template<int B>
+__global__ void project(BF w, const float* x, float* y, int rows, int cols, int k, BF bias) {
+    int lane = threadIdx.x%32, r = blockIdx.x*8+threadIdx.x/32;
+    float acc[B]{};
+    auto words = reinterpret_cast<const uint2*>(w + r*cols);
+    for (int i = lane; i < cols/4; i += 32) {
+        auto p = words[i];
+        float a = bf(p.x), b = bf(p.x>>16), c = bf(p.y), d = bf(p.y>>16);
+        #pragma unroll
+        for (int t = 0; t < B; ++t) {
+            if (t >= k) break;
+            auto v = reinterpret_cast<const float4*>(x+t*cols)[i];
+            acc[t] = fmaf(a,v.x,fmaf(b,v.y,fmaf(c,v.z,fmaf(d,v.w,acc[t]))));
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < B; ++t) {
+        if (t >= k) break;
+        float z = sum<32>(acc[t]);
+        if (!lane) y[t*rows+r] = bias ? z+bf(bias[r]) : z;
+    }
+}
+
+__device__ float reduce(float x) {
+    __shared__ float part[8];
+    int lane = threadIdx.x%32;
+    float a = sum<32>(x);
+    if (!lane) part[threadIdx.x/32] = a;
+    __syncthreads();
+    float total = sum<32>(lane < 8 ? part[lane] : 0.f);
+    __syncthreads();
+    return __shfl(total,0,32);
+}
+
+__global__ void normalize(float* data, BF w, int cols, int stride, float eps, const float* residual) {
+    int base = blockIdx.x*stride;
+    auto x = data + base;
+    float ss = 0;
+    for (int i = threadIdx.x; i < cols; i += 256) {
+        float v = x[i];
+        if (residual) x[i] = v += residual[base+i];
+        ss = fmaf(v,v,ss);
+    }
+    float inv = rsqrtf(reduce(ss)/cols+eps);
+    for (int i = threadIdx.x; i < cols; i += 256) x[i] = (x[i]*inv)*bf(w[i]);
+}
+
+__global__ void rotary(float* x, int channels, const float* table) {
+    int t = threadIdx.x;
+    auto pair = x+((blockIdx.y*gridDim.x+blockIdx.x)+1)*channels-64+2*t;
+    auto rot = table+blockIdx.y*64+t;
+    float a = pair[0], b = pair[1];
+    pair[0] = a*rot[0]-b*rot[32];
+    pair[1] = b*rot[0]+a*rot[32];
+}
+
+__global__ void activate(float* gate, const float* up) {
+    int i = blockIdx.x*256+threadIdx.x;
+    float g = gate[i];
+    gate[i] = g*sigmoid(g)*up[i];
+}
+
+__global__ void add_memory(float* streams, float* delta, const float* key, const float* value,
+                           BF query_norm, BF scale, int branch) {
+    auto x = streams+(blockIdx.x*4+branch)*width;
+    auto out = delta+(blockIdx.x*4+branch)*width;
+    int base = blockIdx.x*width;
+    float ss = 0;
+    for (int i = threadIdx.x; i < width; i += 256) ss = fmaf(x[i],x[i],ss);
+    float inv = rsqrtf(reduce(ss)/width+FLT_EPSILON);
+    float dot = 0;
+    for (int i = threadIdx.x; i < width; i += 256)
+        dot = fmaf((x[i]*inv)*bf(query_norm[i]), key[base+i], dot);
+    float z = reduce(dot)*rsqrtf(float(width));
+    float g = sigmoid(z == 0.f ? 0.f : copysignf(sqrtf(fmaxf(fabsf(z),1.e-6f)),z));
+    for (int i = threadIdx.x; i < width; i += 256) {
+        float v = value[base+i];
+        out[i] = g*v+bf(scale[i])*v;
+        x[i] += out[i];
+    }
+}
+} // namespace
+
+void embed(BF table, Tokens ids, float* streams, int k, Stream s) {
+    lookup<<<dim3(width/256,k),256,0,s>>>(table,ids,streams);
+}
+void bf_linear(BF w, const float* x, float* y, int rows, int cols, int k, Stream s, BF bias) {
+    if (rows%8 || cols%128) throw std::invalid_argument("BF16 projection shape");
+    if (k == 1) project<1><<<rows/8,256,0,s>>>(w,x,y,rows,cols,k,bias);
+    else project<8><<<rows/8,256,0,s>>>(w,x,y,rows,cols,k,bias);
+}
+void rms(float* data, BF w, int cols, int stride, int k, Stream s, float eps, const float* residual) {
+    normalize<<<k,256,0,s>>>(data,w,cols,stride,eps,residual);
+}
+void rotate(float* data, int channels, int heads, const float* angles, int k, Stream s) {
+    rotary<<<dim3(heads,k),32,0,s>>>(data,channels,angles);
+}
+void swiglu(float* gate, const float* up, int elements, Stream s) {
+    activate<<<elements/256,256,0,s>>>(gate,up);
+}
+void inject(float* streams, float* delta, const float* key, const float* value,
+            BF norm, BF scale, int branch, int k, Stream s) {
+    add_memory<<<k,256,0,s>>>(streams,delta,key,value,norm,scale,branch);
+}
+} // namespace hy4::target
