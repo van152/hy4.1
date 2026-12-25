@@ -4,10 +4,11 @@
 
 namespace hy4::target {
 namespace {
-__global__ void lookup(BF table, Tokens ids, float* streams, int pos, int* position) {
+__global__ void lookup(BF table, Tokens ids, float* streams, int pos, int* position,
+                       const float* image, int first) {
     if (position && !blockIdx.x && !blockIdx.y && !threadIdx.x) *position = pos;
     int b = blockIdx.y, i = blockIdx.x*256+threadIdx.x;
-    float x = bf(table[ids.id[b]*width+i]);
+    float x = image && ids.id[b] == 120120 ? image[(b-first)*width+i] : bf(table[ids.id[b]*width+i]);
     for (int j = 0; j < 4; ++j) streams[(b*4+j)*width+i] = x;
 }
 
@@ -18,10 +19,11 @@ __global__ void gather(BF table, Tokens ids, uint16_t* rows, int pos, int* posit
     rows[b*width+i] = table[ids.id[b]*width+i];
 }
 
-__global__ void expand(BF rows, float* streams, int pos, int* position) {
+__global__ void expand(BF rows, Tokens ids, float* streams, int pos, int* position,
+                       const float* image, int first) {
     int b = blockIdx.y, i = blockIdx.x*256+threadIdx.x;
     if (!b && !i) *position = pos;
-    float x = bf(rows[b*width+i]);
+    float x = image && ids.id[b] == 120120 ? image[(b-first)*width+i] : bf(rows[b*width+i]);
     for (int j = 0; j < 4; ++j) streams[(b*4+j)*width+i] = x;
 }
 
@@ -123,7 +125,12 @@ __global__ void activate(float* gate, const float* up) {
 }
 
 __global__ void add_memory(float* streams, float* delta, const float* key, const float* value,
-                           BF query_norm, BF scale, int branch) {
+                           BF query_norm, BF scale, int branch, int start, int end) {
+    if (int(blockIdx.x) >= start && int(blockIdx.x) < end) {
+        for (int i = threadIdx.x; i < width; i += 256)
+            delta[(blockIdx.x*4+branch)*width+i] = 0;
+        return;
+    }
     auto x = streams+(blockIdx.x*4+branch)*width;
     auto out = delta+(blockIdx.x*4+branch)*width;
     int base = blockIdx.x*width;
@@ -146,16 +153,18 @@ __global__ void add_memory(float* streams, float* delta, const float* key, const
 void lookup_rows(BF table, Tokens ids, uint16_t* rows, int k, Stream s, int pos, int* position) {
     gather<<<dim3(width/256,k),256,0,s>>>(table,ids,rows,pos,position);
 }
-void expand_rows(BF rows, float* streams, int k, Stream s, int pos, int* position) {
-    expand<<<dim3(width/256,k),256,0,s>>>(rows,streams,pos,position);
+void expand_rows(BF rows, Tokens ids, float* streams, int k, Stream s, int pos, int* position,
+                 const float* image, int first) {
+    expand<<<dim3(width/256,k),256,0,s>>>(rows,ids,streams,pos,position,image,first);
 }
 void screen_mask(const float* logits, Tokens ids, unsigned* rejected, int k, Stream s) {
     auto rc = hipMemsetAsync(rejected,0,sizeof(unsigned),s);
     if (rc != hipSuccess) throw std::runtime_error(hipGetErrorString(rc));
     screen_rows<<<k,256,0,s>>>(logits,ids,rejected);
 }
-void embed(BF table, Tokens ids, float* streams, int k, Stream s, int pos, int* position) {
-    lookup<<<dim3(width/256,k),256,0,s>>>(table,ids,streams,pos,position);
+void embed(BF table, Tokens ids, float* streams, int k, Stream s, int pos, int* position,
+           const float* image, int first) {
+    lookup<<<dim3(width/256,k),256,0,s>>>(table,ids,streams,pos,position,image,first);
 }
 void swa_rope(float* q, const float* kv, float* cache, const float* angles,
               const int* position, Stream s) {
@@ -176,7 +185,7 @@ void swiglu(float* gate, const float* up, int elements, Stream s) {
     activate<<<elements/256,256,0,s>>>(gate,up);
 }
 void inject(float* streams, float* delta, const float* key, const float* value,
-            BF norm, BF scale, int branch, int k, Stream s) {
-    add_memory<<<k,256,0,s>>>(streams,delta,key,value,norm,scale,branch);
+            BF norm, BF scale, int branch, int k, Stream s, int start, int end) {
+    add_memory<<<k,256,0,s>>>(streams,delta,key,value,norm,scale,branch,start,end);
 }
 } // namespace hy4::target

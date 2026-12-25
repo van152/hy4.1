@@ -32,6 +32,7 @@ struct Capture {
     runtime::PrefixLease lease{};
     int device = 0;
     std::array<const int*,runtime::layers> selected{}; // last row, null for dense prefix
+    int rope_delta = 0;
 };
 
 } // namespace hy4::target

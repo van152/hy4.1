@@ -63,3 +63,8 @@ Record disproven hypotheses and dead ends here with exact measurements so nobody
 ## L13 — rollback and physical budgets (offline)
 
 - A bare 512-row SWA ring overwrites live rows when a whole tile is published before attention. The negative control fails; 512 + max(8, chunk) passes 32K handoff and full/partial rejection. The 128K reference allocation is not a fit guarantee: 16,030 host panels plus reader buffers, staging and reserve require 63,015,174,144 B available at chunk 128, more than 57 GiB. Never add the 720 MiB back to free VRAM after already reducing the KV reserve. See the [L13 ledger](control/ledger/L13-grand-unification-v1.json).
+
+## L16 — truncation and service headroom (offline)
+
+- Buffering tool arguments alone is insufficient. A stop halfway through a structural tag between calls made final parsing raise `Unexpected text in tool envelope` instead of stopping. Validate the whole group on natural EOS and native completion only. Both stop and length now pass all 849 cut boundaries of the two-call sample without publishing any tool.
+- Do not count the CPU tower twice. At 4096 FP32 and even with 16 GiB free on each simulated card, adding 2 GiB on top of the 4 GiB runtime envelope fails the 57 GiB cap. Splitting that envelope into 2 GiB service and 2 GiB remaining reserve charges 61,026,871,520 B; at 16/15 GiB free the planner still rejects. Synthetic boundaries, not a live fit. See the [L16 ledger](control/ledger/L16-anthropic-vision-handoff.json).

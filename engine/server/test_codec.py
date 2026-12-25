@@ -73,6 +73,8 @@ class CodecTests(unittest.TestCase):
                      "tool_calls": [{"type": "function", "id": "a",
                                      "function": {"name": "clock", "arguments": "{}"}}]},
                     {"role": "tool", "tool_call_id": "a", "content": "UTC"}]
+        with self.assertRaises(Invalid):
+            parse(request(messages=hist()+hist()), "hy")
         parsed_history = parse(request(messages=hist()), "hy").template["messages"]
         self.assertEqual(parsed_history[1]["tool_calls"][0]["function"]["arguments"], {})
         for bad in ('[]', 'NaN', '{'):
@@ -108,9 +110,9 @@ class CodecTests(unittest.TestCase):
     def test_incremental_and_truncation(self):
         p = Parser(parse(request(tools=tools(), reasoning_effort="no_think"), "hy"))
         delta = p.feed((CALLS+CALL+"weather"+KEY).encode())
-        self.assertEqual(delta[0]["tool_calls"][0]["function"]["name"], "weather")
+        self.assertEqual(delta, [])
         self.assertEqual(p.feed(("city"+END_KEY+VALUE+"123").encode()), [])
-        self.assertIn('"123"', str(p.feed(END_VALUE.encode())))
+        self.assertEqual(p.feed(END_VALUE.encode()), [])
         _, reason, message = p.finish("length")
         self.assertEqual(reason, "length")
         self.assertNotIn("tool_calls", message)
@@ -122,6 +124,37 @@ class CodecTests(unittest.TestCase):
                           CALLS+CALL+"weather"+END_CALL+END_CALLS, CALLS+END_CALLS):
             with self.assertRaises(OutputError):
                 parsed([malformed.encode()], tools=tools(), reasoning_effort="no_think")
+
+    def test_atomic_tool_commit_and_stop_priority(self):
+        options = dict(tools=tools(), reasoning_effort="no_think")
+        for src, stop, expected in [(MULTI, "京", "stop"), (MULTI, "clock", "stop"),
+                                    (MULTI+"!", "!", "stop"), (MULTI, None, "length")]:
+            ds, reason, msg = parsed([bytes([x]) for x in src.encode()], "length", stop=stop, **options)
+            self.assertEqual((reason, ds), (expected, []))
+            self.assertNotIn("tool_calls", msg)
+        for text, expected in [("ABC", ""), ("AB", "A"), ("ABD", "A")]:
+            for i in range(len(text)+1):
+                ds, reason, msg = parsed([text[:i].encode(), text[i:].encode()], "length",
+                                         stop=["ABC", "B"], **options)
+                self.assertEqual((reason, msg["content"]), ("stop", expected))
+                self.assertEqual("".join(d["content"] for d in ds), expected)
+        options["tools"][0]["function"]["parameters"]["properties"]["count"]["minimum"] = 3
+        with self.assertRaises(OutputError):
+            parsed([MULTI.encode()], **options)
+
+    def test_every_tool_cut(self):
+        chat = parse(request(tools=tools(), reasoning_effort="no_think", stop="CUT_HERE"), "hy")
+        for cut in range(len(MULTI)+1):
+            for stop in (True, False):
+                p = Parser(chat)
+                src = (MULTI[:cut]+("CUT_HERE"+MULTI[cut:] if stop else "")).encode()
+                ds = []
+                for i in range(0, len(src), 7):
+                    ds.extend(p.feed(src[i:i+7]))
+                more, reason, msg = p.finish("stop" if stop else "length")
+                self.assertEqual(reason, "stop" if stop else "length", cut)
+                self.assertNotIn("tool_calls", msg, cut)
+                self.assertFalse(any("tool_calls" in d for d in ds+more), cut)
 
     def test_utf8_stop_and_partial_tags(self):
         raw = ("先"+END_THINK+"🙂result终止!not visible").encode()

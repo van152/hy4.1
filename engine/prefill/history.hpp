@@ -18,6 +18,19 @@ struct Suffix {
     }
 };
 
+// Copy absolute [start,start+n) between differently sized rings, including
+// simultaneous wraps. Bulk prefill uses one scratch ring shared by all layers.
+template<class F>
+void copy_ring(int start, int n, int from, int to, F copy) {
+    while (n > 0) {
+        int a = start%from, b = start%to;
+        int count = std::min({n,from-a,to-b});
+        copy(a,b,count);
+        start += count;
+        n -= count;
+    }
+}
+
 struct Groups {
     int first, carry, completed, tail;
     Groups(int pos, int k)

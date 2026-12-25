@@ -107,7 +107,7 @@ if [[ $1 == parity ]]; then
     echo "trace $dir" >&2
     set -- parity "$dir"
 fi
-python3 "$q/cache/gpu_lock.py" --owner L17-vram-cascade-and-b25 -- timeout 30s \
+python3 "$q/cache/gpu_lock.py" --owner L20-grand-unification-v2 -- timeout 30s \
     bash -c '
         set -eu
         guard locked

@@ -3,6 +3,7 @@ import asyncio
 import json
 
 from .codec import EOS
+from .vision import ImagePrompt
 
 
 class Worker:
@@ -25,6 +26,8 @@ class Worker:
             if info["capacity"] != capacity or await self._read() != f"ready {capacity}":
                 raise RuntimeError("Target capacity mismatch")
             self.chunk = info.get("chunk", 0)
+            self.vision = info.get("vision") is True
+            self.full_prefill = info.get("full_prefill") is True
             if type(self.chunk) is not int or not 0 <= self.chunk <= 1024:
                 raise RuntimeError("Bad prefill chunk")
             self.healthy = True
@@ -75,14 +78,26 @@ class Worker:
             raise
 
     async def _turn(self, prompt, limit, reuse, consume):
-        await self._send(" ".join(map(str, (limit, int(reuse), *prompt))))
+        if isinstance(prompt, ImagePrompt):
+            if reuse or not self.vision:
+                raise RuntimeError("Image protocol mismatch")
+            await self._send(" ".join(map(str, ("image", prompt.start, *prompt.grid, limit, *prompt))))
+            payload = memoryview(prompt.features).cast("B")
+            for offset in range(0, len(payload), 65536):
+                self.proc.stdin.write(payload[offset:offset+65536])
+                await asyncio.wait_for(self.proc.stdin.drain(), 5)
+        else:
+            await self._send(" ".join(map(str, (limit, int(reuse), *prompt))))
         kind, count = (await self._read()).split()
         cached = int(count)
         if kind != "begin" or not 0 <= cached < len(prompt) or (not reuse and cached):
             raise RuntimeError("Bad prefix acknowledgement")
         generated = 0
         remaining = len(prompt)-cached
-        prefill = (max(remaining-8, 0)+self.chunk-1)//self.chunk if self.chunk else (remaining-1)//8
+        if self.chunk and not self.full_prefill:
+            prefill = (max(remaining-8, 0)+self.chunk-1)//self.chunk
+        else:
+            prefill = (remaining-1)//(self.chunk or 8)
         while True:
             kind, *fields = (await self._read()).split()
             if kind != "block" or len(fields) > 8:
@@ -109,6 +124,7 @@ class Worker:
             await self._send("go")
             if generated == limit or (ids and ids[-1] == EOS):
                 break
-        if await self._read() != f"done {len(prompt)+generated-1}":
+        tip = 0 if isinstance(prompt, ImagePrompt) else len(prompt)+generated-1
+        if await self._read() != f"done {tip}":
             raise RuntimeError("Target prefix invariant failed")
         self.healthy = True

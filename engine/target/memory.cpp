@@ -57,14 +57,18 @@ Memory::Memory(Weights weights, int batch, int first, int end, std::shared_ptr<r
 }
 
 void Memory::prefetch(const Run& r, const vector<int>& history) {
-    runtime::History h;
-    for (int i = std::max(0,r.pos-2); i < r.pos; ++i) h.push(history[i]);
+    if (r.image_start < r.pos+r.k && r.image_end > r.pos) return;
+    auto h = runtime::before(history.data(),r.pos);
     io->prefetch(h,history.data()+r.pos,r.k);
 }
 
 void Memory::add(const Run& r, int layer, const vector<int>& history, float* streams) {
     auto it = sites.find(layer);
     if (it == sites.end()) return;
+    if (r.image_start < r.pos+r.k && r.image_end > r.pos) {
+        prepare(r,layer,history);
+        return apply(r,layer,streams,false);
+    }
     const Site& site = it->second;
     const size_t count = r.k*heads;
     auto start = Clock::now();
@@ -80,8 +84,7 @@ void Memory::add(const Run& r, int layer, const vector<int>& history, float* str
     if (r.trace && layer == 1) {
         int64_t indices[max_batch*heads];
         const auto& starts = w.c.tables().at(layer).starts;
-        runtime::History h;
-        for (int i = std::max(0,r.pos-2); i < r.pos; ++i) h.push(history[i]);
+        auto h = runtime::before(history.data(),r.pos);
         for (int b = 0; b < r.k; ++b) {
             int id = history[r.pos+b];
             auto requests = io->hash(layer,id,h);
@@ -106,10 +109,14 @@ size_t Memory::prepare(const Run& r, int layer, const vector<int>& history) {
     vector<int64_t> indices(count);
     vector<Row> rows(count);
     r.timed(Profile::engram_compute,[&] {
-        runtime::History h;
-        for (int i = std::max(0,r.pos-2); i < r.pos; ++i) h.push(history[i]);
+        auto h = runtime::before(history.data(),r.pos);
         for (int b = 0; b < r.k; ++b) {
             int id = history[r.pos+b];
+            if (id == Image::pad) {
+                std::fill_n(indices.begin()+b*heads,heads,-1);
+                h.push(id);
+                continue;
+            }
             auto token = io->hash(layer,id,h);
             for (size_t j = 0; j < heads; ++j) {
                 requests[b*heads+j] = token[j];
@@ -122,7 +129,7 @@ size_t Memory::prepare(const Run& r, int layer, const vector<int>& history) {
     vector<int> slot(count);
     size_t unique = count;
     r.timed(Profile::engram_io,[&] {
-        if (r.k > max_batch) {
+        if (r.k > max_batch || (r.image_start < r.pos+r.k && r.image_end > r.pos)) {
             // Collapse repeated n-grams within this table, then gather in
             // file order. Head ranges are disjoint, so the row is a key.
             vector<int> order(count);
@@ -131,6 +138,7 @@ size_t Memory::prepare(const Run& r, int layer, const vector<int>& history) {
             vector<Lookup> sorted;
             int64_t last = -1;
             for (int i : order) {
+                if (indices[i] < 0) continue;
                 if (last != indices[i]) sorted.push_back(requests[i]);
                 last = indices[i];
                 slot[i] = int(sorted.size())-1;
@@ -144,7 +152,8 @@ size_t Memory::prepare(const Run& r, int layer, const vector<int>& history) {
     auto z = reinterpret_cast<float*>(stage.data());
     r.timed(Profile::engram_compute,[&] {
         for (size_t i = 0; i < count; ++i)
-            feature(rows[slot[i]],site.norm+(i%heads)*columns,z+i*columns);
+            if (indices[i] < 0) std::fill_n(z+i*columns,columns,0.f);
+            else feature(rows[slot[i]],site.norm+(i%heads)*columns,z+i*columns);
     },false);
     if (r.trace && layer == 1) {
         r.trace("L1.engram_rows",indices.data(),count*sizeof(int64_t));
@@ -167,7 +176,8 @@ void Memory::apply(const Run& r, int layer, float* streams, bool release) {
             w.linear(r,p+"key_projs."+j,features.p,key.p,width,dim,true);
             rms(key.p,w.bf(p+"norm_key."+j+".weight",width),width,width,r.k,r.s,FLT_EPSILON);
             inject(streams,delta.p,key.p,value.p,w.bf(p+"norm_query."+j+".weight",width),
-                   w.bf(p+"unified_per_hc_scales."+j,width),i,r.k,r.s);
+                   w.bf(p+"unified_per_hc_scales."+j,width),i,r.k,r.s,
+                   r.image_start-r.pos,r.image_end-r.pos);
         }
     });
     if (layer == 1) r.dump("L1.engram_delta",delta.p,4*width);

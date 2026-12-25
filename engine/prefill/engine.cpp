@@ -38,6 +38,7 @@ struct Engine::Impl {
     Queue owner{0};
     Context& cache;
     Floats staged, keys, scores;
+    Buffer<std::byte> window_stage;
     Buffer<int> selected{Q*2048}, replay_ids{2048};
     Floats streams, mix, branch, post, partial, qa, q, gate, attention, index_q, factors;
     Floats absorbed{Q*64*576}, splits{Q*32*32*514}, context{Q*64*512}, single{size_t(std::max(wide,(capacity+3)/4))};
@@ -51,7 +52,9 @@ struct Engine::Impl {
     Impl(Weights weights, Context& session, int k, int lo, int hi, Policy mode, bool check, Stats& counters)
         : w(weights), capacity(session.capacity), batch(k), first(lo), end(hi), audit(check), stats(counters),
           cache(session), staged(k*576), keys((k+3)*128),
-          scores(Q*session.groups), streams(k*4*width), mix(k*width), branch(k*width), post(k*4),
+          scores(Q*session.groups),
+          window_stage(k > max_batch ? (window+k)*kv_stride(layer_format(session.format,false)) : 1),
+          streams(k*4*width), mix(k*width), branch(k*width), post(k*4),
           partial(k*9*32), qa(k*1024), q(k*wide), gate(k*wide), attention(k*wide),
           index_q(k*2048), factors(k*16), g(k*dense), up(k*dense), shared(k*width),
           router(k*experts), down(k*dim), merged(k*dim), memory(w,k,lo,hi),
@@ -109,7 +112,7 @@ struct Engine::Impl {
         }
     }
 
-    void attend(const Run& r, int i) {
+    void attend(const Run& r, int i, LastRow* last) {
         auto& c = *cache.layer[i];
         int h = c.dsa ? 32 : 64, size = h*256;
         auto kv = c.project(r,staged.p);
@@ -122,7 +125,22 @@ struct Engine::Impl {
         w.linear(r,p+"kv_a_proj_with_mqa",mix.p,kv,576,width);
         rms(kv,w.bf(p+"kv_a_layernorm.weight",512),512,576,r.k,r.s);
         rotate(kv,576,1,rot,r.k,r.s);
-        c.publish(r,kv);
+        auto view = c.view();
+        bool stage = !c.dsa && r.k > max_batch && r.pos+r.k > c.rows;
+        auto move = [&](const std::byte* src, int from, std::byte* dst, int to, int start, int n) {
+            const auto stride = kv_stride(c.format);
+            copy_ring(start,n,from,to,[&](int a,int b,int count) {
+                r.copy(dst+b*stride,src+a*stride,count*stride,hipMemcpyDeviceToDevice,r.s);
+            });
+        };
+        if (stage) {
+            // Project the entire tile before attention without overwriting the
+            // first query's live history. Keep modulo addressing in MLA.
+            int old = std::min(window,r.pos);
+            view = {window_stage.p,c.format,window+batch};
+            move(c.data.p,c.rows,window_stage.p,view.capacity,r.pos-old,old);
+            store_kv(window_stage.p,c.format,view.capacity,r.pos,kv,r.k,r.s);
+        } else c.publish(r,kv);
         w.linear(r,p+"linear_gate",mix.p,gate.p,size,width);
         if (c.dsa) index(r,c,p+"compressed_indexer.");
         auto kv_b = w.bf(p+"kv_b_proj.weight",448*h*512);
@@ -133,14 +151,21 @@ struct Engine::Impl {
             if (prune) {
                 select_tile(index_q.p+b*2048,factors.p+b*16,c.pooled.p,pos+1,count,
                             scores.p,selected.p,r.s);
+                if (last && b+count == r.k)
+                    r.copy(last->selected[i],selected.p+(count-1)*2048,2048*sizeof(int),
+                           hipMemcpyDeviceToDevice,r.s);
                 stats.sparse += count;
             }
-            MLA job{kv_b,c.view(),q.p+b*size,gate.p+b*size,sink,prune ? selected.p : nullptr,
+            MLA job{kv_b,view,q.p+b*size,gate.p+b*size,sink,prune ? selected.p : nullptr,
                     h,pos+1,
                     absorbed.p,splits.p,context.p,attention.p+b*size,c.dsa ? 2048 : window};
             mla_tile(job,count,r.s);
             if (audit) verify(r,job,b,count,c);
             b += count;
+        }
+        if (stage) {
+            int keep = std::min(c.rows,r.k);
+            move(window_stage.p,view.capacity,c.data.p,c.rows,r.pos+r.k-keep,keep);
         }
         if (!c.dsa) {
             stats.evicted += std::max(0,std::min(window,r.pos)+r.k-window);
@@ -168,13 +193,13 @@ struct Engine::Impl {
         rms(branch.p,w.bf(p+"post_proj_norm.weight",width),width,width,r.k,r.s);
     }
 
-    void layer(const Run& r, int i, bool sweep) {
+    void layer(const Run& r, int i, bool sweep, LastRow* last) {
         auto p = prefix(i);
         auto hc = hyper(r,p+"hc_attn_layer.hc_pre.hc_");
         rms(mix.p,w.bf(p+"input_layernorm.weight",width),width,width,r.k,r.s);
         if (audit) sync(r.s);
         auto start = Clock::now();
-        attend(r,i);
+        attend(r,i,last);
         if (audit) {
             sync(r.s);
             stats.attention_us += elapsed(start);
@@ -202,18 +227,19 @@ struct Engine::Impl {
     }
 
     vector<float> append(const vector<int>& ids, const float* input, float* output,
-                         int rows, bool sweep) {
+                         int rows, bool sweep, LastRow* last) {
         int k = int(ids.size());
         if (failed || k < 1 || k > batch || history.size()+k > size_t(capacity) ||
             (first>0) != bool(input) || (end<layers && !output && !sweep) ||
             rows<0 || rows>std::min(k,max_batch) || (rows && end!=layers))
             throw std::invalid_argument("append shape or invalid session");
-        for (int id : ids)
-            if (id<0 || id>=vocab || id==120002 || id==120120 || id==120124)
-                throw std::invalid_argument("unpadded text only");
+        if (last && (first || rows != 1 || sweep || end != layers))
+            throw std::invalid_argument("invalid handoff");
+        cache.validate(ids);
         failed = true; // partial writes after an exception must never be reused
         HY4_HIP(hipSetDevice(0));
         Run r{int(history.size()),k,owner.s,nullptr,{}};
+        cache.bind(r);
         history.insert(history.end(),ids.begin(),ids.end());
         auto site = w.c.tables().lower_bound(first);
         std::future<size_t> pending;
@@ -232,7 +258,7 @@ struct Engine::Impl {
                 Tokens t{};
                 int n = std::min(max_batch,k-b);
                 std::copy_n(ids.data()+b,n,t.id);
-                embed(table,t,streams.p+b*4*width,n,r.s);
+                cache.embed_rows(table,t,streams.p+b*4*width,n,r.s,r.pos+b,branch.p);
             }
         }
         for (int i = first; i < end; ++i) {
@@ -244,14 +270,16 @@ struct Engine::Impl {
                 ++site;
                 ahead();
             }
-            layer(r,i,sweep);
+            layer(r,i,sweep,last);
         }
         if (output) r.copy(output,streams.p,bytes,hipMemcpyDeviceToHost,r.s);
         vector<float> result(rows*vocab);
         if (rows) {
             hyper(r,"model.hc_head.hc_head_",true);
             auto x = mix.p+(k-rows)*width;
+            if (last) r.copy(last->collapsed,x,width*sizeof(float),hipMemcpyDeviceToDevice,r.s);
             rms(x,w.bf("model.norm.weight",width),width,width,rows,r.s);
+            if (last) r.copy(last->hidden,x,width*sizeof(float),hipMemcpyDeviceToDevice,r.s);
             Run last{r.pos+k-rows,rows,r.s,nullptr,{}};
             w.linear(last,"lm_head",x,logits.p,vocab,width);
             r.copy(result.data(),logits.p,result.size()*sizeof(float),hipMemcpyDeviceToHost,r.s);
@@ -270,8 +298,8 @@ Engine::Engine(Weights w, Context& session, int b, int first, int end, Policy mo
     p = std::make_unique<Impl>(w,session,b,first,end,mode,audit,stats);
 }
 Engine::~Engine() = default;
-vector<float> Engine::append(const vector<int>& ids, const float* in, float* out, int n, bool sweep) {
+vector<float> Engine::append(const vector<int>& ids, const float* in, float* out, int n, bool sweep, LastRow* last) {
     DeviceGuard guard;
-    return p->append(ids,in,out,n,sweep);
+    return p->append(ids,in,out,n,sweep,last);
 }
 } // namespace hy4::prefill

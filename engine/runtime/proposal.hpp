@@ -31,10 +31,11 @@ struct TargetPrefix {
     std::array<const int*,shared_layers.size()> selected;
     PrefixLease lease{};
     int device = 0;
+    int rope_delta = 0; // physical length still bounds the recalled KV rows
 
     void validate() const {
         lease.validate();
-        if (!hidden || length < 1 || length > 1048576-queries)
+        if (!hidden || length < 1 || length > 1048576-queries || rope_delta > 0 || rope_delta <= -length)
             throw std::invalid_argument("invalid target prefix");
         for (size_t i = 0; i < kv.size(); ++i)
             if (!kv[i] || kv[i].format != kv[0].format || length > kv[i].capacity ||

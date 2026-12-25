@@ -6,6 +6,8 @@ import uuid
 
 import h11
 
+from .messages import Messages, parse_messages
+from .vision import prepare
 from .codec import EOS, Invalid, loads, parse, require
 from .parser import OutputError, Parser
 
@@ -31,7 +33,7 @@ class HTTP:
     def __init__(self, reader, writer):
         self.reader, self.writer = reader, writer
         self.conn = h11.Connection(h11.SERVER, max_incomplete_event_size=MAX_HEAD)
-        self.started = self.sse = False
+        self.started = self.sse = self.messages = False
         self.last = 0
 
     async def read(self):
@@ -46,6 +48,7 @@ class HTTP:
                 self.conn.receive_data(chunk)
             elif isinstance(event, h11.Request):
                 request = event
+                self.messages = event.target.split(b"?", 1)[0] == b"/v1/messages"
                 headers = dict(event.headers)
                 if len(event.target)+sum(len(k)+len(v)+4 for k, v in event.headers) > MAX_HEAD:
                     raise TooLarge
@@ -82,7 +85,18 @@ class HTTP:
             raise ConnectionError("Egress deadline") from exc
         self.last = time.monotonic()
 
+    async def event(self, name, end=False, **payload):
+        data = dump(dict(type=name, **payload))
+        await self.send(b"event: "+name.encode()+b"\ndata: "+data+b"\n\n", end=end)
+
     async def reply(self, status, obj):
+        if self.messages and status >= 400:
+            kind = {413: "request_too_large", 429: "rate_limit_error", 503: "overloaded_error"}
+            code = kind.get(status, "api_error" if status >= 500 else "invalid_request_error")
+            item = dict(type=code, message=obj["error"]["message"])
+            if self.sse:
+                return await self.event("error", error=item, end=True)
+            obj = dict(type="error", error=item)
         if not self.started:
             self.start(status)
         if self.sse:
@@ -93,33 +107,38 @@ class HTTP:
     async def probe(self):
         if self.writer.is_closing() or self.reader.exception():
             raise ConnectionError("Disconnected")
-        # A FIN might only be shutdown(SHUT_WR). Probe the write side using
-        # valid whitespace, not a token, before deciding to cancel.
-        eof = self.reader.at_eof()
-        if eof and not self.started:
-            self.start(200)
-        if eof or (self.sse and time.monotonic()-self.last >= 1):
-            await self.send(b": alive\n\n" if self.sse else b" ")
+        # A read FIN can be shutdown(SHUT_WR). Never commit a non-stream
+        # HTTP 200 to probe it before parsing the final model response.
+        if self.sse and (self.reader.at_eof() or time.monotonic()-self.last >= 1):
+            await self.send(b": alive\n\n")
 
 
 async def complete(http, worker, codec, model, chat, prompt, reuse):
     base = {"id": "chatcmpl-"+uuid.uuid4().hex, "created": int(time.time()), "model": model}
     parser = Parser(chat)
+    messages = Messages(http, model, len(prompt)) if http.messages else None
+    truncated = False
     count = cached = 0
     finish = "length"
 
     async def emit(delta, reason=None):
+        if messages:
+            return await messages.emit(delta)
         choice = {"index": 0, "delta": delta, "finish_reason": reason}
         event = dict(base, object="chat.completion.chunk", choices=[choice])
+        if chat.usage:
+            event["usage"] = None
         await http.send(b"data: "+dump(event)+b"\n\n")
 
-    if chat.stream:
+    if chat.stream and not messages:
         http.start(200, sse=True)
         await emit({"role": "assistant"})
 
     async def consume(hit, ids):
-        nonlocal count, cached, finish
+        nonlocal count, cached, finish, truncated
         cached = hit
+        if messages and chat.stream and not http.started:
+            await messages.start(hit)
         await http.probe()
         for token in ids:
             count += 1
@@ -134,11 +153,21 @@ async def complete(http, worker, codec, model, chat, prompt, reuse):
                 # native tip. Never publish or bill its remaining tokens.
                 finish = "stop"
                 return False
+            if chat.thinking_budget and count >= chat.thinking_budget and parser.state == "reasoning_content":
+                # Cannot force a closing tag into a committed native block.
+                truncated = True
+                return False
         return True
 
     await worker.run(prompt, chat.limit, reuse, consume)
     deltas, reason, message = parser.finish(finish)
-    reusable = not parser.stopped and (reason == "tool_calls" or parser.state in parser.text)
+    reusable = not truncated and not parser.stopped and (reason == "tool_calls" or parser.state in parser.text)
+    if messages:
+        if chat.stream:
+            for delta in deltas:
+                await emit(delta)
+        await messages.finish(message, reason, parser.stop_sequence, cached, count)
+        return reusable
     usage = {"prompt_tokens": len(prompt), "completion_tokens": count,
              "total_tokens": len(prompt)+count, "prompt_tokens_details": {"cached_tokens": cached}}
     if not chat.stream:
@@ -156,7 +185,8 @@ async def complete(http, worker, codec, model, chat, prompt, reuse):
 
 
 class Service:
-    def __init__(self, worker, codec, model="Hy4.1-flash-INT4"):
+    def __init__(self, worker, codec, model="Hy4.1-flash-INT4", tower=None):
+        self.tower = tower
         self.worker, self.codec, self.model = worker, codec, model
         self.active = False
         self.domain = None
@@ -171,7 +201,7 @@ class Service:
         if request.method == b"GET" and path in (b"/health/live", b"/health/ready"):
             ok = path == b"/health/live" or (self.worker.ready and not self.active)
             return await http.reply(200 if ok else 503, {"ok": ok})
-        if path != b"/v1/chat/completions" or request.method != b"POST":
+        if path not in (b"/v1/chat/completions", b"/v1/messages") or request.method != b"POST":
             return await http.reply(404, error(404, "Unknown endpoint"))
         if self.active:
             return await http.reply(429, error(429, "One active sequence; retry later"))
@@ -184,12 +214,19 @@ class Service:
         require(not session or len(session) <= 128, "Session key too long")
         self.active = True
         try:
-            chat = parse(loads(body.decode("utf-8")), self.model)
-            prompt = await asyncio.to_thread(self.codec.encode, chat)
+            adapter = parse_messages if http.messages else parse
+            chat = await asyncio.to_thread(adapter, loads(body.decode("utf-8")), self.model)
+            if chat.image is not None and not getattr(self.worker, "vision", False):
+                raise RuntimeError("Vision worker unavailable")
+            def cancelled():
+                return http.writer.is_closing() or http.reader.exception() is not None
+            prompt = await asyncio.to_thread(prepare, chat, self.codec, self.worker.capacity,
+                                             self.tower, cancelled)
             require(prompt and len(prompt)+chat.limit <= self.worker.capacity, "Context limit exceeded")
-            # Process-local fixed model, tokenizer, template, text positions
-            # and KV ABI. Only opt in within a trusted local session.
-            domain = (session, chat.effort) if session else None
+            await http.probe()
+            # Never match by pad IDs. Both sides retire image turns; no
+            # image KV is reusable even by the same session.
+            domain = (session, chat.effort, path) if session and chat.image is None else None
             reuse = domain is not None and domain == self.domain
             # A native "done" is not yet a delivered assistant response.
             # A failed final parse or write must leave the next turn cold.
@@ -217,7 +254,7 @@ class Service:
             except asyncio.TimeoutError:
                 status = 504 if http.started else 408
                 await http.reply(status, error(status, "Deadline exceeded"))
-            except (ValueError, RuntimeError, OSError) as exc:
+            except (ValueError, RuntimeError, OSError, ImportError, ArithmeticError) as exc:
                 if isinstance(exc, ConnectionError):
                     raise
                 await http.reply(503, error(503, "Target unavailable"))
