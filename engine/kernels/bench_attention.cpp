@@ -178,7 +178,7 @@ void decode(const Manifest& m, const vector<int>& ids, bool sparse) {
     Buffer<> dq(q), dg(gate), ds(sink), absorbed(h*576), parts(h*splits*514),
              context(h*512), y(h*256);
     Buffer<int> di(ids);
-    MLA p{dw.p,dk.p,dq.p,dg.p,ds.p,sparse?di.p:nullptr,h,cap,length,
+    MLA p{dw.p,{dk.p,KVFormat::bf16,cap},dq.p,dg.p,ds.p,sparse?di.p:nullptr,h,length,
           absorbed.p,parts.p,context.p,y.p};
     vector<int> selected;
     if (sparse) {

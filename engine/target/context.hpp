@@ -1,0 +1,111 @@
+#pragma once
+#include "runtime.hpp"
+#include "layout.hpp"
+#include "../prefill/history.hpp"
+#include <cmath>
+
+namespace hy4::target {
+
+// The extra ring rows protect all earlier queries in a tile and a complete
+// speculative rollback. Short sessions keep L7's arbitrary prefix rewinds.
+struct LayerState {
+    bool dsa;
+    KVFormat format;
+    int rows, recent;
+    Buffer<std::byte> data;
+    Floats pooled, tokens;
+
+    LayerState(bool sparse, Layout layout)
+        : dsa(sparse), format(layer_format(layout.format,sparse)), rows(layout.kv_rows(sparse)),
+          recent(layout.key_rows()), data(rows*kv_stride(format)),
+          pooled(sparse ? (layout.capacity+3)/4*128 : 1), tokens(sparse ? recent*128 : 1) {}
+    KVView view() const { return {data.p,format,rows}; }
+
+    // In the linear FP32 control, project directly to the final row.
+    float* project(const Run& r, float* scratch) {
+        if (format == KVFormat::fp32 && r.pos+r.k <= rows)
+            return reinterpret_cast<float*>(data.p)+r.pos*576;
+        return scratch;
+    }
+    void publish(const Run& r, const float* src) {
+        if (format != KVFormat::fp32 || r.pos+r.k > rows)
+            store_kv(data.p,format,rows,r.pos,src,r.k,r.s);
+    }
+
+    // Only the unsealed prefix of the current group is needed to pool the
+    // next chunk. Keep 12 recent projected keys so a rejected tail can be
+    // overwritten and re-sealed, even across two four-token boundaries.
+    void transfer(int pos, int count, float* block, bool save, Stream s) {
+        while (count) {
+            int slot = pos%recent, m = std::min(count,recent-slot);
+            float* ring = tokens.p+slot*128;
+            HY4_HIP(hipMemcpyAsync(save ? ring : block,save ? block : ring,
+                                    m*128*sizeof(float),hipMemcpyDeviceToDevice,s));
+            count -= m;
+            pos += m;
+            block += m*128;
+        }
+    }
+
+    float* index(const Run& r, Weights w, const string& p, const float* mix,
+                 const float* angles, float* scratch) {
+        prefill::Groups g(r.pos,r.k);
+        bool linear = r.pos+r.k <= recent;
+        auto keys = linear ? tokens.p+g.first*4*128 : scratch;
+        if (!linear) transfer(g.first*4,g.carry,keys,false,r.s);
+        auto next = keys+g.carry*128;
+        w.linear(r,p+"token_key_projection",mix,next,128,width);
+        rms(next,w.bf(p+"token_key_norm.weight",128),128,128,r.k,r.s);
+        if (g.completed) {
+            Pool pool{w.fp(p+"key_value_projection.weight",128*128),
+                      w.fp(p+"key_gate_projection.weight",128*128),
+                      w.fp(p+"intra_group_ape",4*128),w.fp(p+"key_norm.weight",128),
+                      keys,angles+g.first*64,pooled.p+g.first*128,true};
+            pool_keys(pool,g.completed,r.s);
+        }
+        if (!linear) {
+            int skip = std::max(0,r.k-recent);
+            transfer(r.pos+skip,r.k-skip,next+skip*128,true,r.s);
+        }
+        return next;
+    }
+};
+
+struct Context {
+    int capacity, groups;
+    KVFormat format;
+    std::unique_ptr<LayerState> layer[layers];
+    Floats swa, dsa, group;
+    vector<int> history;
+    int high_water = 0;
+
+    static void angles(float* dst, int count, int stride, float theta) {
+        vector<float> table(count*64);
+        for (int j = 0; j < 32; ++j) {
+            float inv = 1.f/std::pow(theta,j/32.f);
+            for (int i = 0; i < count; ++i) {
+                table[i*64+j] = std::cos((i*stride)*inv);
+                table[i*64+32+j] = std::sin((i*stride)*inv);
+            }
+        }
+        upload(dst,table.data(),table.size()*sizeof(float));
+    }
+
+    Context(const Catalog& c, int n, int chunk, KVFormat f, int lo = 0, int hi = layers)
+        : capacity(n), groups((n+3)/4), format(f), swa(n*64), dsa(n*64), group(groups*64) {
+        history.reserve(n);
+        angles(swa.p,n,1,1.e4f);
+        angles(dsa.p,n,1,1.e7f);
+        angles(group.p,groups,4,1.e7f);
+        for (int i = lo; i < hi; ++i) {
+            auto key = "model.layers."+to_string(i)+".self_attn.learnable_sink_param";
+            bool sparse = runtime::dsa(i);
+            auto& shape = c.at(key).shape;
+            if (shape.size()!=1 || shape[0]!=(sparse ? 32 : 64))
+                throw std::runtime_error("unexpected attention layer: "+key);
+            layer[i] = std::make_unique<LayerState>(sparse,Layout{n,chunk,f});
+        }
+    }
+};
+
+} // namespace hy4::target

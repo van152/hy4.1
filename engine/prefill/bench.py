@@ -117,7 +117,7 @@ def launch(args, work, mode, batch, lo, hi):
 def execute(args, work, ids, answer, tok, fixture):
     mode = "prefill" if args.mode == "needle" else args.mode
     n = len(ids)
-    if not 1 <= n <= 32768 or any(i < 0 or i >= 120832 or i in (120002, 120120, 120124) for i in ids):
+    if not 1 <= n <= 131072 or any(i < 0 or i >= 120832 or i in (120002, 120120, 120124) for i in ids):
         raise ValueError("invalid unpadded prompt")
     batch = {"parity": 5, "sweep": 1024}.get(mode, min(args.batch,n))
     (work / "ids.txt").write_text(" ".join(map(str, ids)))
@@ -213,7 +213,7 @@ def main():
         args.length = 4096 if args.mode=="needle" else 512
     if args.segment is None:
         args.segment = 4 if args.mode == "needle" else 42
-    if not (1 <= args.batch <= 1024 and 1 <= args.segment <= 42 and 1 <= args.length <= 32768):
+    if not (1 <= args.batch <= 1024 and 1 <= args.segment <= 42 and 1 <= args.length <= 131072):
         parser.error("invalid batch/segment/length")
     tok = answer = fixture = None
     if args.mode == "parity":

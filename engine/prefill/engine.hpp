@@ -1,5 +1,6 @@
 #pragma once
 #include "dispatch.hpp"
+#include "../target/context.hpp"
 
 namespace hy4::prefill {
 // A contiguous run of model layers. Full [0,42) is a live appendable
@@ -8,7 +9,7 @@ class Engine {
     struct Impl;
     std::unique_ptr<Impl> p;
 public:
-    Engine(Weights, int capacity, int batch, int first, int end, Policy, bool audit, Stats&);
+    Engine(Weights, Context&, int batch, int first, int end, Policy, bool audit, Stats&);
     ~Engine();
     Engine(const Engine&) = delete;
     // Input and output streams are host buffers [k,4,3072] or null at the

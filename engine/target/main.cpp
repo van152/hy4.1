@@ -1,4 +1,5 @@
 #include "measure.hpp"
+#include "layout.hpp"
 #include "spec.hpp"
 #include "../server/worker.hpp"
 #include <cmath>
@@ -206,7 +207,7 @@ int main(int argc, char** argv) try {
         if (count < 1 || count > 8) throw std::invalid_argument("expected 1..8 blocks");
     } else if (worker && argc == 4) {
         count = number(argv[3]);
-        if (count < 2 || count > 4096) throw std::invalid_argument("expected capacity 2..4096");
+        if (count < 2 || count > 131072) throw std::invalid_argument("expected capacity 2..131072");
     } else if (!worker && (mode == "decode" || speculative) && argc >= 5) {
         count = number(argv[3]);
         prompt.clear();
@@ -216,16 +217,26 @@ int main(int argc, char** argv) try {
                 throw std::invalid_argument("invalid unpadded text token");
             prompt.push_back(id);
         }
-        if (count <= 0 || count > 4096 || prompt.size()+count > 4096)
+        if (count <= 0 || count > 131072 || prompt.size()+count > 131072)
             throw std::invalid_argument("invalid decode length");
     } else throw std::invalid_argument("bad target arguments");
     int cap = worker ? count : std::max(512,int(prompt.size())+count);
+    Config cfg;
+    cfg.format = kv_format(cap);
+    cfg.chunk = cap > 4096 ? 128 : 0;
+    if (auto arg = std::getenv("HY4_CHUNK")) cfg.chunk = number(arg);
+    if (auto arg = std::getenv("HY4_COLD")) {
+        string policy(arg);
+        if (policy == "cpu") cfg.policy = prefill::Policy::cpu;
+        else if (policy == "stream") cfg.policy = prefill::Policy::stream;
+        else if (policy != "split") throw std::invalid_argument("HY4_COLD: cpu | split | stream");
+    }
     LoadAffinity affinity;
     Catalog catalog(argv[1]);
     Monitor monitor;
     auto start = Clock::now();
     Budget budget;
-    budget.readers = 12;
+    budget.readers = 10;
     budget.omit_vision = true;
     budget.omit_draft = !speculative;
     budget.gpu_overhead = 512*MiB;
@@ -236,18 +247,22 @@ int main(int argc, char** argv) try {
                 if (!(file >> rank)) throw std::runtime_error("missing expert ranks");
         if (!(file >> std::ws).eof()) throw std::runtime_error("extra expert ranks");
     }
-    if (const char* path = std::getenv("HY4_EXPERT_MAP")) budget.expert_map = path;
+    expert_policy(budget);
+    Layout layout{cap,cfg.chunk,cfg.format};
+    layout.reserve(budget);
     Model model(catalog,budget);
     auto& p = model.placement();
     cout << R"({"load_s":)" << elapsed(start)/1e6 << R"(,"ranked":)" << !budget.expert_rank.empty();
-    if (budget.expert_map.empty())
+    if (budget.expert_map.empty() && budget.expert_order.empty())
         cout << R"(,"experts":[)" << p.gpu_experts[0] << ',' << p.gpu_experts[1] << ','
              << experts-p.gpu_experts[0]-p.gpu_experts[1] << ']';
     cout << R"(,"expert_slots":[)" << p.gpu_slots[0] << ',' << p.gpu_slots[1] << ','
          << moe_layers*experts-p.gpu_slots[0]-p.gpu_slots[1]
          << R"(],"payload_bytes":[)" << p.gpu_bytes[0] << ',' << p.gpu_bytes[1] << ',' << p.host_bytes
-         << R"(],"capacity":)" << cap << "}\n";
-    Target target(catalog,model,cap);
+         << R"(],"capacity":)" << cap << R"(,"chunk":)" << cfg.chunk
+         << R"(,"kv":")" << name(cfg.format) << R"(","mla_bytes":)" << layout.mla()
+         << R"(,"kv_credit":)" << budget.kv_credit << "}\n";
+    Target target(catalog,model,cap,{},{},cfg);
     if (const char* graphs = std::getenv("HY4_GRAPH")) target.enable_graphs(string(graphs) == "1");
     affinity.restore();
     if (speculative) {
@@ -284,17 +299,12 @@ int main(int argc, char** argv) try {
             cout << R"({"matched":)" << result.tokens.size() << "}\n";
         }
     } else if (mode == "decode") {
-        vector<float> y;
-        for (size_t i = 0; i < prompt.size(); i += max_batch) {
-            auto end = std::min(prompt.size(),i+max_batch);
-            y = target.append(vector<int>(prompt.begin()+i,prompt.begin()+end));
-        }
+        int id = generate(target,prompt,1).tokens.front();
         for (int i = 0; i < count; ++i) {
-            auto row = y.end()-vocab;
-            int id = int(std::max_element(row,y.end())-row);
             cout << R"({"token":)" << id << "}\n";
-            if (id == 120025 || i+1 == count) break;
-            y = target.append({id});
+            if (id == eos || i+1 == count) break;
+            auto y = target.append({id});
+            id = best(y.data());
         }
     } else exercise(target,prompt,count,trace,mode == "bench");
     monitor.report();

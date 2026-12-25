@@ -215,11 +215,18 @@ __global__ void choose(const float* scores, int tokens, int* ids, Selection* tmp
 
 void select_tile(const float* q, const float* heads, const float* pooled, int tokens,
                  int queries, float* scores, int* ids, hipStream_t stream) {
-    if (tokens <= 2048 || queries < 1 || tokens+queries-1 > 32768)
+    if (tokens <= 2048 || queries < 1 || tokens+queries-1 > 131072)
         throw std::invalid_argument("IndexPool tile");
     // The score stride is the last query's complete history. The radix
     // selector only visits floor(position/4) strictly earlier groups per row.
     int stride = (tokens+queries-2)/4;
+    if (stride > 8192) {
+        // Match the single-query long reduction order, including a tile
+        // straddling the short/long cutoff. No host readback.
+        for (int b = 0; b < queries; ++b)
+            select_keys(q+b*2048,heads+b*16,pooled,tokens+b,scores+b*stride,ids+b*2048,stream);
+        return;
+    }
     short_score<<<dim3(stride,queries),256,0,stream>>>(q,heads,pooled,scores);
     choose<Direct><<<dim3(1,queries),256,0,stream>>>(scores,tokens,ids,nullptr,stride);
 }

@@ -5,7 +5,7 @@
 namespace hy4::target {
 namespace {
 __global__ void lookup(BF table, Tokens ids, float* streams, int pos, int* position) {
-    if (!blockIdx.x && !blockIdx.y && !threadIdx.x) *position = pos;
+    if (position && !blockIdx.x && !blockIdx.y && !threadIdx.x) *position = pos;
     int b = blockIdx.y, i = blockIdx.x*256+threadIdx.x;
     float x = bf(table[ids.id[b]*width+i]);
     for (int j = 0; j < 4; ++j) streams[(b*4+j)*width+i] = x;

@@ -17,10 +17,10 @@ manifest: | build
 build:
 	mkdir -p $@
 
-build/%.o: %.cpp $(wildcard *.hpp) | build
+build/%.o: %.cpp $(wildcard *.hpp) ../kv.hpp | build
 	$(CXX) $(CPU) -c $< -o $@
 
-build/%.o: %.hip $(wildcard *.hpp) | build
+build/%.o: %.hip $(wildcard *.hpp) ../kv.hpp | build
 	hipcc $(GPU) -c $< -o $@
 
 build/bench: $(objects)

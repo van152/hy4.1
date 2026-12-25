@@ -118,6 +118,11 @@ struct Budget {
     // L5 ASCII: one line per layer 1..41, n0 n1 gpu0_ids... gpu1_ids...
     // Unlisted IDs live only on the host. Empty path keeps the prefix policy.
     std::string expert_map;
+    // Alternative train-only priority order; use actual layer-slot capacity.
+    std::string expert_order;
+    std::array<size_t,2> base_slots{SIZE_MAX,SIZE_MAX};
+    size_t kv_credit = 0; // GPU0 bytes already saved in gpu_reserve[0], not a second discount
+    bool reinvest = true;
 };
 
 struct Placement {

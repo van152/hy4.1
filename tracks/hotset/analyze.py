@@ -120,6 +120,15 @@ def place(counts, fixed=False, g0=GPU0, g1=GPU1, *, slots=None):
     return [list(map(int, a[:n])) for a, n in zip(rank, sizes)], cut.tolist()
 
 
+def marginal_order(counts):
+    """Flatten layer/ID, not layer/rank. Ties: rank, layer; within layer: ID."""
+    ids = np.argsort(-counts, axis=1, kind="stable")
+    heat = np.take_along_axis(counts, ids, axis=1)
+    order = np.argsort(-heat.T.ravel(), kind="stable")
+    layer = order % LAYERS
+    return layer * EXPERTS + ids[layer, order // LAYERS]
+
+
 def layouts(train):
     counts, _, _ = windows(train)
     return {
@@ -184,10 +193,18 @@ def main():
     p.add_argument("--verification", type=Path, help="optional verify_block.py result")
     p.add_argument("--slots", nargs=2, type=int, metavar=("GPU0", "GPU1"),
                    help="export train-only maps for target; total slots, not per layer")
+    p.add_argument("--order", choices=("k1", "k8"), help="export a train-only order for live VRAM planning")
     args = p.parse_args()
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
     train, test, meta = read_trace(args.trace)
+    if args.order:
+        if args.slots or args.verification:
+            p.error("--order takes no fixed budget or verification trace")
+        counts, _, _ = windows(train)
+        np.savetxt(out / (args.order + ".order"),
+                   marginal_order(counts[0 if args.order == "k1" else 7]), fmt="%d")
+        return
     if args.slots is not None:
         if min(args.slots) < 0 or sum(args.slots) > LAYERS*EXPERTS:
             p.error("invalid slot budget")

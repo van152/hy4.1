@@ -11,8 +11,30 @@ __device__ inline float2 pair(const uint16_t* p, int i) {
 }
 
 __device__ inline float2 cached(MLA p, int id, int i) {
-    if (p.cache_f32) return reinterpret_cast<const float2*>(p.cache_f32 + id*576)[i];
-    return pair(p.cache + id*576, i);
+    const auto& c = p.cache;
+    if (c.format == KVFormat::fp32)
+        return static_cast<const float2*>(c.data)[id*288+i];
+    if (c.format == KVFormat::bf16)
+        return pair(static_cast<const uint16_t*>(c.data)+id*576,i);
+    return make_float2(c.load(id,2*i),c.load(id,2*i+1));
+}
+
+__global__ void store_rows(void* dst, KVFormat format, int capacity, int pos, const float* rows) {
+    int b = blockIdx.x, t = threadIdx.x, slot = (pos+b)%capacity;
+    auto src = rows+b*576;
+    if (format == KVFormat::q8_0_v1) {
+        auto& row = static_cast<Q8Row*>(dst)[slot];
+        // Fail the stream instead of publishing a corrupt nonzero block.
+        if (t < 16 && !pack_block(row.block[t],src+t*32)) __builtin_trap();
+        if (t < 64) {
+            auto x = kv_bf(src[512+t]);
+            if (!isfinite(src[512+t]) || !isfinite(kv_float(x))) __builtin_trap();
+            row.rope[t] = x;
+        }
+    } else for (int d = t; d < 576; d += blockDim.x) {
+        if (format == KVFormat::fp32) static_cast<float*>(dst)[slot*576+d] = src[d];
+        else static_cast<uint16_t*>(dst)[slot*576+d] = kv_bf(src[d]);
+    }
 }
 
 // (q_nope W_K, q_rot). Leave the cache compressed throughout decode.
@@ -98,8 +120,7 @@ __global__ void splits(MLA p) {
             slot[t] = id >= 0 && id < p.length-int(gridDim.z-1-blockIdx.z) ? id : -1;
         } else {
             int length = p.position ? *p.position+1 : p.length-int(gridDim.z-1-blockIdx.z);
-            int count = min(length,p.window);
-            slot[t] = i < count ? (length-count+i)%p.capacity : -1;
+            slot[t] = causal_slot(length,p.window,p.cache.capacity,i);
         }
     }
     __syncthreads();
@@ -197,11 +218,20 @@ void launch(MLA p, int n, hipStream_t stream) {
 }
 } // namespace
 
+void store_kv(void* dst, KVFormat format, int capacity, int pos, const float* rows,
+              int count, hipStream_t stream) {
+    if (pos < 0 || count < 1 || count > capacity ||
+        (format == KVFormat::q8_0_v1 && pos+count > capacity))
+        throw std::invalid_argument("invalid cache write");
+    store_rows<<<count,format == KVFormat::q8_0_v1 ? 64 : 256,0,stream>>>(
+        dst,format,capacity,pos,rows);
+}
+
 void mla_tile(MLA p, int queries, hipStream_t stream) {
     if (queries == 1) return mla(p,stream);
     int end = p.length+queries-1;
     if (queries < 1 || p.length < 1 || p.window < 1 || p.window > 2048 ||
-        p.capacity < (p.ids ? end : std::min(end,p.window)))
+        p.cache.capacity < (p.ids ? end : std::min(end,p.window+queries-1)))
         throw std::invalid_argument("MLA tile shape");
     int n = ((p.ids ? 2048 : std::min(end,p.window))+tile-1)/tile;
     p.length = end;
@@ -215,11 +245,11 @@ void mla_tile(MLA p, int queries, hipStream_t stream) {
 }
 
 void mla(MLA p, hipStream_t stream, int batch) {
-    if (batch > 1 && (p.ids || p.position || p.length < batch || p.length > p.capacity))
-        throw std::invalid_argument("batched MLA requires a linear unpruned prefix");
+    if (batch > 1 && (p.ids || p.position || p.length < batch || p.cache.capacity < std::min(p.window+batch-1,p.length)))
+        throw std::invalid_argument("batched MLA requires a complete unpruned window");
     if (p.window <= 0 || p.window > 2048) throw std::invalid_argument("MLA window");
     int count = p.ids ? 2048 : std::min(p.length,p.window);
-    if (p.length <= 0 || p.capacity < (p.ids ? p.length : count))
+    if (p.length <= 0 || p.cache.capacity < (p.ids ? p.length : count))
         throw std::invalid_argument("MLA cache capacity");
     int n = (count+tile-1)/tile;
     switch (batch) {

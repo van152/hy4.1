@@ -19,7 +19,16 @@ struct Fake {
     float taps[runtime::layers]{};
     int selected[runtime::layers]{};
 
+    int chunk = 0, bulk_rows = 0;
+    int chunk_size() const { return chunk; }
+    void prefill(const std::vector<int>& block) {
+        check(!block.empty() && int(block.size()) <= chunk,"bad chunk");
+        ids.insert(ids.end(),block.begin(),block.end());
+        bulk_rows += int(block.size());
+        k = 0;
+    }
     int length() const { return int(ids.size()); }
+    bool reusable(int) const { return true; }
     void rewind(int n) {
         check(n >= 0 && n <= length(),"invalid rewind");
         dropped += length()-n;
@@ -29,7 +38,7 @@ struct Fake {
     Capture capture() {
         Capture c{hidden.data(),hidden.data()+runtime::width*max_batch,{},length(),k};
         for (int l = 0; l < runtime::layers; ++l) {
-            c.kv[l] = taps+l;
+            c.kv[l] = {taps+l,KVFormat::fp32,length()};
             if (length() > runtime::topk) c.selected[l] = selected+l;
         }
         return c;
@@ -72,7 +81,7 @@ void run() {
         check(anchor == Fake::next(f.ids.back()),"stale anchor");
         constexpr int layers[] = {25,29,33,37,41};
         for (int i = 0; i < 5; ++i)
-            check(p.kv[i] == f.taps+layers[i] && p.selected[i] == c.selected[layers[i]],"bad tap");
+            check(p.kv[i].data == f.taps+layers[i] && p.selected[i] == c.selected[layers[i]],"bad tap");
         runtime::Proposal d{};
         for (int i = 0; i < 7; ++i) {
             d.ids[i] = anchor = Fake::next(anchor);
@@ -94,6 +103,13 @@ void run() {
     check(f.length() == 2065 && f.ids.back() == g.tokens[17],"bonus must lag");
     auto c = f.capture();
     check(prefix(c,true).hidden == c.collapsed+(c.k-1)*runtime::width,"A/B switch");
+    auto version = std::make_shared<uint64_t>(1);
+    c.lease = {version,1};
+    auto stale = prefix(c);
+    ++*version;
+    try { stale.validate(); throw std::runtime_error("stale capture accepted"); }
+    catch (const std::invalid_argument&) {}
+    c.lease = {};
     c.selected[33] = nullptr;
     try { prefix(c); throw std::runtime_error("accepted missing sparse tap"); }
     catch (const std::invalid_argument&) {}
@@ -136,6 +152,16 @@ void run() {
           "width must respond to confidence and cold bytes");
     f.extra_jobs = 200;
     f.rewind(0);
+    f.chunk = 127;
+    auto bulk = drive(f,std::vector<int>(2047,23),10,draft,full);
+    check(std::equal(bulk.tokens.begin(),bulk.tokens.end(),reference.tokens.begin()),"chunk parity");
+    check(f.bulk_rows == 2046 && bulk.tokens.size() == 10 && f.length() == 2056,"bulk handoff");
+    f.rewind(0);
+    Options cancel;
+    cancel.progress = [](const int*,int n) { check(!n,"expected prefill ACK"); return false; };
+    auto cancelled = drive(f,prompt,2,draft,cancel);
+    check(cancelled.cancelled && !f.length(),"chunk cancellation did not drain");
+    f.chunk = 0;
     Options audit;
     audit.audit = true;
     auto compare = drive(f,{1},4,[&](int, const runtime::TargetPrefix& p, double*) {
@@ -164,8 +190,9 @@ int main(int argc, char** argv) try {
     if (argc == 4 && std::string(argv[2]) == "serve") {
         Fake f;
         f.chat = true;
+        f.chunk = 16;
         int cap = std::stoi(argv[3]);
-        std::cout << "{\"capacity\":" << cap << "}" << std::endl;
+        std::cout << "{\"capacity\":" << cap << ",\"chunk\":" << f.chunk << "}" << std::endl;
         Draft draft = [](int anchor, const runtime::TargetPrefix&, double*) {
             runtime::Proposal d{};
             for (int i = 0; i < 7; ++i) {

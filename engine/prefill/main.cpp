@@ -35,7 +35,9 @@ void run(Weights weights, const vector<int>& ids, int batch, int lo, int hi, Pol
     vector<float> io((lo||save)?batch*4*width:0), result;
     Stats s;
     auto init = Clock::now();
-    Engine engine(weights,n,batch,lo,hi,policy,audit,s);
+    HY4_HIP(hipSetDevice(0));
+    Context session(weights.c,n,batch,kv_format(n),lo,hi);
+    Engine engine(weights,session,batch,lo,hi,policy,audit,s);
     double init_ms = elapsed(init)/1000;
     auto start = Clock::now();
     int chunks = 0;
@@ -95,7 +97,7 @@ int main(int argc, char** argv) try {
     vector<int> ids;
     int id;
     while (f>>id) {
-        if (id<0 || id>=vocab || id==120002 || id==120120 || id==120124 || ids.size()>=32768)
+        if (id<0 || id>=vocab || id==120002 || id==120120 || id==120124 || ids.size()>=131072)
             throw std::invalid_argument("invalid ID or length");
         ids.push_back(id);
     }
@@ -112,17 +114,18 @@ int main(int argc, char** argv) try {
     budget.omit_vision = budget.omit_draft = true;
     budget.first_layer=lo;
     budget.end_layer=hi;
-    // Reserve full FP32 KV, pooled keys, query tile, projections and MoE
-    // partials. Bound placement across slices instead of filling idle VRAM.
+    // Keep the same resident limit across checkpointed intervals.
     budget.expert_limit={32,96};
     budget.gpu_overhead=384*MiB;
-    budget.gpu_reserve={size_t(704*MiB)+n*size_t(30*KiB)+k*size_t(704*KiB),
-                        size_t(576*MiB)+k*size_t(224*KiB)};
-    budget.host_reserve+=128*MiB+k*size_t(320*KiB);
+    Layout layout{n,k,kv_format(n)};
+    layout.reserve(budget);
+    expert_policy(budget);
     Model model(catalog,budget);
     auto& p=model.placement();
     cout << "{\"load_s\":" << elapsed(start)/1.e6 << ",\"gpu_experts\":["
-         << p.gpu_experts[0] << ',' << p.gpu_experts[1] << "],\"host_bytes\":" << p.host_bytes << "}\n";
+         << p.gpu_experts[0] << ',' << p.gpu_experts[1] << "],\"expert_slots\":["
+         << p.gpu_slots[0] << ',' << p.gpu_slots[1] << "],\"kv\":\"" << name(layout.format)
+         << "\",\"host_bytes\":" << p.host_bytes << "}\n";
     affinity.restore();
     Weights w{catalog,model};
     if (mode=="parity") {

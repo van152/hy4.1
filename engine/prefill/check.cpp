@@ -13,11 +13,11 @@ using namespace hy4::prefill;
 namespace {
 std::mt19937 rng(9);
 
-void validate(const Schedule& a, const std::vector<int>& ids, int k, int n0, int n1) {
+void validate(const Schedule& a, const std::vector<int>& ids, int k, const Schedule::Owners& tier) {
     std::vector<int> seen(k*routes), owner(experts,-1);
     auto visit = [&](const Job& job, int e, int station) {
         if (e < 0 || e >= experts || job.count < 1 || job.count > max_batch ||
-            (e < n0 ? station != 0 : e < n0+n1 ? station != 1 : station < 2) ||
+            (tier[e] < 0 ? station < 2 : station != tier[e]) ||
             (owner[e] != -1 && owner[e] != station)) throw std::logic_error("station");
         owner[e] = station;
         for (int j = 0; j < job.count; ++j) {
@@ -96,7 +96,7 @@ void replay() {
         std::vector<int> ids(k*routes);
         for (int& e : ids) if (!(std::cin>>e)) throw std::invalid_argument("short trace");
         Schedule a(k,ids.data(),32,96,Policy::split);
-        validate(a,ids,k,32,96);
+        validate(a,ids,k,Schedule::prefix(32,96));
         rows += k;
         cold += a.cold;
         streamed += a.streamed;
@@ -160,6 +160,37 @@ void compare() {
     verify(3,5,Policy::cpu,"resident");
     verify(3,5,Policy::split,"split");
     verify(3,5,Policy::stream,"empty");
+
+    // One job of each exact multiplicity; ragged ranks, all other routes
+    // on a peer. Poison the unused scratch so a padded reduction cannot pass.
+    std::array<int,experts> slots;
+    slots.fill(-1);
+    std::iota(slots.begin(),slots.begin()+max_batch,0);
+    for (int t = 0; t < max_batch; ++t)
+        for (int j = 0; j < routes; ++j)
+            ids[t*routes+(j+3*t)%routes] = j >= t && j < max_batch ? j : n+j;
+    Plan plan(max_batch,ids.data(),slots.data());
+    std::array<int,max_batch> seen{};
+    for (auto& job : plan.jobs) ++seen.at(job.count-1);
+    for (int count : seen) if (count != 1) throw std::logic_error("missing panel width");
+    for (int t = 0; t < max_batch; ++t) {
+        Plan one(1,ids.data()+t*routes,slots.data());
+        cpu_moe(one,{weights.get(),one.jobs.data(),x.data()+t*dim,gains.data()+t*routes,
+                     mid.data(),part.data(),ref.data()+t*dim});
+    }
+    auto tier = Schedule::prefix(experts,0);
+    std::fill_n(tier.begin(),max_batch,-1);
+    Schedule a(max_batch,ids.data(),tier,Policy::cpu);
+    for (bool grouped : {false,true}) {
+        for (auto buf : {&mid,&part,&out}) std::fill(buf->begin(),buf->end(),NAN);
+        MoE m{nullptr,grouped ? a.cpu.jobs.data() : plan.jobs.data(),x.data(),gains.data(),
+              mid.data(),part.data(),out.data(),nullptr,views.data()};
+        if (grouped) cpu_grouped(m,a.offsets,a.mask.data(),max_batch);
+        else cpu_moe(plan,m);
+        if (!std::equal(ref.begin(),ref.begin()+max_batch*dim,out.begin()))
+            throw std::runtime_error("unpadded panel differs from single-row reference");
+    }
+    std::cout << "AVX2 m=1..8 decode+grouped exact checked=" << 2*max_batch*dim << '\n';
 }
 } // namespace
 
@@ -180,10 +211,13 @@ int main(int argc, char** argv) {
             for (int r = 0; r < routes; ++r)
                 ids[t*routes+r] = !skew ? pool[r] : (skew==1 ? r : experts-1-r);
         }
-        for (auto mode : {Policy::cpu,Policy::stream,Policy::split}) {
-            validate(Schedule(k,ids.data(),32,96,mode),ids,k,32,96);
-            ++cases;
-        }
+        auto mixed = Schedule::prefix(13+skew,81+skew);
+        std::shuffle(mixed.begin(),mixed.end(),rng);
+        for (const auto& tier : {Schedule::prefix(32,96),mixed})
+            for (auto mode : {Policy::cpu,Policy::stream,Policy::split}) {
+                validate(Schedule(k,ids.data(),tier,mode),ids,k,tier);
+                ++cases;
+            }
     }
     std::cout << "schedules=" << cases << '\n';
     compare();

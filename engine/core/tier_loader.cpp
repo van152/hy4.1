@@ -1,4 +1,4 @@
-#include "tier_loader.hpp"
+#include "expert_plan.hpp"
 #include "hip_util.hpp"
 
 #include <algorithm>
@@ -14,8 +14,8 @@
 namespace hy4 {
 namespace {
 
-constexpr size_t chunk = 4*MiB;
-constexpr size_t scratch_bytes = chunk+page;
+constexpr size_t chunk = reader_chunk;
+constexpr size_t scratch_bytes = reader_scratch;
 
 size_t sys_value(const std::string& path) {
     size_t n;
@@ -25,7 +25,7 @@ size_t sys_value(const std::string& path) {
 
 void check_ram(size_t need, size_t reserve) {
     const size_t available = available_ram();
-    if (available < reserve || available-reserve < need)
+    if (!ram_fits(available,need,reserve))
         throw std::runtime_error("RAM budget: available " + std::to_string(available/MiB) +
                                  " MiB, need " + std::to_string(need/MiB) + " MiB plus " +
                                  std::to_string(reserve/MiB) + " MiB reserve");
@@ -40,7 +40,7 @@ bool excluded(const std::string& name, const Budget& budget) {
            (budget.omit_draft && name.rfind("model.dfly_layers.",0) == 0);
 }
 
-void read_map(const std::string& path, Placement& p) {
+void read_map(const std::string& path, Placement& p, int first, int end) {
     std::ifstream in(path);
     if (!in) throw std::runtime_error("cannot open expert map: " + path);
     std::string line;
@@ -61,6 +61,7 @@ void read_map(const std::string& path, Placement& p) {
             owner[id] = j < a ? 0 : 1;
         }
         if (!(row >> std::ws).eof()) throw bad();
+        if (l+1 < first || l+1 >= end) { owner.fill(host); continue; }
         p.gpu_slots[0] += a;
         p.gpu_slots[1] += b;
     }
@@ -84,48 +85,48 @@ Placement plan_placement(const Catalog& catalog, const Budget& budget) {
         }
     }
     // Catalog validates identical gate/up, down and paired scales at every layer.
-    constexpr size_t count = moe_layers*experts;
-    const size_t slot = moe / count;
-    const bool prefix = budget.expert_map.empty();
-    if (!prefix && !budget.expert_rank.empty()) throw std::invalid_argument("multiple expert policies");
-    if (!prefix) read_map(budget.expert_map, p);
-    size_t left = count;
+    const int first = std::max(1,budget.first_layer), end = budget.end_layer;
+    const size_t active = end-first, count = active*experts;
+    constexpr size_t slot = expert_bytes;
+    if (moe != count*slot) throw std::runtime_error("unexpected expert payload");
+    const bool ordered = !budget.expert_order.empty();
+    if (int(ordered)+!budget.expert_map.empty()+!budget.expert_rank.empty() > 1)
+        throw std::invalid_argument("multiple expert policies");
+    std::array<size_t,2> room{};
     for (int d : {0,1}) {
         const auto info = gpu_info(d);
-        const size_t free = std::min(info.hip_free, info.total-info.used);
-        const size_t base = d == 0 ? hot : 0;
-        // HIP granularity, contexts, DMA queues and display usage aren't payload.
-        const size_t overhead = budget.gpu_overhead;
-        if (free < budget.gpu_reserve[d] || free-budget.gpu_reserve[d] < base ||
-            free-budget.gpu_reserve[d]-base < overhead)
-            throw std::runtime_error("GPU " + std::to_string(d) + " insufficient VRAM");
-        const size_t capacity = (free-budget.gpu_reserve[d]-base-overhead)/slot;
-        if (prefix) {
-            p.gpu_experts[d] = std::min(budget.expert_limit[d],std::min(left,capacity)/moe_layers);
-            p.gpu_slots[d] = p.gpu_experts[d]*moe_layers;
-        } else if (p.gpu_slots[d] > capacity) {
-            throw std::runtime_error("expert map GPU " + std::to_string(d) + " needs " +
-                                     std::to_string(p.gpu_slots[d]) + " slots, available " +
-                                     std::to_string(capacity));
-        }
-        p.gpu_bytes[d] = base + p.gpu_slots[d]*slot;
-        left -= p.gpu_slots[d];
+        room[d] = expert_room(budget,d,hot,info.total,info.used,info.hip_free);
     }
-    if (prefix) {
-        for (auto& row : p.owner) {
-            auto end = std::fill_n(row.begin(), p.gpu_experts[0], 0);
-            end = std::fill_n(end, p.gpu_experts[1], 1);
-            std::fill(end, row.end(), host);
+    if (ordered) {
+        std::ifstream order(budget.expert_order);
+        if (!order) throw std::runtime_error("cannot open expert order: "+budget.expert_order);
+        plan_hot(order,p,budget,room);
+    } else if (!budget.expert_map.empty()) {
+        read_map(budget.expert_map,p,first,end);
+    } else if (active) {
+        size_t left = count;
+        for (int d : {0,1}) {
+            p.gpu_experts[d] = std::min(budget.expert_limit[d],std::min(left,room[d]/slot)/active);
+            p.gpu_slots[d] = p.gpu_experts[d]*active;
+            left -= p.gpu_slots[d];
+        }
+        for (int l = first; l < end; ++l) {
+            auto& row = p.owner[l-1];
+            auto it = std::fill_n(row.begin(),p.gpu_experts[0],0);
+            it = std::fill_n(it,p.gpu_experts[1],1);
+            std::fill(it,row.end(),host);
             if (!budget.expert_rank.empty()) {
                 const auto physical = row;
-                const auto& rank = budget.expert_rank.at(int(&row-p.owner.data())+1);
+                const auto& rank = budget.expert_rank.at(l);
                 for (int id = 0; id < experts; ++id) row[id] = physical.at(rank[id]);
             }
         }
     }
-    p.host_bytes = left*slot;
+    check_slots(p,room,count);
+    p.gpu_bytes = {hot+p.gpu_slots[0]*slot,p.gpu_slots[1]*slot};
+    p.host_bytes = (count-p.gpu_slots[0]-p.gpu_slots[1])*slot;
     const size_t need = p.host_bytes + budget.readers*scratch_bytes;
-    if (budget.host_limit < budget.host_reserve || need > budget.host_limit-budget.host_reserve)
+    if (!ram_fits(budget.host_limit,need,budget.host_reserve))
         throw std::runtime_error("RAM cap exceeded; reduce context or workspace");
     check_ram(need, budget.host_reserve);
     return p;

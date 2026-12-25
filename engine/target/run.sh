@@ -2,7 +2,11 @@
 # spec: adaptive generation. check/check8: paired serial reference vs adaptive/full.
 # audit: paired serial pre/post-norm proposals. serve [capacity]: locked loopback smoke.
 # bash engine/target/run.sh parity | bench [blocks] | speed [blocks] | decode N ID...
-# HY4_EXPERT_MAP=hot, block8, prefix (default), or path to L5 ASCII map.
+# HY4_EXPERT_MAP=k1|k8 (live marginal slots), hot|block8 (fixed L8), prefix or file.
+# HY4_KV=fp32|bf16|q8_0 (default fp32 <=4096, bf16 above), HY4_CHUNK=0..1024
+# (default 0 <=4096, 128 above), HY4_COLD=split|cpu|stream. For a controlled
+# 128 Ki A/B: HY4_BASE_SLOTS=533,4223 HY4_EXPERT_MAP=k1 HY4_REINVEST=0|1.
+# These are caps, not overrides of the live VRAM/RAM checks.
 # The binary itself accepts a file path; unset means budgeted prefix.
 set -euo pipefail
 start_dir=$PWD
@@ -11,7 +15,7 @@ q=/mnt/z/aiproject/qwen4-infra2
 export PATH="$q/rocm102/bin:$PATH"
 export LD_LIBRARY_PATH="$q/rocm102/lib:${LD_LIBRARY_PATH:-}"
 export CCACHE_DIR=/mnt/z/aiproject/hy4-infra/cache/ccache
-taskset -pc 0-8,10,12-20,22 $ >&2
+taskset -pc 0-8,10,12-20,22 "$BASHPID" >&2
 export OMP_NUM_THREADS=10 OMP_PLACES='{0,12},{1,13},{2,14},{3,15},{4,16},{5,17},{6,18},{7,19},{8,20},{10,22}' OMP_PROC_BIND=close
 echo "CPU threads: $OMP_NUM_THREADS places: $OMP_PLACES" >&2
 model=${MODEL:-/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4}
@@ -35,6 +39,15 @@ fi
 
 case ${HY4_EXPERT_MAP:-prefix} in
     prefix) unset HY4_EXPERT_MAP ;;
+    k1|k8)
+        src=../../tracks/hotset
+        order=$PWD/build/l5-order/$HY4_EXPERT_MAP.order
+        if [[ ! -s $order || $src/analyze.py -nt $order || $src/routes.npz -nt $order ]]; then
+            "${PYTHON:-$oracle/.small/bin/python}" "$src/analyze.py" "$src/routes.npz" \
+                --order "$HY4_EXPERT_MAP" --out "${order%/*}"
+        fi
+        export HY4_EXPERT_ORDER=$order
+        unset HY4_EXPERT_MAP ;;
     hot|block8)
         # Match the L4 text-only 38/100-column budget; fit only on L5 train.
         src=../../tracks/hotset
@@ -47,7 +60,10 @@ case ${HY4_EXPERT_MAP:-prefix} in
     /*) ;;
     *) export HY4_EXPERT_MAP="$start_dir/$HY4_EXPERT_MAP" ;;
 esac
-echo "expert map: ${HY4_EXPERT_MAP:-prefix}" >&2
+if [[ -n ${HY4_EXPERT_ORDER:-} && $HY4_EXPERT_ORDER != /* ]]; then
+    export HY4_EXPERT_ORDER="$start_dir/$HY4_EXPERT_ORDER"
+fi
+echo "expert placement: ${HY4_EXPERT_ORDER:-${HY4_EXPERT_MAP:-prefix}}" >&2
 guard() {
     local file used busy node fd count=0
     for file in /sys/class/drm/card*/device/mem_info_vram_used; do

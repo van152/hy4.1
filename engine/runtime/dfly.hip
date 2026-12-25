@@ -306,7 +306,7 @@ const DraftResult* DFly::enqueue(int anchor, const BF* target, const Cache& cach
     Views views;
     for (size_t i = 0; i < views.size(); ++i) {
         auto v = cache.view(shared_layers[i]);
-        views[i] = {v.kv,nullptr,v.selected,v.end};
+        views[i] = {{v.kv,KVFormat::bf16,v.capacity},v.selected,v.end};
     }
     impl_->run(anchor,target,nullptr,views,s,pos == -1 ? cache.size() : pos,mark);
     return impl_->output.ptr;
@@ -316,7 +316,7 @@ Proposal DFly::propose(int anchor, const TargetPrefix& p, hipStream_t s, double*
     p.validate();
     Views views;
     for (size_t i = 0; i < views.size(); ++i)
-        views[i] = {nullptr,p.kv[i],p.selected[i],p.length};
+        views[i] = {p.kv[i],p.selected[i],p.length};
     impl_->run(anchor,nullptr,p.hidden,views,s,p.length,nullptr);
     using Clock = std::chrono::steady_clock;
     auto start = Clock::now();

@@ -30,9 +30,17 @@ struct Schedule {
     std::vector<uint16_t> mask;
     int cold = 0, streamed = 0, hot_tiles = 0;
 
-    // Uniform prefix placement from the tier loader. Group BEFORE subdividing
+    // Per-layer physical ownership. Group BEFORE subdividing
     // arithmetic into 8-row microtiles; every cold panel has exactly one owner.
+    using Owners = std::array<int8_t,experts>;
+    static Owners prefix(int n0, int n1) {
+        Owners owner;
+        for (int e = 0; e < experts; ++e) owner[e] = e < n0 ? 0 : e < n0+n1 ? 1 : -1;
+        return owner;
+    }
     Schedule(int k, const int* ids, int n0, int n1, Policy policy, bool cold_only = false)
+        : Schedule(k,ids,prefix(n0,n1),policy,cold_only) {}
+    Schedule(int k, const int* ids, const Owners& owner, Policy policy, bool cold_only = false)
         : mask(k) {
         std::array<std::vector<int>,experts> groups;
         for (int r = 0; r < k*routes; ++r) {
@@ -45,11 +53,11 @@ struct Schedule {
         std::vector<int> order;
         double cpu_us = 0;
         for (int e = 0; e < experts; ++e) if (!groups[e].empty()) {
-            if (e >= n0+n1) {
+            if (owner[e] == -1) {
                 order.push_back(e);
                 cpu_us += 70 + 13*groups[e].size();
             } else if (!cold_only) {
-                (e < n0 ? local : peer).add(e,groups[e]);
+                (owner[e] == 0 ? local : peer).add(e,groups[e]);
             }
         }
         hot_tiles = int(peer.jobs.size());

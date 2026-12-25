@@ -1,6 +1,7 @@
 #pragma once
 #include "../core/tier_loader.hpp"
 #include "ops.hpp"
+#include "../prefill/plan.hpp"
 #include "state.hpp"
 #include <functional>
 
@@ -25,17 +26,26 @@ struct Profile {
     std::array<size_t,max_batch> cold_m{}; // CPU jobs with exactly m=index+1 active rows
 };
 
+struct Config {
+    KVFormat format = KVFormat::fp32;
+    int chunk = 0;
+    prefill::Policy policy = prefill::Policy::split;
+};
+
 class Target {
 public:
     // The catalog, model and all supplied placements must outlive this session.
-    // Linear caches retain the prefix, including SWA history, for exact rollback.
-    Target(const Catalog&, const Model&, int capacity, PlacementFn = {}, RouteFn = {});
+    // Long sessions keep a 512-token SWA window plus speculative guard rows.
+    Target(const Catalog&, const Model&, int capacity, PlacementFn = {}, RouteFn = {}, Config = {});
     ~Target();
     void enable_graphs(bool enabled); // GPU0 SWA, K1 only
     // Single unpadded sequence, 1..8 new tokens. Returns all k*vocab FP32 logits.
     // A profile, if provided, accumulates synchronized wall intervals.
     std::vector<float> append(const std::vector<int>& ids, Profile* = nullptr, Trace = {},
                               StepStats* = nullptr);
+    int chunk_size() const;
+    void prefill(const std::vector<int>& ids); // no logits; append the final prompt tile normally
+    bool reusable(int length) const;
     int length() const;
     // Keeping a nonempty prefix of the last append also trims its capture.
     void rewind(int length);

@@ -78,7 +78,7 @@ void bind_feeder() {
 struct Dispatch::Impl {
     Policy policy;
     Stats& stats;
-    int n0, n1;
+    const Placement& placement;
     vector<ExpertView> table;
     float bias[layers][experts];
     vector<float> mid, part, out;
@@ -90,8 +90,7 @@ struct Dispatch::Impl {
     Slot slots[2];
 
     Impl(Weights w, int k, int first, int end, Policy mode, Stats& counters)
-        : policy(mode), stats(counters), n0(w.m.placement().gpu_experts[0]),
-          n1(w.m.placement().gpu_experts[1]), table(layers*experts), mid(k*routes*dim),
+        : policy(mode), stats(counters), placement(w.m.placement()), table(layers*experts), mid(k*routes*dim),
           part(mid.size()), out(k*dim), ids(k*routes),
           host_data(k*(experts+2*dim+routes)*sizeof(float)),
           local(0,k), vii(1,k) {
@@ -105,8 +104,6 @@ struct Dispatch::Impl {
             download(bias[l],w.fp(name,experts),sizeof(bias[l]));
             for (int e = 0; e < experts; ++e) {
                 auto v = from_model(w.m,l,e);
-                if (v.device != (e < n0 ? 0 : e < n0+n1 ? 1 : host))
-                    throw std::runtime_error("unexpected expert layout");
                 table[l*experts+e] = v.view;
             }
         }
@@ -149,8 +146,8 @@ struct Dispatch::Impl {
         // Identical frozen router, gains and latent prefixes. Include staging,
         // both DMA directions, both GEMMs and reduction; exclude scheduling.
         for (int k : {128,256,512,1024}) {
-            Schedule a(k,ids.data(),n0,n1,Policy::cpu,true);
-            Schedule b(k,ids.data(),n0,n1,Policy::stream,true);
+            Schedule a(k,ids.data(),placement.owner[l-1],Policy::cpu,true);
+            Schedule b(k,ids.data(),placement.owner[l-1],Policy::stream,true);
             if (!a.cold || a.cpu.hits != b.peer.hits) throw std::logic_error("empty/mismatched sweep");
             auto cpu = [&] { auto t = Clock::now(); residual(a,l,k); return elapsed(t); };
             auto gpu = [&] { auto t = Clock::now(); stream(b,l,k); return elapsed(t); };
@@ -193,7 +190,7 @@ struct Dispatch::Impl {
             crossover(l);
             start = Clock::now();
         }
-        Schedule a(k,ids.data(),n0,n1,policy);
+        Schedule a(k,ids.data(),placement.owner[l-1],policy);
         stats.cold += a.cold;
         stats.streamed += a.streamed;
         stats.hits[0] += a.local.hits;
