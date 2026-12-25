@@ -68,3 +68,7 @@ Record disproven hypotheses and dead ends here with exact measurements so nobody
 
 - Buffering tool arguments alone is insufficient. A stop halfway through a structural tag between calls made final parsing raise `Unexpected text in tool envelope` instead of stopping. Validate the whole group on natural EOS and native completion only. Both stop and length now pass all 849 cut boundaries of the two-call sample without publishing any tool.
 - Do not count the CPU tower twice. At 4096 FP32 and even with 16 GiB free on each simulated card, adding 2 GiB on top of the 4 GiB runtime envelope fails the 57 GiB cap. Splitting that envelope into 2 GiB service and 2 GiB remaining reserve charges 61,026,871,520 B; at 16/15 GiB free the planner still rejects. Synthetic boundaries, not a live fit. See the [L16 ledger](control/ledger/L16-anthropic-vision-handoff.json).
+
+## L20 — placement caps are not admission (offline)
+
+- The B25 32K W4 slot calculation passes a lower bound for both BF16 and Q8_0. The full loader rejects both at 57 GiB once the padded arena, runtime, page tables, metadata and workers are included. Even A0 4K FP32 service has only 8,738,592 B of budget slack with two empty simulated 16 GiB cards, 8 pinned credits and the 192 MiB runtime charge. Keep the live checks; do not infer a hardware fit from slot counts. See the [L20 ledger](control/ledger/L20-grand-unification-v2.json).
