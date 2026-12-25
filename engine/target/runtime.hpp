@@ -1,5 +1,6 @@
 #pragma once
 #include "target.hpp"
+#include "../runtime/engram.hpp"
 #include "../core/hip_util.hpp"
 #include <chrono>
 #include <cstring>
@@ -53,21 +54,28 @@ struct Run {
     Stream s;
     Profile* profile;
     Trace trace;
+    StepStats* stats;
 
     template<class F> void timed(Profile::Stage stage, F work, bool on_device = true) const {
+        if (!profile) return work();
         auto start = Clock::now();
         work();
-        if (!profile) return;
         if (on_device) sync(s);
         profile->us[stage] += elapsed(start);
     }
-    void transfer(void* dst, const void* src, size_t bytes, hipMemcpyKind kind, Stream queue) const {
-        if (!bytes) return;
+    void copy(void* dst, const void* src, size_t bytes, hipMemcpyKind kind, Stream queue) const {
         timed(Profile::pcie_sync,[&] {
             HY4_HIP(hipMemcpyAsync(dst,src,bytes,kind,queue));
-            sync(queue);
             if (profile) profile->transfers += bytes;
+            if (stats) stats->bytes += bytes;
         },false);
+    }
+    void wait(Stream queue) const {
+        auto start = Clock::now();
+        sync(queue);
+        double us = elapsed(start);
+        if (profile) profile->us[Profile::pcie_sync] += us;
+        if (stats) { ++stats->waits; stats->wait_us += us; }
     }
     void dump(const string& name, const float* ptr, int cols, int rows = 0) const {
         if (!trace) return;
@@ -102,23 +110,21 @@ class Routing {
 public:
     Routing(Weights, PlacementFn, RouteFn);
     ~Routing();
-    void apply(const Run&, int layer, const float* logits, const float* latent, float* merged);
+    void apply(const Run&, int layer, const float* packet, float* merged,
+               const std::function<void()>& shared);
 };
 
 class Memory {
     Weights w;
-    EngramReader io;
-    struct Site {
-        vector<int> lut;
-        float norm[dim];
-        uint64_t mult[3];
-    };
+    runtime::Engram io;
+    struct Site { float norm[dim]; };
     std::map<int,Site> sites;
     Floats features{max_batch*dim}, key{max_batch*width}, value{max_batch*width},
            delta{max_batch*4*width};
     Pinned stage{max_batch*dim*sizeof(float)};
 public:
     explicit Memory(Weights);
+    void prefetch(const Run&, const vector<int>& history);
     void add(const Run&, int layer, const vector<int>& history, float* streams);
 };
 } // namespace hy4::target

@@ -21,38 +21,44 @@ Resident from_model(const Model& m, int layer, int id) {
                reinterpret_cast<const uint16_t (*)[dim/128]>(b.scales.data)}};
 }
 
+// GPU0 already has the latent. GPU1 needs [x | gains | jobs] together;
+// the two packets use disjoint pinned ranges until their streams retire.
+constexpr size_t packet_bytes = (n+nr)*sizeof(float)+nr*sizeof(Job);
 struct Device {
-    Queue q;
-    Buffer<ExpertView> table{layers*experts};
-    Buffer<Job> jobs{nr};
-    Floats x{n}, gains{nr}, mid{n*routes}, part{n*routes}, out{n};
+    int id;
+    Buffer<ExpertView> table;
+    Buffer<std::byte> packet{packet_bytes};
+    Floats mid{n*routes}, part{n*routes}, out{n};
     hipEvent_t begin{}, end{};
-    explicit Device(int d) : q(d) {
+    explicit Device(int d) : id(d), table(layers*experts) {
         HY4_HIP(hipEventCreate(&begin));
         HY4_HIP(hipEventCreate(&end));
     }
     ~Device() {
-        (void)hipSetDevice(q.device);
+        (void)hipSetDevice(id);
         (void)hipEventDestroy(end);
         (void)hipEventDestroy(begin);
     }
 
-    void launch(const Run& r, int layer, const Plan& plan, const float* latent, float* merged) {
-        HY4_HIP(hipSetDevice(q.device));
-        if (r.profile) HY4_HIP(hipEventRecord(begin,q.s));
-        gpu_moe(plan,{nullptr,jobs.p,latent,gains.p,mid.p,part.p,merged,nullptr,
-                      table.p+layer*experts},q.s);
-        if (r.profile) HY4_HIP(hipEventRecord(end,q.s));
+    void launch(const Run& r, int layer, const Plan& plan, float* staging,
+                const float* local_x, float* merged, Stream s) {
+        int inputs = local_x ? 0 : r.k*dim;
+        int floats = inputs+r.k*routes;
+        size_t job_bytes = plan.jobs.size()*sizeof(Job);
+        std::memcpy(staging+floats,plan.jobs.data(),job_bytes);
+        r.copy(packet.p,staging,floats*sizeof(float)+job_bytes,hipMemcpyHostToDevice,s);
+        auto base = reinterpret_cast<const float*>(packet.p);
+        auto jobs = reinterpret_cast<const Job*>(base+floats);
+        if (r.profile) HY4_HIP(hipEventRecord(begin,s));
+        gpu_moe(plan,{nullptr,jobs,local_x ? local_x : base,base+inputs,mid.p,part.p,merged,
+                      nullptr,table.p+layer*experts},s);
+        if (r.profile) HY4_HIP(hipEventRecord(end,s));
     }
 
-    void wait(const Run& r) {
-        HY4_HIP(hipSetDevice(q.device));
-        sync(q.s);
-        if (r.profile) {
-            float ms;
-            HY4_HIP(hipEventElapsedTime(&ms,begin,end));
-            r.profile->gpu_us[q.device] += 1000.*ms;
-        }
+    void record(Profile& profile) {
+        float ms;
+        HY4_HIP(hipEventElapsedTime(&ms,begin,end));
+        profile.gpu_us[id] += 1000.*ms;
     }
 };
 
@@ -89,8 +95,10 @@ struct Routing::Impl {
     vector<ExpertView> table;
     vector<float> mid, part;
     float out[n];
-    Pinned bounce{sizeof(float)*(max_batch*experts+2*n+nr)};
-    Device first{0}, second{1};
+    Pinned bounce{sizeof(float)*(max_batch*experts+n)+2*packet_bytes};
+    Device first{0};
+    Queue remote{1};
+    Device second{1};
 
     Impl(Weights w, PlacementFn place, RouteFn trace)
         : observe(std::move(trace)), table(layers*experts), mid(n*routes), part(n*routes) {
@@ -109,18 +117,22 @@ struct Routing::Impl {
             }
         }
         for (auto* device : {&second,&first}) {
-            HY4_HIP(hipSetDevice(device->q.device));
+            HY4_HIP(hipSetDevice(device->id));
             upload(device->table.p,table.data(),table.size()*sizeof(ExpertView));
         }
     }
 
-    void apply(const Run& r, int layer, const float* logits, const float* latent, float* merged) {
+    void apply(const Run& r, int layer, const float* packet, float* merged,
+               const std::function<void()>& shared) {
         int ids[nr];
         auto router = reinterpret_cast<float*>(bounce.data());
-        auto x = router+max_batch*experts, gains = x+n, peer = gains+nr;
+        auto x = router+r.k*experts, gains = x+r.k*dim;
+        auto local = router+max_batch*experts+packet_bytes/sizeof(float);
+        auto peer = local+packet_bytes/sizeof(float);
         size_t bytes = r.k*dim*sizeof(float);
-        r.transfer(router,logits,r.k*experts*sizeof(float),hipMemcpyDeviceToHost,r.s);
-        r.transfer(x,latent,bytes,hipMemcpyDeviceToHost,r.s);
+        r.copy(router,packet,r.k*(experts+dim)*sizeof(float),hipMemcpyDeviceToHost,r.s);
+        // Also retires the previous local packet and peer -> GPU0 copy.
+        r.wait(r.s);
 
         const Layer& m = map[layer];
         auto start = Clock::now();
@@ -140,41 +152,53 @@ struct Routing::Impl {
             r.trace(p+"route_weights",gains,r.k*routes*sizeof(float));
         }
 
-        // Only activations, jobs and partial sums cross PCIe. No peer DMA required.
-        auto send = [&](Device& d, const Plan& plan) {
-            HY4_HIP(hipSetDevice(d.q.device));
-            r.transfer(d.jobs.p,plan.jobs.data(),plan.jobs.size()*sizeof(Job),hipMemcpyHostToDevice,d.q.s);
-            r.transfer(d.gains.p,gains,r.k*routes*sizeof(float),hipMemcpyHostToDevice,d.q.s);
-        };
-        send(first,a);
-        send(second,b);
-        r.transfer(second.x.p,x,bytes,hipMemcpyHostToDevice,second.q.s);
-
-        r.timed(Profile::parallel_moe,[&] {
-            first.launch(r,layer,a,latent,merged);
-            second.launch(r,layer,b,second.x.p,second.out.p);
-            auto before = Clock::now();
+        if (r.stats) r.stats->cold_jobs += c.jobs.size();
+        bool home = !a.jobs.empty(), away = !b.jobs.empty();
+        if (home) {
+            std::copy_n(gains,r.k*routes,local);
+            first.launch(r,layer,a,local,packet+r.k*experts,merged,r.s);
+        }
+        if (!r.profile) shared();
+        if (away) {
+            HY4_HIP(hipSetDevice(1));
+            second.launch(r,layer,b,x,nullptr,second.out.p,remote.s);
+            r.copy(peer,second.out.p,bytes,hipMemcpyDeviceToHost,remote.s);
+        }
+        auto before = Clock::now();
+        if (!c.jobs.empty()) {
             cpu_moe(c,{nullptr,c.jobs.data(),x,gains,mid.data(),part.data(),out,nullptr,
                        table.data()+layer*experts});
-            if (r.profile) r.profile->cpu_us += elapsed(before);
-            first.wait(r);
-            second.wait(r);
-        },false);
-
-        r.transfer(peer,second.out.p,bytes,hipMemcpyDeviceToHost,second.q.s);
-        HY4_HIP(hipSetDevice(0));
+        } else std::fill_n(out,r.k*dim,0.f);
+        double us = elapsed(before);
+        if (r.stats) r.stats->cpu_us += us;
+        if (r.profile) {
+            r.profile->cpu_us += us;
+            r.profile->us[Profile::parallel_moe] += us;
+        }
+        if (away) {
+            r.wait(remote.s);
+            if (r.profile) second.record(*r.profile);
+            HY4_HIP(hipSetDevice(0));
+        }
+        if (home && r.profile) {
+            r.wait(r.s);
+            first.record(*r.profile);
+        }
         r.timed(Profile::dispatch,[&] {
-            for (int i = 0; i < r.k*dim; ++i) peer[i] += out[i];
+            if (away) {
+                for (int i = 0; i < r.k*dim; ++i) peer[i] += out[i];
+            } else std::copy_n(out,r.k*dim,peer);
         },false);
-        r.transfer(first.x.p,peer,bytes,hipMemcpyHostToDevice,r.s);
-        r.timed(Profile::dispatch,[&] { add_shard(first.x.p,merged,r.k,r.s); });
+        r.copy(home ? first.out.p : merged,peer,bytes,hipMemcpyHostToDevice,r.s);
+        if (home) r.timed(Profile::dispatch,[&] { add_shard(first.out.p,merged,r.k,r.s); });
     }
 };
 
 Routing::Routing(Weights w, PlacementFn p, RouteFn f)
     : impl_(std::make_unique<Impl>(w,std::move(p),std::move(f))) {}
 Routing::~Routing() = default;
-void Routing::apply(const Run& r, int layer, const float* logits, const float* latent, float* merged) {
-    impl_->apply(r,layer,logits,latent,merged);
+void Routing::apply(const Run& r, int layer, const float* packet, float* merged,
+                    const std::function<void()>& shared) {
+    impl_->apply(r,layer,packet,merged,shared);
 }
 } // namespace hy4::target

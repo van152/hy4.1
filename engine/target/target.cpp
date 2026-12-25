@@ -51,7 +51,7 @@ struct Workspace {
     Floats absorbed{64*576}, splits{64*32*514}, context{64*512};
     Floats index_q{batch*2048}, factors{batch*16};
     Floats g{batch*dense_width}, up{batch*dense_width}, shared{batch*width};
-    Floats router{batch*experts}, down{batch*dim}, merged{batch*dim}, logits{batch*vocab};
+    Floats packet{batch*(experts+dim)}, merged{batch*dim}, logits{batch*vocab};
 };
 } // namespace
 
@@ -169,7 +169,7 @@ struct Target::Impl {
 
     void ffn(const Run& r, int i) {
         auto p = prefix(i)+"mlp.";
-        r.timed(Profile::dense_shared,[&] {
+        auto shared = [&] {
             int size = i ? dim : dense_width;
             auto base = i ? p+"shared_experts." : p;
             w.linear(r,base+"gate_proj",a.mix.p,a.g.p,size,width);
@@ -177,13 +177,15 @@ struct Target::Impl {
             swiglu(a.g.p,a.up.p,r.k*size,r.s);
             w.linear(r,base+"down_proj",a.g.p,i ? a.shared.p : a.branch.p,width,size);
             if (!i) rms(a.branch.p,w.bf(p+"post_fc2_norm.weight",width),width,width,r.k,r.s);
-        });
+        };
+        // On the fast path hide shared-expert projection behind the CPU shard.
+        if (!i || r.profile) r.timed(Profile::dense_shared,shared);
         if (!i) return;
         r.timed(Profile::router_latent,[&] {
-            w.linear(r,p+"gate",a.mix.p,a.router.p,experts,width);
-            w.linear(r,p+"routed_expert_down_proj",a.mix.p,a.down.p,dim,width);
+            w.linear(r,p+"gate",a.mix.p,a.packet.p,experts,width);
+            w.linear(r,p+"routed_expert_down_proj",a.mix.p,a.packet.p+r.k*experts,dim,width);
         });
-        routing.apply(r,i,a.router.p,a.down.p,a.merged.p);
+        routing.apply(r,i,a.packet.p,a.merged.p,shared);
         if (r.trace && i < 3) {
             r.dump(tag(i)+"merged",a.merged.p,dim);
             r.dump(tag(i)+"shared",a.shared.p,width);
@@ -215,6 +217,7 @@ struct Target::Impl {
     }
 
     vector<float> forward(const Run& r, Tokens ids) {
+        r.timed(Profile::engram_io,[&] { memory.prefetch(r,history); },false);
         r.timed(Profile::embed,[&] {
             embed(w.bf("model.embed_tokens.weight",vocab*width),ids,a.streams.p,r.k,r.s);
         });
@@ -230,7 +233,8 @@ struct Target::Impl {
         r.dump("hidden",a.branch.p,width);
         r.timed(Profile::head,[&] { w.linear(r,"lm_head",a.branch.p,a.logits.p,vocab,width); });
         vector<float> logits(r.k*vocab);
-        r.transfer(logits.data(),a.logits.p,logits.size()*sizeof(float),hipMemcpyDeviceToHost,r.s);
+        r.copy(logits.data(),a.logits.p,logits.size()*sizeof(float),hipMemcpyDeviceToHost,r.s);
+        r.wait(r.s);
         if (r.trace) r.trace("logits",logits.data(),logits.size()*sizeof(float));
         return logits;
     }
@@ -250,7 +254,7 @@ void Target::rewind(int n) {
     impl_->last = 0;
 }
 
-vector<float> Target::append(const vector<int>& ids, Profile* prof, Trace trace) {
+vector<float> Target::append(const vector<int>& ids, Profile* prof, Trace trace, StepStats* stats) {
     if (ids.empty() || ids.size() > max_batch || ids.size()+length() > size_t(impl_->cache.capacity))
         throw std::out_of_range("target batch or capacity");
     Tokens batch_ids{};
@@ -262,7 +266,7 @@ vector<float> Target::append(const vector<int>& ids, Profile* prof, Trace trace)
     }
     DeviceGuard guard;
     HY4_HIP(hipSetDevice(0));
-    Run r{length(),int(ids.size()),impl_->queue.s,prof,std::move(trace)};
+    Run r{length(),int(ids.size()),impl_->queue.s,prof,std::move(trace),stats};
     impl_->history.insert(impl_->history.end(),ids.begin(),ids.end());
     try {
         auto result = impl_->forward(r,batch_ids);

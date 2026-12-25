@@ -52,7 +52,7 @@ if [[ $1 == parity ]]; then
     echo "trace $dir" >&2
     set -- parity "$dir"
 fi
-python3 "$q/cache/gpu_lock.py" --owner L4-e2e-target-engine -- timeout 30s \
+python3 "$q/cache/gpu_lock.py" --owner L7-spec-e2e-and-sync-kill -- timeout 30s \
     bash -c 'set -eu; guard locked; exec build/target "$@"' _ "$model" "$@"
 if [[ $1 == parity ]]; then
     "${PYTHON:-$oracle/.small/bin/python}" compare.py "$dir" "${GOLD:-$oracle/build-gold/full.npz}" "${EXTENDED:-}"

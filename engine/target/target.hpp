@@ -23,6 +23,12 @@ struct Profile {
     size_t jobs[3]{}, transfers = 0;
 };
 
+// Non-intrusive counters. Wait time includes queued work, not just PCIe.
+struct StepStats {
+    size_t cold_jobs = 0, bytes = 0, waits = 0;
+    double wait_us = 0, cpu_us = 0, aio_wait_us = 0;
+};
+
 struct Capture {
     // Borrowed GPU0 pointers, valid until next append. The KV uses adjacent RoPE pairs.
     const float *collapsed, *hidden; // [k,3072] before / after model.norm
@@ -38,7 +44,8 @@ public:
     ~Target();
     // Single unpadded sequence, 1..8 new tokens. Returns all k*vocab FP32 logits.
     // A profile, if provided, accumulates synchronized wall intervals.
-    std::vector<float> append(const std::vector<int>& ids, Profile* = nullptr, Trace = {});
+    std::vector<float> append(const std::vector<int>& ids, Profile* = nullptr, Trace = {},
+                              StepStats* = nullptr);
     int length() const;
     void rewind(int length);
     Capture capture() const;

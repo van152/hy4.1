@@ -11,8 +11,9 @@ objects := build/target.o build/routing.o build/memory.o build/ops.o
 .PHONY: all deps
 all: build/target
 
-# Delegate dependency checks to the owners of the two libraries.
+# Delegate dependency checks to the component builds.
 deps:
+	$(MAKE) -C ../runtime build/libhy4_runtime.a
 	$(MAKE) -C ../core build/libhy4_tier.a
 	$(MAKE) -C ../kernels $(patsubst ../kernels/%,%,$(kernels))
 
@@ -29,7 +30,7 @@ build/libtarget.a: $(objects)
 	$(AR) rcs $@ $^
 
 build/target: build/main.o build/libtarget.a deps
-	hipcc $(ARCH) build/main.o build/libtarget.a $(kernels) ../core/build/libhy4_tier.a \
+	hipcc $(ARCH) build/main.o build/libtarget.a $(kernels) ../runtime/build/libhy4_runtime.a ../core/build/libhy4_tier.a \
 	    -lgomp -l:libjansson.so.4 -pthread -o $@
 
 -include $(wildcard build/*.d)

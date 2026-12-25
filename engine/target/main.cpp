@@ -83,11 +83,12 @@ struct Measurement {
     bool profile;
     explicit Measurement(bool enable) : profile(enable) {}
     Profile p;
+    StepStats stats;
     vector<double> calls;
     vector<int> predictions;
     vector<float> run(Target& t, const vector<int>& ids, Trace trace = {}) {
         auto start = Clock::now();
-        auto result = t.append(ids,profile && !trace ? &p : nullptr,trace);
+        auto result = t.append(ids,profile && !trace ? &p : nullptr,trace,&stats);
         for (size_t i = 0; i < ids.size(); ++i) {
             auto row = result.data()+i*vocab;
             auto best = std::max_element(row,row+vocab);
@@ -114,6 +115,10 @@ struct Measurement {
         print(calls);
         cout << R"(,"top1":)";
         print(predictions);
+        cout << R"(,"host_wait_us":)" << stats.wait_us << R"(,"waits":)" << stats.waits
+             << R"(,"aio_wait_us":)" << stats.aio_wait_us << R"(,"cpu_us":)" << stats.cpu_us
+             << R"(,"cold_bytes":)" << stats.cold_jobs*sizeof(Expert)
+             << R"(,"copy_bytes":)" << stats.bytes;
         if (!profile) {
             cout << "}\n";
             return;
@@ -231,6 +236,7 @@ int main(int argc, char** argv) try {
     Monitor monitor;
     auto start = Clock::now();
     Budget budget;
+    budget.readers = 12;
     budget.omit_vision = true;
     budget.omit_draft = true;
     budget.gpu_overhead = 512*MiB;
