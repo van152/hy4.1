@@ -180,14 +180,19 @@ class DecodeTests(unittest.TestCase):
         r = rows[1]
         r.update(width=2, budget=3, target=[2, 3], proposed_rows=3, pruned_rows=1, screen_us=2)
         self.assertEqual(self.parse(rows)["dfly"]["trace"][0]["pruned_rows"], 1)
-        # Only the anchor survived screening. The exact correction is the
-        # reserved sibling, so the second append still costs a verifier row.
+        # Anchor-only: a matching bonus cannot revive a pruned fork.
         r.update(beam=4, leaf_slot=0, sibling=2, leaf_hit=1, proposed_rows=2,
                  draft=[41, 3, 0, 0, 0, 0, 0])
-        self.assertEqual(self.parse(rows)["dfly"]["trace"][0]["C"], 2)
+        with self.assertRaisesRegex(ValueError, "sibling"):
+            self.parse(rows)
+        r.update(width=1, commit=1, target=[2], leaf_hit=0)
+        rows[2].update(pos=11, anchor=2, proposed_rows=2, width=2, target=[3, decode.EOS],
+                       draft=[3]*7, commit=2)
+        rows[3].update(screen_rounds=2, screen_d2h_bytes=8)
+        self.assertIsNone(self.parse(rows)["dfly"]["trace"][0]["rejected_at"])
         for i, change in [(1, {"pruned_rows": 0}), (1, {"proposed_rows": 3}),
                           (3, {"screen_d2h_bytes": 0}), (3, {"mode": "full"}),
-                          (3, {"pruned_rows": 2}), (1, {"leaf_hit": 0})]:
+                          (3, {"pruned_rows": 2}), (1, {"leaf_hit": 1})]:
             broken = [event.copy() for event in rows]
             broken[i].update(change)
             with self.assertRaises(ValueError):

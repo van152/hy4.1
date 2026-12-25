@@ -84,7 +84,7 @@ def analyze(serial, spec, rounds, prompt_len, cap):
         proposed = counter(r.get("proposed_rows", budget - (slot != -1)))
         cut = counter(r.get("pruned_rows", 0))
         if (
-            type(slot) is not int or type(sibling) is not int or hit not in (0, 1)
+            type(slot) is not int or type(sibling) is not int or type(hit) is not int or hit not in (0, 1)
             or beam not in (1, 2, 4)
             or not 1 <= width <= budget <= min(8, cap - progress - 1)
             or proposed != budget - (slot != -1)
@@ -124,7 +124,9 @@ def analyze(serial, spec, rounds, prompt_len, cap):
         while accepted < primary and submitted[accepted] == target[accepted]:
             accepted += 1
         if slot != -1:
-            if submitted[slot] == sibling or hit != (accepted == slot and target[slot] == sibling):
+            # The bonus after the last surviving proposal is not a fork.
+            reachable = slot < primary and accepted == slot
+            if submitted[slot] == sibling or hit != (reachable and target[slot] == sibling):
                 raise ValueError("inconsistent sibling verification")
             accepted += hit
         c = accepted + 1

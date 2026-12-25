@@ -47,6 +47,10 @@ cpu-check: build/test-loader build/test-morph check-engram
 	./build/test-loader ../../tracks/hotset/profiles.bin
 	./build/test-morph ../../tracks/hotset/profiles.bin
 
+build/test-affinity: cpu_affinity.test.cc cpu_affinity.hpp
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) -fopenmp $< -o $@
+
 build/test-loader: tier_loader.test.cc
 build/test-morph: morph.test.cc
 build/test-loader build/test-morph: loader_mock.hpp mixedbit_cache.hpp tier_loader.cpp tier_loader.hpp expert_plan.hpp expert_morph.hpp ../geometry.hpp

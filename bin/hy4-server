@@ -31,6 +31,9 @@ HELP
 done
 validate_profile
 (( ! ${#morph[@]} || ${#profile_args[@]} )) || usage_error 'morph requires a profile'
+if (( ${#morph[@]} )) && [[ ${HY4_COLD_FORMAT:-w4} != w4 ]]; then
+    usage_error 'morph requires w4 cold experts'
+fi
 if [[ -n ${HY4_PROFILE_FILE:-} && $HY4_PROFILE_FILE != /* ]]; then
     export HY4_PROFILE_FILE="$PWD/$HY4_PROFILE_FILE"
 fi

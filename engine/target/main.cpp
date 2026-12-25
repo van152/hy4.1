@@ -187,6 +187,20 @@ void report(const Generation& g, const string& mode) {
              << R"(,"waits":)" << r.stats.waits << R"(,"sync_us":)" << r.stats.wait_us
              << R"(,"aio_us":)" << r.stats.aio_wait_us << R"(,"target":)";
         Measurement::print(r.predictions);
+        static const std::array<string,2> pci{gpu_info(0).pci,gpu_info(1).pci};
+        cout << R"(,"appends":[)";
+        for (const auto& a : r.appends) {
+            if (&a != &r.appends.front()) cout << ',';
+            cout << R"({"append_id":)" << a.id << R"(,"role":")" << (a.sibling ? "sibling" : "main")
+                 << R"(","target_tail_bdf":")" << pci.at(a.device) << R"(","pos":)" << a.position
+                 << R"(,"rows":)" << a.ids.size() << R"(,"epoch":)" << a.epoch
+                 << R"(,"status":"ok","ids":)";
+            Measurement::print(a.ids);
+            cout << R"(,"argmax":)";
+            Measurement::print(a.argmax);
+            cout << '}';
+        }
+        cout << ']';
         if (r.audited) {
             cout << R"(,"pre_norm":)";
             Measurement::print(vector<int>(std::begin(r.pre_norm.ids),std::end(r.pre_norm.ids)));
@@ -387,6 +401,7 @@ int main(int argc, char** argv) try {
         Options opt;
         opt.cascade = screening;
         opt.leaf_swap = leaf;
+        opt.trace_appends = true;
         opt.adaptive = mode != "check8";
         opt.audit = mode == "audit";
         if (const char* input = std::getenv("HY4_PRE_NORM")) opt.pre_norm = string(input) == "1";

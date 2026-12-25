@@ -306,7 +306,7 @@ void budgets(const Catalog& cat, const char* bank) {
     std::cout << "budget PASS ceiling=" << 57*GiB << " charge=" << p.host_charge << '\n';
 }
 
-void mixed_budgets() {
+void mixed_budgets(const char* bank) {
     mock::clean();
     const bool audited = std::getenv("HY4_TEST_TENSORS");
     Catalog service(audited ? "audited" : "serve");
@@ -343,6 +343,24 @@ void mixed_budgets() {
               p.gpu_bytes[0]+p.gpu_bytes[1]==fixed+(moe_layers*experts-count)*expert_bytes &&
               p.host_charge<host_ceiling && p.host_charge>payload+b.host_reserve+b.extra_host_bytes &&
               !mock::allocated,"mixedbit service admission");
+        if (bank && !extra_vit && format!=KVFormat::fp32) {
+            // Keep the original L24 envelope above and also exercise L28's
+            // partial stripes and named static placement on the same catalog.
+            auto live = b;
+            live.partial_stripes = true;
+            auto stripe = plan_placement(service,live);
+            live.expert_order.clear();
+            live.expert_profile = "code";
+            live.profile_file = bank;
+            live.ring_slots = target::target_ring(live);
+            auto code = plan_placement(service,live);
+            check(live.ring_slots==7 && code.expert_profile=="code" &&
+                  code.gpu_slots==stripe.gpu_slots && code.gpu_bytes==stripe.gpu_bytes &&
+                  code.host_arena==stripe.host_arena && code.host_charge<=host_ceiling &&
+                  !mock::allocated,"mixedbit static code profile");
+            std::cout << "HYCB static code PASS " << (split ? "B25 " : "A0 ") << n
+                      << ' ' << target::name(format) << '\n';
+        }
         b.host_limit = p.host_charge;
         check(plan_placement(service,b).host_charge==b.host_limit,"exact mixedbit charge");
         --b.host_limit;
@@ -672,7 +690,7 @@ int main(int argc, char** argv) try {
     using namespace hy4;
     Catalog cat("fixture");
     budgets(cat,argc == 2 ? argv[1] : nullptr);
-    mixed_budgets();
+    mixed_budgets(argc == 2 ? argv[1] : nullptr);
     slices(cat);
     auto b = setup();
     b.async_load = Budget{}.async_load;

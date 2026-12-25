@@ -1,56 +1,45 @@
-# Hy4 晨间 Quickstart（Wave 15，待现场签收）
+# Hy4 晨间 Quickstart · L28 Grand Unification v3
 
-**不要运行旧的一键恢复，也不要启用 unit。** [Wave 15 审计](research/R1-wave15-verdict-and-final-audit.md) 已实证旧 checker 漏掉实际 K8、活 leaf 和逐卡物理越界。已合 L19/L20 的 main 仍仅有未包装的单序列 Chat/Messages＋CPU inline Vision；两个 **v3 CLI 合约**均未在主线实现。下列现场命令仅供签收使用，不整页粘贴、不以 07:50 替代门槛。
+**离线候选，不是生产放行。** 仅使用 `exp/L28-final-unification-v3`：基线 `531c295` 加 L24 `4542b21`、L25 `12034ff`。见 [L28 证据](../control/ledger/L28-final-unification-v3.json) 与 [交接](../HANDOFF.md)。不重启、不部署、不更新 main。00:49 失联原因未定；不要假定 oak-ubuntu 与 oak-direct 为同一现场。07:50 到计划 08:00 关机不足 900 秒，不得开窗或压缩流程。
 
-**1｜先证排空，再从授权控制台复机。** 准备同一 OID 的已原生链接工件、模型/金标、boot/RAS 采集和 scope 守卫。复机操作针对 `oak-ubuntu`；恢复 PS 指向 `oak-direct`；不假定它们同 boot、两 BDF、挂载、锁或发布目的地。停止 admission，证明旧进程树、设备/AIO 与锁已归还且保留日志，获管理员批准后才 `sudo systemctl reboot`。回到授权控制台固定单调 T0；以下为 G 窗，`$LOG` 为已准备的证据目录。
-
-~~~bash
-hostnamectl --static; cat /proc/sys/kernel/random/boot_id
-sudo journalctl --list-boots --no-pager
-sudo journalctl -k -b -1 --no-pager >"$LOG/kernel-prev.txt" &&
-sudo journalctl -k -b 0 --no-pager >"$LOG/kernel-this.txt" &&
-test -s "$LOG/kernel-prev.txt" && test -s "$LOG/kernel-this.txt"
-grep -Ein 'mce|machine check|hardware error|edac|ras:|aer:|amdgpu.*(reset|ras|fault|error)' "$LOG/kernel-prev.txt" "$LOG/kernel-this.txt"
-~~~
-
-审核前/本 boot 的 MCE APIC/Bank/STATUS、RAS delta 和温度。无 grep 命中不等于 PASS；G 先签 HIP↔distinct BDF、逐卡预算、有效 9 核/全 TID、整树 ≤57 GiB、swap=0、挂载和锁；后续各用例 READY 再读回每卡实余量 ≥768 MiB（或 manifest 更严下限）。缺日志/控制器、故障或未证排空都不进 GPU 窗。
-
-**2｜Windows 工作站：一键命令是合约，当前 BLOCKED。** `$V3_SHA` 是已审核的完整候选 OID，`$V3_MANIFEST` 绑定二进制/模型/金标、现场证据与目的地。主线 `recover_and_verify.ps1` 仍只认 L20 exp（先 push 再 build/smoke），`-PlanOnly` 不是安全认证。**不要对它执行拟议参数：**
+**1｜本地准备：仅离线。** 仓库根目录运行：
 
 ~~~powershell
-pwsh -NoProfile -File .\control\recover_and_verify.ps1 -Mode VerifyAndPromoteMain -ExpectedOid $V3_SHA -Manifest $V3_MANIFEST
+python -B bench/offline_gate.py --no-write
+pwsh -NoProfile -File control/recover_and_verify.ps1 -PlanOnly
 ~~~
 
-沿用同一 T0：**G 0–120 / A 120–230 / B 230–330 / C 330–455 / D 455–580 / E 580–695 / F 695–840 / H 840–900**（秒）。只用预建工件，不 build/fetch/push、不借窗或重入 GPU 锁，H 只排空；未证锁/设备/全树归还则锁存。全部必选项与 H、窗外原生和生命周期签收后，另获批准才窗外精确 OID fast-forward main 并读回。见 [总手册 §4](research/R1-master-synthesis.md#4-授权现场900-秒恢复与验证)。
+第一条检查退出码、JSON 的 `status` 和每个 `checks`。保留 `--no-write`，否则会替换已提交的综合 ledger。第二条仅检查分支、origin、干净工作树和计划，不接触现场。需 Python ≥3.11、engine/server/requirements.txt、NumPy、Pillow、CPU torch、safetensors、openai、anthropic、pwsh ≥7.2、Bash（Windows 可指定 `HY4_TEST_BASH`）、AVX2/FMA、C++17 驱动（`CXX`，含 Zig）。32 项门禁涵盖 13 个原生测试、两库、13 组 Python、PowerShell、CPU canary、路由与内存预算。双架构 LLVM IR 另验，不等于 ROCm 最终链接。
 
-**3｜入站服务：包装/命名 profile 仍 BLOCKED。** 下列仍是 **v3 合约**，不是 L23 活树 30 s smoke 或 24×7 入口。
+- 全夹具复跑：`HY4_MODEL` 与 `HY4_TEST_MODEL` 指向锁定的 tokenizer/模板目录，`HY4_VIT` 指向 ViT 权重；`HY4_TEST_TENSORS`、`HY4_TEST_ORDER`、`HY4_TEST_EXPERTS` 分别指向审计 TSV、k1.order 及 L4 ID 1/510 的两对 W4+HYCB 二进制。未提供时明确区分外部跳过和合成数据；真机 HIP 不在本门禁内。非 Oak Linux 默认仅编译 affinity/loader，现场已核实拓扑才可设 `HY4_TEST_OAK=1`。不能用跳过的原生项签收。
+- 默认 A0/W4、B1、host greedy，overlap/cascade/leaf swap 关闭。仅显式 `HY4_COLD_FORMAT=mixedbit` + `HY4_COLD_CACHE` + CPU 冷路径使用有损固定 HYCB。GPU 仍用原始 INT4；静态 `--profile code` 可用，热切只支持 W4。A0/B25 × 4K/32K/128K × BF16/Q8_0 的 12/12 是预算准入，不是实测 RSS、长文生成或质量认证。
+- 现场授权者须在 T0 **之前**将同 OID 预建工件、模型、L0 金标和 Python 环境置于 `/mnt/z/aiproject/hy4-infra/wt/L28-final-unification-v3` 或脚本指定的固定外部路径。以 `control.recovery_guard.artifacts(stages)` 为准：k1.order、safe、target、test-affinity（OpenMP）、test-loader、test_kv、test_decode 和 measure；L19 另需 libhy4_vit.so，L21 另需 target 旁的 profiles.bin，L24 另需同模型的 `engine/core/build/cold.hycb`（49,956,257,792 B；G/H 全文件 SHA 计入预算）。现场不补建、不重置 T0。
+- 停止接单，核实旧 owner、进程、AIO、两卡和锁均已归还。须人工审核前一 boot 的 MCE/APIC/Bank/STATUS，重验 SMT/L3；隔离 9/11 与 21/23，首轮仅 `0-8,12-20`。核实 systemd 有效约束及更严祖先限制：MemoryHigh 56 GiB、Max 57 GiB、swap 关闭。每卡锁前与锁内均需 <3072 MiB、≤30% busy；READY 每卡 ≥768 MiB，主机可用 ≥2 GiB。缺证据即停。
 
-~~~bash
-"$HY4_SERVER" --manifest "$SITE_MANIFEST" --model "$MODEL" --target "$TARGET" --port 8080 --capacity 4096 --profile code
+**2｜Windows 工作站：一次受控验证。** `$OID` 是已审的 40 位小写提交 ID，`$SITE` 为站点签收的 UTF-8 JSON 路径（不要放入受跟踪源码）。本地门禁先跑且不改 ledger；核准控制台回到现场时固定 T0，在脚本读清单前就绪。门禁可能比 G 更长：建议预先以尚不存在的清单路径加 `-SiteWaitSeconds 600` 启动；本地通过后最多等 600 秒，此时再由现场原子放入已签收清单。若 T0 已确定，等待也计入原有 900 秒，不得重设。脚本不自动生成、续签或信任新 T0。
+
+~~~powershell
+pwsh -NoProfile -File control/recover_and_verify.ps1 -ExpectedOid $OID -Manifest $SITE
 ~~~
 
-当前只检查 `python -B -m engine.server --help` 与 `python -B -m bench --help`；已有 `--capacity`、无 `--profile`、无主线 `bin/hy4-server`。签收后由同一受监督 loopback owner 验 `/v1/models`、Chat 与 Messages JSON/SSE、inline PNG/JPEG→首 token、完整终态/usage；工具先验 native done＋全批 schema，不实际执行工具。不加 C2、不热切、不对公网监听；CPU 图像通路不因 L19 入库变成 HIP。
+清单是受信任的操作员输入，不是脚本签发的凭证。只接受以下字段（最多 8192 字节）：
 
-**4｜优先级与 A/B（出窗，逐病例签收）。** 按 [R2 Wave 15](research/R2-wave15-memory-envelope.md)：9 核 A0 W4/FP32 短 non-spec → 修后 DFly → 同槽静态 global/code → 短 B25 full logits/cascade off → 4K 单 owner 服务。长窗、C2、热切、HYCB 各自签。L20 空卡 A0/4K FP32 HTTP 账面仅余 **8.33 MiB**；换成 R2 的历史逐卡余量，4K A0 W4＋常驻 DFly HTTP 各 KV 格均不过、B25 4K 仅 CLI 账面过。未签 4K 服务就停在 CLI。R2 的 **70.06%** 是 coding 留出 1,066/4,141 槽对照，不是本机命中或 tok/s；该 5,207 槽强塞 R2 的 4K FP32＋DFly 包络超帽 **1,184,373,696 B**。先用本 boot 真实逐卡槽、固定精度和输入重算，禁止照抄历史槽或偷换压缩。
+- `oid`、`boot_id`（现场 /proc/sys/kernel/random/boot_id）、`t0`（现场 CLOCK_BOOTTIME 的正整数秒，不是 UTC 或 Windows 时间）、`temp_limit_mc`（站点温度上限，毫摄氏度）。
+- `previous_sha256`：`LANG=C.UTF-8 journalctl -k -b -1 --no-pager -o short-monotonic` 审核过的原始输出摘要；`lock_file`：已存在的共享锁文件绝对路径；`lock_sha256`：审核过的 gpu_lock.py 摘要。锁内须在 /proc/locks 看到该 inode 的 WRITE owner 且为锁脚本祖先进程。协议不符拒跑。
+- `artifacts`：相对仓库路径到小写 SHA-256 的完整映射；`stages`：默认 `[]`，按下表顺序列出启用的 ID，并在命令行加同样开关。不能把未合并后端、仅设环境变量或模拟输出算 PASS。
 
-服务停止且已证排空后，在获批 scope 内使用 [总手册 §4](research/R1-master-synthesis.md#4-授权现场900-秒恢复与验证) 的**单锁** `r1_locked`（外层绝对截止、READY/H 守卫另有，不嵌套 `run.sh` 或包装）。`SAFE`、`TARGET` 是同一候选预建件，`CODE_IDS` 是共同的短 prompt ID 数组；`A0_SLOTS`、`B25_SLOTS` 已按本 boot 分别签收，格式 `G0,VII`。从 repo 根取已提交的 ASCII 工件：
+| ID | 开关 | 必须实测 |
+|---|---|---|
+| L18 | `-DeviceGreedy` | 同头 check、device K8 64 B，逐 ID 对齐 host |
+| L19 | `-WmmaEngram` | 四站点 Engram 页/提交/轮数与 64×96 fp16x2 WMMA 对 CPU |
+| L21 | `-CodeProfile` | 冷启 `--profile code`、epoch 与输出一致性 |
+| L22 | `-PrefixC2` | 两会话冷/热页复用、成对 tick、C=1 对照和 ACK |
+| L24 | `-MixedBit` | `HY4_COLD_FORMAT=mixedbit`、压缩字节及实际混位工作；不签 PPL |
 
-~~~bash
-GLOBAL_ORDER="$(pwd -P)/tracks/hotset/profiles/global.order"
-CODE_ORDER="$(pwd -P)/tracks/hotset/profiles/code.order"
-hy4_ab() {
-  r1_locked env -u HY4_EXPERT_MAP -u HY4_RANKS -u HY4_EXPERT_PROFILE -u HOT \
-    HY4_SAFE_CORES=9 HY4_TOPOLOGY="$2" HY4_BASE_SLOTS="$3" HY4_EXPERT_ORDER="$5" \
-    HY4_REINVEST=0 HY4_KV=fp32 HY4_COLD=cpu HY4_CHUNK=0 HY4_GRAPH=0 HY4_PRE_NORM=0 \
-    HY4_VRAM_CASCADE=0 HY4_LC_BEAM="$4" HY4_LC_LEAF_SWAP=0 \
-    "$SAFE" "$TARGET" "$MODEL" check8 17 "${CODE_IDS[@]}" >"$LOG/$1.jsonl"
-}
-hy4_ab A0-global-B1  A0  "$A0_SLOTS"  1 "$GLOBAL_ORDER"
-hy4_ab B25-global-B1 B25 "$B25_SLOTS" 1 "$GLOBAL_ORDER"
-hy4_ab A0-global-B2  A0  "$A0_SLOTS"  2 "$GLOBAL_ORDER"
-hy4_ab A0-global-B4  A0  "$A0_SLOTS"  4 "$GLOBAL_ORDER"
-hy4_ab A0-code-B1    A0  "$A0_SLOTS"  1 "$CODE_ORDER"
-env HY4_SAFE_CORES=9 "$SAFE" "$MIXED_TEST" --bench >"$LOG/w4-vs-hycb.csv"
-~~~
+判定链：PowerShell → `recover_oak.sh start` → `control.recovery_guard suite` → `Suite.target` → `verify_recovery.check`。必须预置新版 target：逐轮 `appends` 记录实际主包和可选 sibling 的输入、独立 argmax、尾卡 BDF、位置和 epoch；旧版只有合并 `width` 的日志拒签。每个 `check8` 都须有一次完整 DFly 主包 8 行；7+1 只能作叶命中证据。E 窗 swap 另须一次可达命中和一次同 slot 主路首错、非 EOS、未中 sibling 的有效 miss；可分轮，不得借别的 case 或现场放宽。
 
-每项独立启动，H 查完才开始下一项。在签收支持的候选上另固定 `HY4_GREEDY=host HY4_OVERLAP=0`；不是 stock main 的功能开关。实际槽不同则标为「拓扑＋布局」，global/code 必须**冷启换表、同逐卡槽**；`HY4_EXPERT_ORDER` 不是 L21 `profiles.bin`。用共同串行/金标、唯一主 append 的实际 V、commit tok/s、冷 bytes 和峰值判定。末条是预建 L18 `HY4_PAIRED` 的 W4 vs W2/3/4 **CPU 合成**微基准，仅在独立批准 9 核 scope 跑；整模混位仍 BLOCKED，`HY4_COLD=cpu` 不设置位宽。
+绝对窗（秒）：**G 0–120 / A 120–230 / B 230–330 / C 330–455 / D 455–580 / E 580–695 / F 695–840 / H 840–900**。无 build/fetch/push、借窗或重入锁。每次入锁前至少留 40 秒，等锁至多 5 秒，锁内至多 30 秒；F 只开临时 loopback。失败直接做紧急 H，保留 `build/recovery/<run-id>/` 下的清单、原生输出、锁、RAS、窗口和排空证据。遇到 `build/recovery/NEEDS-REVIEW`，**不得自动重试或删除锁**；由管理员查清进程树、AIO、两卡、温度/内核日志、RAM 及锁归还后人工处理。成功也等 T0+900 才给回执。默认不发布；仅另有批准才加 `-Publish`，验证完全成功后仅可非强推该实验 ref 并读回 OID。
+
+**3｜接口与独立实验。** F 窗只开临时 loopback。OpenAI Chat 与 Anthropic Messages 均需核对 JSON/SSE、工具批次、终态、usage 和 inline 图像；不得外露监听或执行工具。L22 是额外的实验协议，不给单序列版本签 C=2。已实现的 `bin/hy4-engine`、`bin/hy4-server` 仅供另行授权的 30 秒守锁 smoke（含加载），不在恢复锁内调用。查看参数用 `--help`；没有 `--manifest` 服务入口或 `-Mode VerifyAndPromoteMain`。保持 unit 禁用。
+
+窗外 A/B 从 `python -B -m bench.ab_runner presets` 和 `python -B -m bench.ab_runner plan config.json` 开始。ABBA/BAAB 需要独立授权的适配器、同一 boot/OID、冻结用例和实发槽位、完整排空与质量审查；不把模拟结果当成加速。A70R 1.70× 是独立自适应打包实验，**不能**用作固定 1.534× HYCB 侧车。

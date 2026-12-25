@@ -1,8 +1,21 @@
-# HANDOFF — Hy4.1-flash-INT4 overnight audit
+# HANDOFF — Hy4.1-flash-INT4 · L28 Grand Unification v3
 
-**26 Dec 2026, China Standard Time · 07:50 handoff · 08:00 planned dual-machine shutdown.** **NO GO** for unified v3 promotion, unattended service and live long-context/C=2 enablement. Preserve the last tested source, evidence and release latch; do not start or compress a 900 s matrix between 07:50 and 08:00. This audit did not contact either machine or run any GPU, reboot, recovery, push, deployment or shutdown command.
+**26 Dec 2026 CST · one offline candidate, no production or main promotion.** Use
+`exp/L28-final-unification-v3` (local baseline `531c295`, L24 `4542b21`, L25 `12034ff`).
+[Unified evidence](control/ledger/L28-final-unification-v3.json) · [Scoreboard](SCOREBOARD.md) ·
+[Morning runbook](docs/MORNING-QUICKSTART.md) · [Known pitfalls](GRAVEYARD.md).
+No new hardware speed or peak claims. Do not squeeze a 900 s run between
+the 07:50 handoff and planned 08:00 shutdown. Do not enable the service.
 
-**Baseline:** local `main@65ea833` for the CPU checks below (L19/L20 merged); the site is RX 9070 XT 16 GiB + Radeon VII 16 GiB, Ryzen 3900X/60 GiB DDR4 and NVMe. See [SCOREBOARD](SCOREBOARD.md), [GRAVEYARD](GRAVEYARD.md), [morning card](docs/MORNING-QUICKSTART.md), [R1 synthesis](docs/research/R1-master-synthesis.md), [R2 synthesis](docs/research/R2-master-synthesis.md) and [Wave 15 fail-closed specifications](docs/research/R1-wave15-verdict-and-final-audit.md). Use the current morning card for run commands, not older synthesis examples.
+- Lossless W4 remains the default. Static `--profile code` works with either format;
+  in-place changes require W4. Fixed HYCB is opt-in, lossy and CPU-cold only.
+  The GPU path retains original INT4. A70R is a different experiment, not this cache.
+- Recovery requires a single main DFly K8 append, not 7+1. Leaf swap needs a reachable
+  hit **and** an eligible miss. Old logs without per-call inputs, argmax, position,
+  lease epoch, tail BDF, head bytes or complete memory evidence cannot pass.
+- **Next decision:** authorized console/RAS review, then a pre-staged native ROCm 10.2
+  bundle on the same verified OID. Offline tests and cross-IR cannot sign site health,
+  real two-card operation, 128K quality, throughput, RAM or VRAM peaks.
 
 ## Real `oak-direct` Hardware Results [L0–L8]
 
@@ -27,15 +40,11 @@ Historical pre-outage measurements only. L0 ran on the site's CPU; L5/L8 hit rat
 1. **Authorized console only.** Stop admission and preserve logs, owner/lock state and artifacts. Reboot `oak-ubuntu` only with approval and the old owner known safe to stop. The recovery scripts target `oak-direct`; establish whether those names resolve to the same site by boot ID, device BDFs, NVMe/model mounts, shared GPU lock and destination repo. Do not assume equivalence.
 2. **Read RAS before running compute.** Use `journalctl --list-boots`, `journalctl -k -b -1` and `journalctl -k -b 0`. Save timestamps, CPU/APIC and Bank/STATUS/IPID/ADDR/SYND where available; check EDAC, AER, NVMe, GPU resets and temperatures. Missing prior logs, unexplained hard errors or new failures are stop conditions, not clean results.
 3. **Isolate, then verify, not just pin.** Historical SMT partners of 9/11 are **21/23**. Revalidate the boot's CPU/core/APIC/SMT/L3 map, then start with the 9-physical-core mask `0-8,12-20` (also leaves out 10/22); run deterministic AVX2 canaries on approved cores. Verify effective cpuset for all TIDs, whole-tree memory ≤**57 GiB** with swap off and stricter ancestors honored, and approved per-card READY headroom ≥**768 MiB**. A 10-core test requires separate approval; any recurrence on nine cores stops bring-up.
-4. **This command is an experiment smoke, not a release gate.** From an explicitly approved, clean **matching experiment worktree**, with the site and outbound action signed off, the historical command shape is:
-   ~~~powershell
-   pwsh -NoProfile -File .\control\recover_and_verify.ps1 -Cores 9
-   ~~~
-   Do **not** run it from `main`: its copy only accepts `exp/L20-grand-unification-v2`. The L23 variant is bound to its own exp ref. Both do CPU preflight, then **push the exp ref before the target build/smoke**. `-PlanOnly` is not health clearance; `-ReviewedPreviousBoot` is not proof. Do not run a real invocation under this handoff without the separate approval and the fail-closed gate. The current `-Mode VerifyAndPromoteMain` and packaged `--profile code` in the morning card are contracts, not available release commands.
+4. **Prepare, do not publish first.** On the clean L28 branch use `python -B bench/offline_gate.py --no-write` and `pwsh -NoProfile -File control/recover_and_verify.ps1 -PlanOnly`. Neither grants site clearance. The [morning card](docs/MORNING-QUICKSTART.md) describes the separately authorized manifest, exact artifact set, immutable T0 and recovery command. No build, fetch, reboot, retries or promotion during recovery.
 
-## Offline-Verified Engineering [L9–L25]
+## Source inventory and limits [L9–L28]
 
-“Main” means source is in the local Git ancestry, not approved on oak. Offline evidence varies (CPU/mock/wire, cross-host objects, dual-arch LLVM IR); none of it replaces a native ROCm link or a live combined run. Main has L0–L13, L15–L17 and L19–L20 integrated; L23–L25 having their starting commits in main does not merge their work.
+The early rows describe historical results, not reruns on the candidate. “main” below identifies inherited work. L28 combines the L23/L26/L27 baseline with L24 and L25 on the **experiment** branch only.
 
 | Lane | Inventory and acceptance ceiling |
 |---|---|
@@ -48,20 +57,19 @@ Historical pre-outage measurements only. L0 ran on the site's CPU; L5/L8 hit rat
 | [L15](control/ledger/L15-lc-beam-and-audit-fixes.json) · main via L20 | B1/B2/B4 LC beam/equal-budget leaf swap, ordered Top-5 and non-finite negatives. A switch saying swap=1 is not coverage. |
 | [L16](control/ledger/L16-anthropic-vision-handoff.json) · main via L20 | Anthropic Messages + OpenAI JSON/SSE, whole-batch tool fencing and inline PNG/JPEG CPU tower via private FP32 pipe. Real-model/SDK acceptance still open; no multi-tenant exposure. |
 | [L17](control/ledger/L17-vram-cascade-and-b25.json) · main | B25 layer ownership plus prior-to-exact 4 B cascade mask. Mock/cross-IR; not measured dual-card DMA savings or an exact head packet. |
-| L18 · branch `7225fe4`, in L23 queue | 8 B/row exact greedy (**64 B** for one K8 head), intra-layer overlap, low-`m` CPU improvements. CPU/mixed-fixture checks + 111 kernels/arch IR, not a live device or bandwidth result. |
+| L18 · via L23 | 8 B/row exact greedy (**64 B** for one K8 head), intra-layer overlap, low-`m` CPU improvements. CPU/mixed-fixture checks + 111 kernels/arch IR, not a live device or bandwidth result. |
 | [L19](control/ledger/L19-vit-wmma-and-engram-prefetch.json) · main | RDNA4 WMMA HIP ViT candidate and coalesced 512-row Engram AIO integration; offline parity/IR. The merged HTTP backend still uses the CPU tower. |
 | [L20](control/ledger/L20-grand-unification-v2.json) · main | A0/B25 guarded loaders, 57 GiB plan, L15–L17 protocols and legacy L20 smoke; 68 Python cases and 125 kernels/arch IR. Empty-card A0 4K FP32 HTTP plan had **8,738,592 B (8.33 MiB)** slack; not usable site reserve. |
-| L21 · branch `ac8c22a` | Static domain bank and idle profile morph (CPU/mock/IR). Main has eight independent ASCII orders via `HY4_EXPERT_ORDER`; compare global/code at equal **actual per-card slots**, cold boot between runs. Dynamic `--profile`, admin morph and epoch/rebind/rollback not signed. |
-| L22 · branch `0f31529` | GPU radix prefix, v2 slots and real two-context pairing logic, with CPU fixtures. **Do not replace main's v1**: mock bad `done` can follow a success/tool frame and repeated cancellation can recycle a slot early. Text C1/prefix and opt-in C2 need separate signatures; do not reuse inline-image prefixes. |
-| L23 · committed `caa7fc2` | `836b69c` merged L18 into the v2 base; branch clean, not on main. Exact/full-logit finite guard, overlap, partial-stripe planner and guarded README/CLIs; ledger reports 155 kernels/arch IR and mock/loopback results. Disabled unit and 30 s smoke only. The committed checker is the same tested blob and is **not** fail-closed. |
-| L24 · active work at `7f7eae8` | 15 modified + 3 new files, no implementation commit or run ledger at the cut. Opt-in `HY4_COLD_FORMAT=mixedbit` sidecar feeds one owner-local HYCB cold arena (GPU hot W4 unchanged); **3,649,536 → 2,379,008 B/panel**. Tests are code, not recorded passes; `cold_bytes` still counts W4-equivalent bytes. [R2 64/64](docs/research/R2-wave15-memory-envelope.md) is conditional packing, not live 128K or W4 quality equivalence. |
-| L25 · active work at `bfc56c1` | [Task](control/briefs/L25-recovery-hardening-and-gate.md); seven worktree paths for strict JSON/telemetry, 900 s supervisor, smoke cases and `bench/offline_gate.py`. Eleven selected CPU tests pass, but the 7+1/zero-eligible-miss counterexample still passes. The unchanged PS launcher is L20-bound and calls `collect/suite`; new shell expects `start`. No end-to-end or promotion entry. |
+| L21/L26 · inherited | Seven static L5 profiles, idle W4 morph, rebind and rollback. A0 1,265/4,339 slots: 112,306/156,128 held-out code hits (71.93%), not a live speedup. |
+| L22 · separate protocol | Not a C=2 release. Do not infer C=2 support from the optional recovery probe; retain single-sequence HTTP and native completion fencing. |
+| L23 · inherited | 8-byte greedy keys, 64 B K8 head return, full-row finite checks, 41-layer overlap, partial stripes and guarded CLI wrappers. HTTP remains trusted loopback only. |
+| [L24](control/ledger/L24-cold-mixedbit-e2e.json) · merged | `HY4_COLD_FORMAT=mixedbit` + `HY4_COLD_CACHE` loads one no-shadow HYCB cold arena. Panel bytes 3,649,536 → 2,379,008 (1.534×). The 12 audited BF16/Q8_0 plans at 4K/32K/128K on A0/B25 save **18.19–19.38 GiB of payload**; minimum planning slack 15.78 GiB. Not RSS. |
+| [L25](control/ledger/L25-recovery-hardening-and-gate.json) · merged | PowerShell → shell start → bounded supervisor → strict checker. No automatic publication. Ordered Top-5, physical headroom, append evidence, exit status, drain and latch are mandatory. |
+| L27 · inherited | Paired ABBA/BAAB runner and independent A70R adaptive packer. Offline tests only. |
+| [L28](control/ledger/L28-final-unification-v3.json) · candidate | Unified gate covers 13 C++ executables, two shared libraries, 13 Python suites, PowerShell and planning checks. Separate IR build: 155 kernel definitions / 153 distinct symbols per architecture, matching by TU. No final device link. |
 
 ## Release gates for the next owner
 
-L23 and L24 share `engine/core/tier_loader.{cpp,hpp,test.cc}`, `engine/kernels/cold_mixedbit.cpp` and target `Makefile/main.cpp/routing.cpp/run.sh`; L25 must reconcile the shared shell/verifier/tests with L23 and wire the actual PS caller; do not overwrite the newer tree with the old lane. These are integration seams, not a clean merge claim.
-
-- **Keep the baseline.** Start with A0/W4/B1, leaf/cascade off, host greedy and overlap off (flags only on builds supporting them). Prove per-card/BDF identity, real charge/peak, effective total host limit, 9-core scope, AIO/HIP drain and precision on one immutable candidate. L23 then signs exact host→check→device before overlap/packaging. Preserve **520** persistent SWA rows (bulk **512+chunk** is staging), DSA carry, raw Engram last-two, post-norm taps and rollback.
-- **Verifier and protocol before promotion.** Enforce strict bound telemetry, same run/boot/binary/model/gold and actual successful process exit. Prove a single main K8 append (not 7+1 or summed rows), reachable leaf hit and eligible miss, whole ordered Top-5/finite checks, RAM and each card's physical peak. Preserve Chat and Messages tool batches only after natural EOS, validated native `done` and whole schema/ID validation; prove inline image cold `done 0` with first language token. L24 additionally needs a real no-shadow cold arena and per-format quality/PPL/long-context tests; L22 needs independent C1/C2 and exact retirement.
+- **Keep the baseline.** Start with A0/W4/B1, leaf/cascade off, host greedy and overlap off (flags only on builds supporting them). Prove per-card/BDF identity, real charge/peak, effective total host limit, 9-core scope, AIO/HIP drain and precision on one immutable candidate. Verify host→check→device before enabling overlap. Preserve **520** persistent SWA rows (bulk **512+chunk** is staging), DSA carry, raw Engram last-two, post-norm taps and rollback.
+- **Verifier and protocol before promotion.** Enforce strict bound telemetry, same run/boot/binary/model/gold and actual successful process exit. Prove a single main K8 append (not 7+1 or summed rows), reachable leaf hit and eligible miss, whole ordered Top-5/finite checks, RAM and each card's physical peak. Preserve Chat and Messages tool batches only after natural EOS, validated native `done` and whole schema/ID validation; prove inline image cold `done 0` with first language token. L24 additionally needs full-model residency and per-format quality/PPL/long-context tests; L22 needs independent C1/C2 and exact retirement.
 - **Time and release:** use only prebuilt, same-OID artifacts; **G 0–120 / A 120–230 / B 230–330 / C 330–455 / D 455–580 / E 580–695 / F 695–840 / H 840–900 s** from one monotonic T0, no borrowing or nested locks. H proves native ACK, AIO/HIP and process-tree retirement, per-card idle and shared lock return even after failure/transport loss. If not proved, latch; no next owner. Real dual-arch ROCm 10.2 link/ISA, real weights and A0/B25/SDK/Vision, live telemetry and shutdown/reboot lifecycle remain required. Separate approval and exact fast-forward/readback outside the window; no unit enablement.
-- **This audit's CPU evidence:** `65ea833` passed **16 targeted tests** (7 decode, 2 loopback Messages/fence, 5 legacy recovery, 2 comparator); CLI help checked. Vision weights, native execution and site recovery were not exercised. L23's staged checker blob `e84ff241` still returned **0** for five independent bad fixtures (Vmax=3, no selected slot, dead ancestor, physical total+1 B, duplicate key); three positive controls passed. The L25 capture (normalized checker SHA‑256 prefix `1d5577a3`) also accepted **main widths [7,7], sibling rows [1,0] and 0 eligible misses** as K8/leaf coverage. Passing the old suite or the eleven new unit cases is not a release verdict.
