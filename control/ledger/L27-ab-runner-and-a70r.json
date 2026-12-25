@@ -1,0 +1,45 @@
+{
+  "base": "d514f1f26a85a6475b80b38e857cb0fb895608a3",
+  "branch": "exp/L27-ab-runner-and-a70r",
+  "lane": "L27-ab-runner-and-a70r",
+  "limitations": "oak-direct SSH timed out. No GPU, native HYCB library cross-check, actual checkpoint pack, 42-layer screen, speed, PPL or recall claim.",
+  "next": "Use an audited supervisor + reload adapter and held-out artifacts. Verify native HYCB_LIB, train on independent F32 captures, price actual owner, stamp W4 and screen fixed before adaptive.",
+  "packer": {
+    "columns": "layout, cold, unseen, A70R padded bytes, A70R ratio, A65 with W4 fallback ratio",
+    "entry": "python -m engine.kernels.a70r_pack {plan,pack,identity,screen}",
+    "format": "HYCB v1 aligned 256; GU paired + D rows; exact fixed-quota diagonal error minimum. Both A65 and A70R retain unseen original W4.",
+    "identity_bytes": 3655936,
+    "screen": "reject-only: 58+2 s, four CPU cores, 42L 604160 logits, 0 flips, 4-label mean delta NLL <= ln(1.01)",
+    "synthetic_A70R_E_panel_bytes": 2453248
+  },
+  "runner": {
+    "bootstrap": "100000 paired stratified + adjacent pair/whole cycle; seed 17000+gate; alpha=1/240",
+    "entry": "python -m bench.ab_runner {presets,plan,run,score}",
+    "gates": "02 profile, 03 topology, 04 greedy, 05 lc2, 06 lc4, 07 kv, 08 hycb",
+    "host_cap_bytes": 61203283968,
+    "synthetic_only": {
+      "commits_per_arm": "512 / 800",
+      "five_domain_blocks": 25,
+      "five_domain_kv_lower": 1.1970443349753694,
+      "independent_review_missing": "BLOCKED",
+      "linear_drift_null_ratio": 1,
+      "naive_aabb_ratio": 1.0784313725490198,
+      "single_blocks": 16
+    },
+    "unit": "x,x,y,y; 2 reciprocal pilots, 2+2 A/A sentinels, fresh reload per leg; no replacements"
+  },
+  "status": "Local CPU tests verified; live evidence BLOCKED. No production changes.",
+  "tests": {
+    "existing": "bench.test_suite + bench.test_wire with isolated CPU torch: 22 passed, 4 skipped (HY4_MODEL not set)",
+    "new": "python -B -m unittest bench.test_ab_runner engine.kernels.test_a70r_pack: 22 passed",
+    "ruff": "4 new Python files clean"
+  },
+  "l5_train_exposure_only": [
+    ["A0-L5-global", 15785, 115, 33870019328, 1.700853052, 1.641606732],
+    ["A0-L5-code", 15785, 115, 33828625664, 1.702934264, 1.643924974],
+    ["A0-4K-global", 15677, 115, 33639181568, 1.700807606, 1.641569463],
+    ["A0-4K-code", 15677, 115, 33602488064, 1.702664867, 1.643633746],
+    ["B25-128K-global", 16169, 115, 34676761856, 1.701697172, 1.642481312],
+    ["B25-128K-code", 16169, 115, 34652109056, 1.702907823, 1.64383771]
+  ]
+}
