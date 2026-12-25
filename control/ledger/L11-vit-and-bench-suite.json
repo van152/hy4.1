@@ -1,0 +1,160 @@
+{
+  "lane": "L11-vit-and-bench-suite",
+  "branch": "exp/L11-vit-and-bench-suite",
+  "code_commit": "4e8e0372a7e22ea559ac4ec95dc948535e2b336f",
+  "status": "Windows CPU verified against same-host L0. Oak hashes and end-to-end model/service acceptance not verified.",
+  "host": {
+    "affinity": [0,1,2,3,4,5,6,7,8,10,12,13,14,15],
+    "canary": "8 exact FP32 128x128 GEMMs vs int64; not hardware certification",
+    "exclude": [9,11,21,23],
+    "numpy": "2.5.5",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "python": "3.14.10",
+    "threads": 4,
+    "tokenizers": "0.23.3",
+    "torch": "2.16.0+cpu"
+  },
+  "checkpoint": {
+    "model": "tencent/Hy4.1-flash-INT4",
+    "revision": "511b3709fccd1889fbc2f5abb8b957fbdbaf1872",
+    "scope": "Pinned metadata + vit.* BF16 byte ranges from 14 shards. No full target weights on Windows.",
+    "vit_payload_bytes": 933258720,
+    "vit_tensors": 441
+  },
+  "vision": {
+    "fixture_64x96": {
+      "image_features_sha256": "36334517d704c280ef54c60cd2d82450bb83c83fba200666ec1aba14cc8e7c09",
+      "max_abs_by_stage": {
+        "vision_patches": 0,
+        "vision_embed": 0,
+        "V0.streams": 0,
+        "V26.streams": 0,
+        "image_features": 0
+      },
+      "shape": [8,3072],
+      "tower_s": 7.3854472
+    },
+    "panel_2048x2048": {
+      "block0_s": 90.6866,
+      "boundaries_unchanged": true,
+      "delta": -4095,
+      "diagnostic_peak_wset_bytes_including_clone": 911605760,
+      "embed_s": 4.0085,
+      "features": [4160,3072],
+      "full_27_layers": "TIMEOUT at 900 s, no final output",
+      "newline_rows": 64,
+      "patches": 16384,
+      "physical_slots": 4162,
+      "project_scatter_s": 13.1312,
+      "scope": "Separate run: normalized torch.linspace RGB, real block 0 only -> projector -> scatter. Not full inference.",
+      "unshipped_cpu_flash_block0": {
+        "max_abs_vs_tiled": 0.0000057220458984375,
+        "max_row_rel_l2": 4.1232962644244253e-7,
+        "seconds": 81.6795
+      }
+    },
+    "path": "CPU FP32; BF16 widened by operator, Q256/K1024 online softmax above 256 patches, 256-row MLP. No GPU runtime or expert eviction.",
+    "same_host_reference": "Unmodified oracle/extensions.py:vision on identical normalized RGB and weights; all 27 layers, including projector.",
+    "strict_oak_vit_on_windows": {
+      "expected_image_features_sha256": "b1780323ea5606568b7ffafedb7a377d8794f72e632b223f1579a09733c469dd",
+      "first_mismatch": "vision_embed",
+      "oracle_modified": false,
+      "state": "FAIL",
+      "vision_patches_match": true
+    },
+    "tiled_256x288": {
+      "V26_max_abs": 0.0036163330078125,
+      "feature_max_abs": 0.000007808208465576172,
+      "feature_max_row_rel_l2": 0.000007653573258397364,
+      "patches": 288,
+      "shape": [80,3072]
+    }
+  },
+  "bench": {
+    "accounting": "L7 ledger replay only; AL = sum(C)/all rounds incl. K1; C excludes first prefill token. Acceptance = sum(A)/submitted Q, not all generated slots. Commit bursts are not wire ITL.",
+    "decode": {
+      "caps": [96,128],
+      "cases": 12,
+      "cases_sha256": "4563c046edbba8088f3a4f1c6eccb669a638d583d21fc195a90d9f0c05b6b8b3",
+      "domains": [
+        "code",
+        "math",
+        "zh",
+        "en"
+      ],
+      "guard": "Both GPUs idle before and inside gpu_lock, 30s per target check; busy/timeout = BLOCKED. Guard tested with mocks only.",
+      "long_prompt_tokens_range": [1559,1804],
+      "prompt_tokens_range": [39,1804],
+      "seed": 41011
+    },
+    "l7_replay": {
+      "requests": 6,
+      "rounds": 48,
+      "Q": 88,
+      "A": 56,
+      "C": 104,
+      "V_exec": 136,
+      "AL": 2.1666666666666665,
+      "acceptance": 0.6363636363636364,
+      "verify_only_AL": 2.6470588235294117,
+      "target_only": 13,
+      "censored": 1,
+      "draft_slots": 245,
+      "cold_bytes": 113905668096,
+      "serial_cold_bytes": 114018803712
+    },
+    "needle": {
+      "answer_start_by_length": [
+        [401,2029,3669],
+        [3248,16362,29460],
+        [13095,65519,117932]
+      ],
+      "checks": "Rendered length, decode/re-encode, i32le digest, single ID mutation and absent control; context=131072 for a 131072-token prompt blocked (reserve 32).",
+      "depth_pct": [10,50,90],
+      "lengths": [4096,32768,131072],
+      "prompts": 36,
+      "total_ids": 2015232,
+      "variants": [
+        "cold",
+        "hit",
+        "changed",
+        "absent"
+      ]
+    },
+    "parity": "Strict SHA replay of two/smoke/a8/full/draft/vit; same-profile candidate max_abs <= 1e-2, row rel_L2 <= 2e-4, exact discrete sets and ordered top-5.",
+    "qa": {
+      "feature_rows": 28,
+      "feature_sha256": [
+        "5f3ce8afcc3974d445aa7139a520f4778a8ea45c09f2061fa1cfeb41b3fc3b39",
+        "308f65797e09f4394b14c60d074930e529de1628ae95f997afba09cac484d278"
+      ],
+      "newline_rows": 4,
+      "prompt_tokens": 66,
+      "scope": "RED/BLUE 128x192 image fixtures, identical prompt IDs but different features; no answer generation."
+    },
+    "wire": {
+      "raw": {
+        "bytes": 554,
+        "calls": 2
+      },
+      "tests": "One-byte UTF-8, multiple choices/calls, usage, schema, truncation, cancellation and three HTTP loopback requests; no external tool execution."
+    }
+  },
+  "tests": {
+    "cli": "Missing target/model => BLOCKED (2), drift => FAIL (1), replay => 6 PASS (0).",
+    "lint": "ruff check bench engine/vision",
+    "passed": 28,
+    "seconds": 317.817,
+    "skipped": 0
+  },
+  "reproduce": [
+    "Set HY4_MODEL to pinned metadata directory, HY4_VIT to checkpoint directory or standalone vit.safetensors; run from repository root.",
+    "python -m bench.affinity --check -- python -m unittest -v bench.test_suite bench.test_wire engine.vision.test_vision",
+    "python -m bench.affinity --check -- python -m engine.vision --fixture --model VIT --out vit.npz",
+    "python -m bench needle --export --model MODEL",
+    "python -m bench qa --model MODEL --vit VIT",
+    "python -m bench replay",
+    "python -m bench wire"
+  ],
+  "next": "Oak SSH timed out. On taskset -c 0-8,10, run the L0 environment and python -m bench parity GOLD_DIR, then compare vit.npz. Pending: full 2K run, live decode/AL, recall, QA, SSE and server telemetry."
+}

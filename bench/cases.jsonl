@@ -1,0 +1,12 @@
+{"id":"code.fix","prompt":"Fix this Python function for empty and non-empty integer lists without changing its name. Return only code.\ndef avg(xs):\n    return sum(xs) // len(xs)\nEmpty lists must produce None; otherwise return the arithmetic mean.","cap":96}
+{"id":"code.complete","prompt":"Complete the body in Python. Return only the function.\ndef first_unique(text: str) -> int:\n    \"\"\"Index of the first non-repeated character, or -1.\"\"\"","cap":96}
+{"id":"code.boundary","prompt":"Given the archived test log above, explain the off-by-one bug and the empty-input behavior of this Python function, then fix it:\ndef last(a):\n    return a[len(a)]","repeat":"Archived test {i}: the parser consumed a line, wrote a sample and returned status OK.","cap":128}
+{"id":"math.crates","prompt":"A train delivers 14 crates each holding 24 apples. One eighth are bruised. If you pack the rest in bags of 7, how many full bags can you sell? Show the calculation.","cap":96}
+{"id":"math.logic","prompt":"Noon in A is 09:00 in B. A flight leaves A at 20:30 local, lasts 8 hours and 45 minutes, then waits 50 minutes at B. What local time in B does the next leg start?","cap":96}
+{"id":"math.sum","prompt":"Each entry above denotes one distinct rack. How many trays remain if every fourth rack loses two trays? Count from rack 1 and show your work.","repeat":"Rack {i} contains exactly eleven trays of spare parts, all of which were inspected on Monday.","cap":128}
+{"id":"zh.qa","prompt":"为什么海边白天经常吹海风，夜间却可能吹陆风？请用两句话解释。","cap":96}
+{"id":"zh.turn","prompt":"按上面的限制再加一道汤，给出菜名和主要食材。","history":["给我推荐一道不含肉和花生的晚餐。","可以做番茄炒蛋，主要食材是鸡蛋和番茄。"],"cap":96}
+{"id":"zh.summary","prompt":"用三句话总结上述巡检的共同流程。不要列出各站编号。","repeat":"第{i}号监测站完成例行巡检，记录湿度，复核水位，检查通信链路。","cap":128}
+{"id":"en.qa","prompt":"Why do stars usually twinkle more than planets? Explain in two sentences.","cap":96}
+{"id":"en.turn","prompt":"Now adapt the plan to take no more than 10 minutes and explicitly name the step to omit.","history":["Plan a quiet 30-minute study break.","Walk for 15 minutes, stretch for 5 minutes, then journal for 10 minutes."],"cap":96}
+{"id":"en.summary","prompt":"Summarize the verification procedure described in the log in two sentences. Do not list batch IDs.","repeat":"Batch {i} arrived at the dock. Staff checked its seal, weighed it twice and entered the final reading.","cap":128}
