@@ -5,6 +5,8 @@
 #include <iomanip>
 #include <iostream>
 #include <numeric>
+#include <omp.h>
+#include <sched.h>
 #include <sys/resource.h>
 #include <thread>
 
@@ -12,6 +14,26 @@ namespace {
 using namespace hy4;
 using namespace hy4::target;
 using std::cout;
+
+// libgomp binds the initial thread before main. Otherwise all std::thread
+// readers inherit one physical core. Only use CPUs in the OpenMP places.
+class LoadAffinity {
+    cpu_set_t initial{};
+public:
+    LoadAffinity() {
+        if (sched_getaffinity(0,sizeof(initial),&initial)) throw std::runtime_error("getaffinity");
+        cpu_set_t readers = initial;
+        for (int p = 0; p < omp_get_num_places(); ++p) {
+            vector<int> cpus(omp_get_place_num_procs(p));
+            omp_get_place_proc_ids(p,cpus.data());
+            for (int cpu : cpus) CPU_SET(cpu,&readers);
+        }
+        if (sched_setaffinity(0,sizeof(readers),&readers)) throw std::runtime_error("reader affinity");
+    }
+    void restore() const {
+        if (sched_setaffinity(0,sizeof(initial),&initial)) throw std::runtime_error("decode affinity");
+    }
+};
 
 class Monitor {
     string paths[2];
@@ -196,6 +218,7 @@ int main(int argc, char** argv) try {
             throw std::invalid_argument("invalid decode length");
     } else throw std::invalid_argument("bad target arguments");
     int cap = std::max(512,int(prompt.size())+count);
+    LoadAffinity affinity;
     Catalog catalog(argv[1]);
     Monitor monitor;
     auto start = Clock::now();
@@ -208,6 +231,7 @@ int main(int argc, char** argv) try {
          << ',' << p.gpu_experts[1] << ',' << experts-p.gpu_experts[0]-p.gpu_experts[1]
          << R"(],"payload_bytes":[)" << p.gpu_bytes[0] << ',' << p.gpu_bytes[1] << ',' << p.host_bytes
          << R"(],"capacity":)" << cap << "}\n";
+    affinity.restore();
     Target target(catalog,model,cap);
     if (mode == "decode") {
         vector<float> y;
