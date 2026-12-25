@@ -13,18 +13,27 @@ inline bool ram_fits(size_t available, size_t payload, size_t reserve) {
     return available >= reserve && available-reserve >= payload;
 }
 
-// No pooling across cards: GPU0 alone pays for non-expert tensors.
+// The same function is used for planning and for arena construction.
+// E, final iHC/norm, head and all DFly tensors follow the last layer.
+inline int hot_device(Topology t, const std::string& name) {
+    if (t == Topology::A0 || name.rfind("vit.",0) == 0) return 0;
+    if (name.rfind("model.layers.",0) != 0) return tail_device(t);
+    return layer_device(t,std::stoi(name.substr(13)));
+}
+
+// No pooling across cards. hot is this card's fixed payload only.
 // Subtract one charge at a time to avoid wrapping on an oversized reserve.
 inline size_t expert_room(const Budget& b, int device, size_t hot,
                           size_t total, size_t used, size_t hip_free) {
     if (used > total) throw std::runtime_error("invalid physical VRAM usage");
     size_t free = std::min(hip_free,total-used);
-    for (size_t charge : {b.gpu_reserve.at(device),b.gpu_overhead,device == 0 ? hot : size_t(0)}) {
+    for (size_t charge : {b.gpu_reserve.at(device),b.gpu_overhead,hot}) {
         if (free < charge)
             throw std::runtime_error("GPU "+std::to_string(device)+" insufficient VRAM");
         free -= charge;
     }
-    return free;
+    size_t cap = b.slot_cap.at(device);
+    return cap < free/expert_bytes ? cap*expert_bytes : free;
 }
 
 inline void check_slots(const Placement& p, const std::array<size_t,2>& room, size_t count) {
@@ -33,6 +42,59 @@ inline void check_slots(const Placement& p, const std::array<size_t,2>& room, si
             throw std::runtime_error("expert allocation exceeds GPU "+std::to_string(d)+" capacity");
         count -= p.gpu_slots[d];
     }
+}
+
+// B25 cannot borrow expert slots from the opposite side of the cut.
+// Filter the global priority stream *before* consuming either quota. Without
+// a frequency file, stripe by within-layer rank, including the partial stripe.
+inline void plan_split(std::istream* order, Placement& p, const Budget& b,
+                       const std::array<size_t,2>& room) {
+    constexpr int count = moe_layers*experts;
+    p.topology = Topology::B25;
+    p.gpu_slots = {};
+    for (auto& row : p.owner) row.fill(host);
+    std::array<bool,count> seen{};
+    std::array<size_t,2> quota{};
+    for (int d : {0,1})
+        quota[d] = std::min({room[d]/expert_bytes,b.slot_cap[d],b.base_slots[d]});
+    // Invert HY4_RANKS once; the file maps logical ID to within-layer rank.
+    std::array<std::array<int,experts>,moe_layers> ranked{};
+    for (const auto& [l,rank] : b.expert_rank)
+        for (int e = 0; e < experts; ++e) ranked.at(l-1).at(rank[e]) = e;
+    if (!b.expert_rank.empty() && b.expert_rank.size() != moe_layers)
+        throw std::invalid_argument("incomplete B25 ranks");
+    std::array<size_t,moe_layers> used{};
+    for (int j = 0; j < count; ++j) {
+        int l = j%moe_layers, e = j/moe_layers;
+        if (order) {
+            int id;
+            if (!(*order >> id) || id < 0 || id >= count || seen[id])
+                throw std::invalid_argument("invalid B25 expert order");
+            seen[id] = true;
+            l = id/experts;
+            e = id%experts;
+        } else if (!b.expert_rank.empty()) e = ranked[l][e];
+        int d = layer_device(Topology::B25,l+1);
+        if (p.gpu_slots[d] >= quota[d] || used[l] >= b.expert_limit[d]) continue;
+        p.owner[l][e] = d;
+        ++p.gpu_slots[d];
+        ++used[l];
+    }
+    if (order && !(*order >> std::ws).eof())
+        throw std::invalid_argument("extra B25 expert order data");
+}
+
+inline void check_split(const Placement& p) {
+    std::array<size_t,2> slots{};
+    for (int l = 1; l <= moe_layers; ++l) {
+        int d = layer_device(Topology::B25,l);
+        for (int owner : p.owner[l-1]) {
+            if (owner == host) continue;
+            if (owner != d) throw std::invalid_argument("nonlocal B25 expert at layer "+std::to_string(l));
+            ++slots[d];
+        }
+    }
+    if (slots != p.gpu_slots) throw std::logic_error("inconsistent B25 slots");
 }
 
 // The train-only file is a permutation of (layer-1)*512 + logical ID,

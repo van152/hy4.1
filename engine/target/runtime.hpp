@@ -63,11 +63,16 @@ struct Run {
         if (on_device) sync(s);
         profile->us[stage] += elapsed(start);
     }
-    void copy(void* dst, const void* src, size_t bytes, hipMemcpyKind kind, Stream queue) const {
+    void copy(void* dst, const void* src, size_t bytes, hipMemcpyKind kind, Stream queue,
+              bool payload = false) const {
         timed(Profile::pcie_sync,[&] {
             HY4_HIP(hipMemcpyAsync(dst,src,bytes,kind,queue));
             if (profile) profile->transfers += bytes;
-            if (stats) stats->bytes += bytes;
+            if (stats) {
+                stats->bytes += bytes;
+                ++stats->copies;
+                stats->data_legs += payload;
+            }
         },false);
     }
     void wait(Stream queue) const {
@@ -90,12 +95,13 @@ struct Run {
 struct Weights {
     const Catalog& c;
     const Model& m;
+    int device = 0;
     template<class T> const T* get(const string& name, DType dtype, size_t count) const {
         const Tensor& t = c.at(name);
         if (t.dtype != dtype || t.bytes != count*sizeof(T) || t.kind != Kind::hot)
             throw std::runtime_error("unexpected weight: "+name);
         auto v = m.view(name);
-        if (v.device != 0) throw std::runtime_error("not on GPU0: "+name);
+        if (v.device != device) throw std::runtime_error("nonlocal weight: "+name);
         return reinterpret_cast<const T*>(v.data);
     }
     BF bf(const string& name, size_t n) const { return get<uint16_t>(name,DType::BF16,n); }
@@ -113,13 +119,14 @@ class Routing {
 public:
     Routing(Weights, PlacementFn, RouteFn);
     ~Routing();
+    void screen(const Run&, int layer, const float* packet, float* merged);
     void apply(const Run&, int layer, const float* packet, float* merged,
                const std::function<void()>& shared);
 };
 
 class Memory {
     Weights w;
-    runtime::Engram io;
+    std::shared_ptr<runtime::Engram> io;
     std::unique_ptr<EngramReader> reader;
     struct Site { float norm[dim]; };
     std::map<int,Site> sites;
@@ -128,7 +135,8 @@ class Memory {
     Pinned stage;
 public:
     void prefetch(const Run&, const vector<int>& history);
-    explicit Memory(Weights, int batch = max_batch, int first = 0, int end = layers);
+    explicit Memory(Weights, int batch = max_batch, int first = 0, int end = layers,
+                    std::shared_ptr<runtime::Engram> = {});
     // One outstanding producer per reader. apply() releases host staging
     // after H2D; subsequent projections only reference device features.
     size_t prepare(const Run&, int layer, const vector<int>& history);

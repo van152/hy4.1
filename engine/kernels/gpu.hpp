@@ -8,6 +8,10 @@ namespace hy4 {
 // Caller owns scratch, stream synchronization and HIP launch error checks.
 void gpu_moe(const Plan& host, MoE p, hipStream_t stream);
 
+// Single-device approximation. Nonresident entries in views must be null.
+void gpu_hot(const float* logits, const float* bias, Job* jobs, float* gains,
+             MoE p, int batch, hipStream_t stream);
+
 void add_shard(const float* peer, float* out, int batch, hipStream_t stream);
 
 // [rows,cols] E4M3FN, [rows/128,cols/128] BF16. Both axes divisible

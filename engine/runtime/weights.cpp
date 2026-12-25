@@ -7,7 +7,8 @@ namespace hy4::runtime {
 
 Weights::Weights(const Catalog& c, const Model* m) : catalog_(c), resident_(m) {
     HY4_HIP(hipGetDevice(&device_));
-    if (device_ != 0 && (m || device_ != 1)) throw std::invalid_argument("weight device");
+    if (device_ < 0 || device_ > 1 || (m && device_ != tail_device(m->placement().topology)))
+        throw std::invalid_argument("weight device");
 }
 
 Weights::~Weights() {
@@ -20,7 +21,7 @@ const void* Weights::get(const std::string& name, DType dtype, std::vector<size_
         throw std::invalid_argument("unexpected tensor: " + name);
     if (resident_) {
         const auto v = resident_->view(name);
-        if (v.device != 0 || v.bytes != t.bytes) throw std::logic_error("nonlocal " + name);
+        if (v.device != device_ || v.bytes != t.bytes) throw std::logic_error("nonlocal " + name);
         return v.data;
     }
     auto& dst = owned_[name];

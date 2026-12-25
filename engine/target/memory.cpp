@@ -40,8 +40,9 @@ void feature(const Row& raw, const float* norm, float* out) {
 }
 } // namespace
 
-Memory::Memory(Weights weights, int batch, int first, int end)
-    : w(weights), io(w.c), capacity(batch), features(batch*dim), key(batch*width),
+Memory::Memory(Weights weights, int batch, int first, int end, std::shared_ptr<runtime::Engram> shared)
+    : w(weights), io(shared ? std::move(shared) : std::make_shared<runtime::Engram>(w.c)),
+      capacity(batch), features(batch*dim), key(batch*width),
       value(batch*width), delta(batch*4*width), stage(batch*dim*sizeof(float)) {
     for (const auto& [layer,table] : w.c.tables()) {
         if (layer < first || layer >= end) continue;
@@ -58,7 +59,7 @@ Memory::Memory(Weights weights, int batch, int first, int end)
 void Memory::prefetch(const Run& r, const vector<int>& history) {
     runtime::History h;
     for (int i = std::max(0,r.pos-2); i < r.pos; ++i) h.push(history[i]);
-    io.prefetch(h,history.data()+r.pos,r.k);
+    io->prefetch(h,history.data()+r.pos,r.k);
 }
 
 void Memory::add(const Run& r, int layer, const vector<int>& history, float* streams) {
@@ -67,7 +68,7 @@ void Memory::add(const Run& r, int layer, const vector<int>& history, float* str
     const Site& site = it->second;
     const size_t count = r.k*heads;
     auto start = Clock::now();
-    const auto& rows = io.rows(layer).data;
+    const auto& rows = io->rows(layer).data;
     double us = elapsed(start);
     if (r.profile) r.profile->us[Profile::engram_io] += us;
     if (r.stats) r.stats->aio_wait_us += us;
@@ -83,7 +84,7 @@ void Memory::add(const Run& r, int layer, const vector<int>& history, float* str
         for (int i = std::max(0,r.pos-2); i < r.pos; ++i) h.push(history[i]);
         for (int b = 0; b < r.k; ++b) {
             int id = history[r.pos+b];
-            auto requests = io.hash(layer,id,h);
+            auto requests = io->hash(layer,id,h);
             for (size_t j = 0; j < heads; ++j)
                 indices[b*heads+j] = starts[j]+requests[j].row;
             h.push(id);
@@ -109,7 +110,7 @@ size_t Memory::prepare(const Run& r, int layer, const vector<int>& history) {
         for (int i = std::max(0,r.pos-2); i < r.pos; ++i) h.push(history[i]);
         for (int b = 0; b < r.k; ++b) {
             int id = history[r.pos+b];
-            auto token = io.hash(layer,id,h);
+            auto token = io->hash(layer,id,h);
             for (size_t j = 0; j < heads; ++j) {
                 requests[b*heads+j] = token[j];
                 indices[b*heads+j] = starts[j]+token[j].row;

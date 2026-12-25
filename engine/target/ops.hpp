@@ -8,6 +8,9 @@ using Stream = hipStream_t;
 
 struct Tokens { int id[max_batch]; };
 
+void lookup_rows(BF table, Tokens ids, uint16_t* rows, int k, Stream s, int pos, int* position);
+void expand_rows(BF rows, float* streams, int k, Stream s, int pos, int* position);
+void screen_mask(const float* logits, Tokens ids, unsigned* rejected, int k, Stream s);
 void embed(BF table, Tokens ids, float* streams, int k, Stream s, int pos = 0, int* position = nullptr);
 void swa_rope(float* q, const float* kv, float* cache, const float* angles,
               const int* position, Stream s);

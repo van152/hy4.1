@@ -312,7 +312,7 @@ const DraftResult* DFly::enqueue(int anchor, const BF* target, const Cache& cach
     return impl_->output.ptr;
 }
 Proposal DFly::propose(int anchor, const TargetPrefix& p, hipStream_t s, double* readback_us) {
-    if (impl_->device != 0) throw std::invalid_argument("target is on GPU0");
+    if (impl_->device != p.device) throw std::invalid_argument("nonlocal target taps");
     p.validate();
     Views views;
     for (size_t i = 0; i < views.size(); ++i)

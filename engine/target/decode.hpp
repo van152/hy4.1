@@ -16,6 +16,8 @@ struct Round {
     runtime::Proposal draft{}, pre_norm{};
     bool drafted = false, audited = false;
     int suffix_order = 0, shared = 0, agreement = 0;
+    int proposed_rows = 1;
+    double screen_us = 0;
     std::vector<int> predictions;
     StepStats stats;
     double forecast_bytes = 0, price = 0, draft_us = 0, readback_us = 0, verify_us, wall_us;
@@ -30,7 +32,7 @@ struct Generation {
 
 using Draft = std::function<runtime::Proposal(int,const runtime::TargetPrefix&,double*)>;
 struct Options {
-    bool adaptive = true, pre_norm = false, audit = false;
+    bool adaptive = true, pre_norm = false, audit = false, cascade = false;
     // Called only after a complete append and rewind. Empty span = prefill
     // checkpoint. Return false to drain without publishing this request's tip.
     std::function<bool(const int*,int)> progress;
@@ -42,6 +44,7 @@ inline runtime::TargetPrefix prefix(const Capture& c, bool pre_norm = false) {
         throw std::logic_error("no committed target row");
     runtime::TargetPrefix p{h+(c.k-1)*runtime::width,c.length,{},{}};
     p.lease = c.lease;
+    p.device = c.device;
     for (size_t i = 0; i < runtime::shared_layers.size(); ++i) {
         int l = runtime::shared_layers[i];
         p.kv[i] = c.kv[l];
@@ -151,7 +154,7 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
             propose(r.anchor);
             r.pre_norm = draft(r.anchor,prefix(target.capture(),true),nullptr);
             r.audited = true;
-        } else if (draft && opt.adaptive) {
+        } else if (draft && opt.adaptive && !opt.cascade) {
             plan = runtime::hybrid(history,r.anchor,cost,propose,cap);
         } else if (draft && cap > 1) {
             auto d = propose(r.anchor);
@@ -166,6 +169,17 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         r.shared = plan.shared;
         r.agreement = plan.agreement;
         r.price = cost.tokens_per_ms;
+        r.proposed_rows = plan.rows;
+        if (opt.cascade && plan.rows > 1) {
+            // The screen sees a read-only proposal. It may only shorten the
+            // exact append, never write history or supply a committed token.
+            auto t = Clock::now();
+            int rows = target.screen(plan.ids,plan.rows);
+            r.screen_us = us(t);
+            if (rows < 1 || rows > plan.rows || target.length() != r.position)
+                throw std::logic_error("invalid speculative screen");
+            plan.rows = rows;
+        }
         r.forecast_bytes = cost.cold_bytes[plan.rows-1];
         auto verify = Clock::now();
         auto logits = target.append({plan.ids,plan.ids+plan.rows},nullptr,{},&r.stats);

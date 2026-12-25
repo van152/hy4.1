@@ -11,6 +11,34 @@ __global__ void lookup(BF table, Tokens ids, float* streams, int pos, int* posit
     for (int j = 0; j < 4; ++j) streams[(b*4+j)*width+i] = x;
 }
 
+// B25 transports the original BF16 row, not four copies of its FP32 expansion.
+__global__ void gather(BF table, Tokens ids, uint16_t* rows, int pos, int* position) {
+    int b = blockIdx.y, i = blockIdx.x*256+threadIdx.x;
+    if (!b && !i) *position = pos;
+    rows[b*width+i] = table[ids.id[b]*width+i];
+}
+
+__global__ void expand(BF rows, float* streams, int pos, int* position) {
+    int b = blockIdx.y, i = blockIdx.x*256+threadIdx.x;
+    if (!b && !i) *position = pos;
+    float x = bf(rows[b*width+i]);
+    for (int j = 0; j < 4; ++j) streams[(b*4+j)*width+i] = x;
+}
+
+// A proposal more than five nats below the local maximum is unlikely
+// under the proxy. This is a pruning heuristic, never an acceptance test.
+__global__ void screen_rows(const float* logits, Tokens ids, unsigned* rejected) {
+    int b = blockIdx.x, t = threadIdx.x;
+    auto row = logits+b*vocab;
+    float candidate = row[ids.id[b+1]];
+    for (int j = t; j < vocab; j += blockDim.x) {
+        if (!isfinite(row[j]) || row[j] > candidate+5.f) {
+            atomicOr(rejected,1u<<b);
+            return;
+        }
+    }
+}
+
 // Each subwave loads a full 128-channel stripe. Reuse it across verify slots.
 template<int B>
 __global__ void project(BF w, const float* x, float* y, int rows, int cols, int k, BF bias) {
@@ -115,6 +143,17 @@ __global__ void add_memory(float* streams, float* delta, const float* key, const
 }
 } // namespace
 
+void lookup_rows(BF table, Tokens ids, uint16_t* rows, int k, Stream s, int pos, int* position) {
+    gather<<<dim3(width/256,k),256,0,s>>>(table,ids,rows,pos,position);
+}
+void expand_rows(BF rows, float* streams, int k, Stream s, int pos, int* position) {
+    expand<<<dim3(width/256,k),256,0,s>>>(rows,streams,pos,position);
+}
+void screen_mask(const float* logits, Tokens ids, unsigned* rejected, int k, Stream s) {
+    auto rc = hipMemsetAsync(rejected,0,sizeof(unsigned),s);
+    if (rc != hipSuccess) throw std::runtime_error(hipGetErrorString(rc));
+    screen_rows<<<k,256,0,s>>>(logits,ids,rejected);
+}
 void embed(BF table, Tokens ids, float* streams, int k, Stream s, int pos, int* position) {
     lookup<<<dim3(width/256,k),256,0,s>>>(table,ids,streams,pos,position);
 }

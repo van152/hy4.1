@@ -64,6 +64,25 @@ struct ExpertView {
     const uint16_t (*down_scale)[dim/128];
 };
 
+// One lane per logical expert in the VRAM-only screen. Input scores have
+// already had nonfinite values replaced by -inf. Each top-16 rank has one
+// writer, including misses (count=0); no stale job can survive a reroute.
+#ifdef __HIPCC__
+__host__ __device__
+#endif
+inline int screen_route(const float* scores, int e, int b, const ExpertView* local, Job* jobs) {
+    int rank = 0;
+    for (int i = 0; i < experts && rank < routes; ++i)
+        rank += scores[i] > scores[e] || (scores[i] == scores[e] && i < e);
+    if (rank < routes) {
+        int r = b*routes+rank;
+        jobs[r].expert = e;
+        jobs[r].count = local[e].gu ? 1 : 0;
+        jobs[r].route[0] = r;
+    }
+    return rank;
+}
+
 struct MoE {
     const Expert* weights;
     const Job* jobs;     // same memory space as weights, in Plan order

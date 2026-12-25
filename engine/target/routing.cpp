@@ -25,7 +25,7 @@ Resident from_model(const Model& m, int layer, int id) {
 }
 
 namespace {
-// GPU0 already has the latent. GPU1 needs [x | gains | jobs] together;
+// Remote A0: [x | gains | jobs]. Local B25: [CPU result | gains | jobs];
 // the two packets use disjoint pinned ranges until their streams retire.
 constexpr size_t packet_bytes = (n+nr)*sizeof(float)+nr*sizeof(Job);
 struct Device {
@@ -45,12 +45,12 @@ struct Device {
     }
 
     void launch(const Run& r, int layer, const Plan& plan, float* staging,
-                const float* local_x, float* merged, Stream s) {
-        int inputs = local_x ? 0 : r.k*dim;
+                const float* local_x, float* merged, Stream s, bool residual = false) {
+        int inputs = local_x && !residual ? 0 : r.k*dim;
         int floats = inputs+r.k*routes;
         size_t job_bytes = plan.jobs.size()*sizeof(Job);
         std::memcpy(staging+floats,plan.jobs.data(),job_bytes);
-        r.copy(packet.p,staging,floats*sizeof(float)+job_bytes,hipMemcpyHostToDevice,s);
+        r.copy(packet.p,staging,floats*sizeof(float)+job_bytes,hipMemcpyHostToDevice,s,inputs != 0);
         auto base = reinterpret_cast<const float*>(packet.p);
         auto jobs = reinterpret_cast<const Job*>(base+floats);
         if (r.profile) HY4_HIP(hipEventRecord(begin,s));
@@ -95,6 +95,8 @@ void choose(const float* logits, const float* bias, int* ids, float* gains) {
 }
 
 struct Routing::Impl {
+    Weights weights;
+    Topology topology;
     RouteFn observe;
     Layer map[layers];
     vector<ExpertView> table;
@@ -106,25 +108,49 @@ struct Routing::Impl {
     Device second{1};
 
     Impl(Weights w, PlacementFn place, RouteFn trace)
-        : observe(std::move(trace)), table(layers*experts), mid(n*routes), part(n*routes) {
+        : weights(w), topology(w.m.placement().topology), observe(std::move(trace)), table(layers*experts), mid(n*routes), part(n*routes) {
         HY4_HIP(hipSetDevice(0));
         for (int l = 1; l < layers; ++l) {
             auto name = "model.layers."+to_string(l)+".mlp.gate.e_score_correction_bias";
-            download(map[l].bias,w.fp(name,experts),sizeof(map[l].bias));
+            int d = layer_device(topology,l);
+            HY4_HIP(hipSetDevice(d));
+            Weights local{w.c,w.m,d};
+            download(map[l].bias,local.fp(name,experts),sizeof(map[l].bias));
             for (int id = 0; id < experts; ++id) {
                 auto a = place ? place(l,id) : from_model(w.m,l,id);
                 int owner = a.device == host ? cpu : a.device;
                 if (a.device < host || a.device > 1 || !a.view.gu || !a.view.down ||
                     !a.view.gu_scale || !a.view.down_scale)
                     throw std::invalid_argument("invalid expert placement");
+                if (topology == Topology::B25 && owner != cpu && owner != d)
+                    throw std::invalid_argument("nonlocal B25 placement hook");
                 table[l*experts+id] = a.view;
                 for (int d = 0; d < 3; ++d) map[l].slot[d][id] = owner == d ? id : -1;
             }
         }
         for (auto* device : {&second,&first}) {
             HY4_HIP(hipSetDevice(device->id));
-            upload(device->table.p,table.data(),table.size()*sizeof(ExpertView));
+            vector<ExpertView> local(table.size());
+            for (int l = 1; l < layers; ++l)
+                for (int id = 0; id < experts; ++id)
+                    if (map[l].slot[device->id][id] >= 0)
+                        local[l*experts+id] = table[l*experts+id];
+            upload(device->table.p,local.data(),local.size()*sizeof(ExpertView));
         }
+    }
+
+    // No host routing, readback, peer or CPU fallback. The device table
+    // contains nulls for every nonlocal expert, including host-resident IDs.
+    void screen(const Run& r, int layer, const float* packet, float* merged) {
+        int d = tail_device(topology);
+        auto& local = d ? second : first;
+        Weights w{weights.c,weights.m,d};
+        auto bias = w.fp("model.layers."+to_string(layer)+".mlp.gate.e_score_correction_bias",experts);
+        auto gains = reinterpret_cast<float*>(local.packet.p);
+        auto jobs = reinterpret_cast<Job*>(gains+nr);
+        gpu_hot(packet,bias,jobs,gains,
+                {nullptr,nullptr,packet+r.k*experts,nullptr,local.mid.p,local.part.p,
+                 merged,nullptr,local.table.p+layer*experts},r.k,r.s);
     }
 
     void apply(const Run& r, int layer, const float* packet, float* merged,
@@ -135,7 +161,7 @@ struct Routing::Impl {
         auto local = router+max_batch*experts+packet_bytes/sizeof(float);
         auto peer = local+packet_bytes/sizeof(float);
         size_t bytes = r.k*dim*sizeof(float);
-        r.copy(router,packet,r.k*(experts+dim)*sizeof(float),hipMemcpyDeviceToHost,r.s);
+        r.copy(router,packet,r.k*(experts+dim)*sizeof(float),hipMemcpyDeviceToHost,r.s,true);
         // Also retires the previous local packet and peer -> GPU0 copy.
         r.wait(r.s);
 
@@ -159,8 +185,12 @@ struct Routing::Impl {
         }
 
         if (r.stats) r.stats->cold_jobs += c.jobs.size();
-        bool home = !a.jobs.empty(), away = !b.jobs.empty();
-        if (home) {
+        const bool split = topology == Topology::B25;
+        int owner = layer_device(topology,layer);
+        auto& device = owner ? second : first;
+        const auto& plan = owner ? b : a;
+        bool home = !plan.jobs.empty(), away = !split && !b.jobs.empty();
+        if (!split && home) {
             std::copy_n(gains,r.k*routes,local);
             first.launch(r,layer,a,local,packet+r.k*experts,merged,r.s);
         }
@@ -168,7 +198,7 @@ struct Routing::Impl {
         if (away) {
             HY4_HIP(hipSetDevice(1));
             second.launch(r,layer,b,x,nullptr,second.out.p,remote.s);
-            r.copy(peer,second.out.p,bytes,hipMemcpyDeviceToHost,remote.s);
+            r.copy(peer,second.out.p,bytes,hipMemcpyDeviceToHost,remote.s,true);
         }
         auto before = Clock::now();
         if (!c.jobs.empty()) {
@@ -180,6 +210,21 @@ struct Routing::Impl {
         if (r.profile) {
             r.profile->cpu_us += us;
             r.profile->us[Profile::parallel_moe] += us;
+        }
+        if (split) {
+            // Pay one H2D including *all* dispatch metadata. CPU no longer
+            // needs x, so its result goes immediately before the gains.
+            std::copy_n(out,r.k*dim,x);
+            if (!home) {
+                r.copy(merged,x,bytes,hipMemcpyHostToDevice,r.s,true);
+                return;
+            }
+            device.launch(r,layer,plan,x,packet+r.k*experts,merged,r.s,true);
+            if (r.profile) { r.wait(r.s); device.record(*r.profile); }
+            r.timed(Profile::dispatch,[&] {
+                add_shard(reinterpret_cast<const float*>(device.packet.p),merged,r.k,r.s);
+            });
+            return;
         }
         if (away) {
             r.wait(remote.s);
@@ -195,7 +240,7 @@ struct Routing::Impl {
                 for (int i = 0; i < r.k*dim; ++i) peer[i] += out[i];
             } else std::copy_n(out,r.k*dim,peer);
         },false);
-        r.copy(home ? first.out.p : merged,peer,bytes,hipMemcpyHostToDevice,r.s);
+        r.copy(home ? first.out.p : merged,peer,bytes,hipMemcpyHostToDevice,r.s,true);
         if (home) r.timed(Profile::dispatch,[&] { add_shard(first.out.p,merged,r.k,r.s); });
     }
 };
@@ -203,6 +248,9 @@ struct Routing::Impl {
 Routing::Routing(Weights w, PlacementFn p, RouteFn f)
     : impl_(std::make_unique<Impl>(w,std::move(p),std::move(f))) {}
 Routing::~Routing() = default;
+void Routing::screen(const Run& r, int layer, const float* packet, float* merged) {
+    impl_->screen(r,layer,packet,merged);
+}
 void Routing::apply(const Run& r, int layer, const float* packet, float* merged,
                     const std::function<void()>& shared) {
     impl_->apply(r,layer,packet,merged,shared);
