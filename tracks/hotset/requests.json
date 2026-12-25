@@ -1,0 +1,92 @@
+{
+  "code": {
+    "train": [
+      "def merge(a, b):\n    out = []\n    i = j = 0\n    while i < len(a) and j < len(b):\n        if a[i] <= b[j]:\n            out.append(a[i])\n            i += 1\n        else:\n            out.append(b[j])\n            j += 1\n    return out + a[i:] + b[j:]",
+      "SELECT day, SUM(bytes) AS total,\n       COUNT(DISTINCT user_id) AS visitors\nFROM events\nWHERE day >= CURRENT_DATE - INTERVAL '7 days'\nGROUP BY day\nHAVING SUM(bytes) > 0\nORDER BY day DESC;",
+      "class Ring {\npublic:\n    bool push(int x) {\n        const size_t next = (tail + 1) % capacity;\n        if (next == head) return false;\n        data[tail] = x;\n        tail = next;\n        return true;\n    }\n};",
+      "import { useState } from 'react';\n\nfunction Counter({ initial = 0 }) {\n  const [count, setCount] = useState(initial);\n  return <button onClick={() => setCount(c => c + 1)}>\n    Clicked {count} times\n  </button>;\n}",
+      "fn parse_pair(s: &str) -> Option<(i64, i64)> {\n    let (a, b) = s.trim().split_once(',')?;\n    Some((a.trim().parse().ok()?, b.trim().parse().ok()?))\n}",
+      "func readAll(r io.Reader) ([]string, error) {\n    var lines []string\n    sc := bufio.NewScanner(r)\n    for sc.Scan() {\n        lines = append(lines, sc.Text())\n    }\n    return lines, sc.Err()\n}",
+      "from collections import defaultdict\n\ndef group_by_extension(paths):\n    by_ext = defaultdict(list)\n    for path in paths:\n        if path.is_file():\n            by_ext[path.suffix.lower()].append(path.name)\n    return dict(by_ext)",
+      "set -eu\nfor src in \"$@\"; do\n  test -f \"$src\" || continue\n  dst=\"$src.gz\"\n  if gzip -c -- \"$src\" > \"$dst.part\"; then\n    mv -- \"$dst.part\" \"$dst\"\n  fi\ndone"
+    ],
+    "test": [
+      "def shortest_path(graph, start):\n    dist = {start: 0}\n    queue = [start]\n    for node in queue:\n        for child in graph[node]:\n            if child not in dist:\n                dist[child] = dist[node] + 1\n                queue.append(child)\n    return dist",
+      "std::optional<double> mean(std::span<const double> values) {\n    if (values.empty()) return std::nullopt;\n    double sum = 0.0;\n    for (double value : values) {\n        sum += value;\n    }\n    return sum / values.size();\n}",
+      "async function fetchPage(url, signal) {\n  const response = await fetch(url, { signal });\n  if (!response.ok) throw new Error(String(response.status));\n  const { items, next } = await response.json();\n  return { items: items ?? [], next };\n}",
+      "WITH ranked AS (\n  SELECT id, account, created_at,\n         ROW_NUMBER() OVER (PARTITION BY account ORDER BY created_at, id) AS rn\n  FROM orders\n  WHERE status = 'paid'\n)\nSELECT account, id FROM ranked WHERE rn = 1;"
+    ]
+  },
+  "zh": {
+    "train": [
+      "雨停以后，街角的修车摊又开张了。师傅把一只旧铃铛拧在车把上，轻轻一拨，清脆的声音越过水洼，惊动了正在梳理羽毛的麻雀。",
+      "地铁线路的颜色并不是随意挑选的。设计人员要先考虑换乘站的辨识度，再把线路图缩小到手机屏幕上，观察相邻色块是否仍然容易区分。",
+      "每到初春，山里的茶园便蒙上一层薄雾。采茶人背着竹篓从南坡出发，赶在太阳晒热叶片之前，把最嫩的芽尖送回村口的小作坊。",
+      "为了让更多孩子读到科普书，县图书馆准备把一辆旧客车改成流动阅览室。车厢里除了书架，还留出一张可以做小实验的折叠桌。",
+      "早期的航海者靠星辰辨认方向。风浪遮住夜空时，他们还会留意水流、海鸟和漂来的树枝，从这些细节推断陆地大致在什么位置。",
+      "那封信没有署名，只在末尾画了一盏小灯。她把信纸对折，夹进多年未翻的相册里，恰好盖住了照片背面那行模糊的铅笔字。",
+      "城市绿地能吸收一部分降水，但如果土壤被反复踩实，雨水仍会沿着地表流走。改造公园时，不妨把常走的路线铺成透水步道。",
+      "老周在柜台后面坐了三十年，最熟悉的是算盘珠子的响声。如今店里换了电子秤，他却还习惯在打烊前亲手核对当天的账目。"
+    ],
+    "test": [
+      "展厅中央摆着一架木制织机。讲解员没有急着介绍年代，而是邀请观众拉动绳索，看经线怎样分成上下两层，又怎样让梭子穿过缝隙。",
+      "候鸟抵达湖区的时间比去年晚了一周。研究小组沿岸设置了六个观察点，每天清晨记录水位、气温和鸟群数量，月底再统一整理数据。",
+      "快到山顶时，石阶突然断了。我们顺着一条被松针覆盖的小路绕过巨石，转身才发现，刚才经过的村庄已经缩成河边的一排白点。",
+      "一碗面要做得好吃，汤底和火候都很重要。外婆总是先把碗烫热，盛入半勺葱油，再将刚刚捞出的细面轻轻抖散，最后浇上清汤。"
+    ]
+  },
+  "en": {
+    "train": [
+      "The station clock had stopped just before dawn. By the time the first train arrived, a small crowd had gathered beneath it, each person checking a different watch and reporting a different minute. Nobody thought to ask the conductor until the doors were already closing.",
+      "A garden can hold more water after a storm if the paths follow the slope rather than cutting straight down it. Small basins beside the path slow the current and allow the soil to soak up moisture that would otherwise run into the road.",
+      "In the old theatre, the stage manager kept a separate notebook for every production. The pages were crowded with arrows, sketches of furniture and reminders to check the trapdoor. Years later these notes became the best surviving record of how the plays looked in performance.",
+      "An instrument is only as useful as the questions it lets us ask. A thermometer on a shaded wall tells a different story from one resting in direct sunlight. Without a record of the conditions, a table of precise readings can be deeply misleading.",
+      "We reached the bridge at low tide and waited for the ferry to turn. Across the narrow channel a dog ran along the beach, its tracks disappearing almost as soon as the next wave touched the sand. The wind smelled of salt and wood smoke.",
+      "Public libraries lend much more than books. Some keep sewing machines and portable projectors, while others offer recording studios that residents can reserve for an hour. A clear booking system helps make these shared tools available to newcomers as well as regular visitors.",
+      "Before the bakery opened each morning, Miriam would leave a tray of rolls by the kitchen door. The delivery riders took one on their way out and returned with news of the market, the traffic and the occasional fox wandering down the hill.",
+      "A map of a river is a snapshot of a moving system. Sand accumulates along one bank while the opposite bank slowly wears away. Over decades a bend may become a loop and finally detach from the main channel to form a shallow lake."
+    ],
+    "test": [
+      "At the back of the workshop stood a cabinet full of glass jars. Each lid bore the name of a colour in faded ink. When I held one against the window, the powder inside seemed almost black until I shook it gently and a cloud of bright green dust rose.",
+      "Visitors often mistake the wide gaps between the houses for empty building plots. In fact, these narrow gardens are part of the original design. They let afternoon light into the kitchens and give children a safe route between the school and the main square.",
+      "To judge whether a new timetable works, count the minutes people spend waiting at connections. A faster train can make the entire journey slower if it reaches the junction just after the local bus has left. The published travel time rarely captures this detail.",
+      "The first sign of winter was a change in the sound of the harbour. Ropes stiffened overnight, and the familiar creak of the boats gave way to a sharp knocking against the wooden pier. At breakfast the fishermen began to talk about bringing the nets indoors."
+    ]
+  },
+  "math": {
+    "train": [
+      "Prove that the sum of two odd integers is even. Write the integers as 2m+1 and 2n+1, with m,n integral. Adding gives (2m+1)+(2n+1)=2(m+n+1), which is divisible by 2.",
+      "A bag contains three red and two blue balls. Draw two without replacement. The chance both are red equals (3/5)(2/4)=3/10. The chance both are blue is (2/5)(1/4)=1/10, so the chance of different colors is 3/5.",
+      "求函数 f(x)=x²-6x+13 的最小值。配方得到 f(x)=(x-3)²+4。因为平方项非负，且当 x=3 时恰好为零，所以最小值是 4。",
+      "Starting with a rectangle of perimeter 24, let one side be x and the other 12-x. Then A=x(12-x)=36-(x-6)^2. Equality at the upper bound requires x=6, hence the optimal rectangle is a square.",
+      "If every cedar is a tree and no tree is made of steel, can any cedar be made of steel? Assume one is. It is a tree by the first premise and so cannot be made of steel by the second. This contradiction rules out that possibility.",
+      "甲完成一项工作需要 6 小时，乙需要 3 小时。两人每小时分别完成 1/6 和 1/3，合计 1/2。因此同时开工且效率不变时，只需 2 小时就能完工。",
+      "Differentiate y = x sin(x) twice. The product rule gives y' = sin(x) + x cos(x). Applying it once more, y'' = cos(x) + cos(x) - x sin(x) = 2 cos(x) - x sin(x).",
+      "How many three-digit numbers have distinct digits? There are 9 choices for the first digit because zero is forbidden. The second has 9 choices including zero, and the third has 8. Multiplication yields 9 × 9 × 8 = 648."
+    ],
+    "test": [
+      "Show by induction that 1+3+...+(2n-1)=n². The base case n=1 holds. If the sum through n is n², adding the next term 2n+1 gives n²+2n+1=(n+1)². This proves the induction step.",
+      "已知数列 a₁=2，aₙ₊₁=3aₙ。依次计算得到 2, 6, 18, 54。它是公比为 3 的等比数列，所以第 n 项是 2×3^(n-1)，第 5 项是 162。",
+      "Two fair dice are rolled. Conditional on the first die showing an even number, what is the probability of a sum of seven? There are 3×6=18 equally likely outcomes and three successes: (2,5), (4,3), (6,1). The answer is 1/6.",
+      "Three runners finished at different times. Lin was faster than Jo but slower than Sam. Who came last? Since Sam finished before Lin and Lin before Jo, transitivity puts Sam ahead of Jo as well. Therefore Jo was the last runner."
+    ]
+  },
+  "chat": {
+    "train": [
+      ["Can you suggest an easy soup?","Try lentils, chopped carrots and vegetable stock. Simmer until tender.","How long will that take?","About twenty minutes for split red lentils. Taste a spoonful before serving."],
+      ["明天想去海边拍照，几点出门好？","建议日出前半小时到达，光线会更柔和。","如果下雨呢？","可以改拍屋檐的雨滴和路面倒影，记得给相机防水。"],
+      ["Help me plan a quiet birthday.","Would you prefer a meal at home or an outing?","At home, with two friends.","Make a simple dinner together and let each friend bring a favorite board game."],
+      ["What should I pack for the trail?","Water, a map, snacks and a light rain jacket.","Is a phone map enough?","Download the route before leaving and bring a paper copy in case your battery dies."],
+      ["帮我想个读书会的名字。","叫“纸上漫步”怎么样？","能再短一点吗？","试试“书屿”，既简短，又让人联想到安静的小岛。"],
+      ["My bread is dense. Any ideas?","Check the yeast and give the dough enough time to rise.","The kitchen is cold.","Let the dough rise in a covered bowl near a warm window and watch its volume rather than the clock."],
+      ["I want to learn piano.","What music would you like to play?","Simple folk songs.","Start with a melody you can sing and practice one short phrase at a time with your right hand."],
+      ["会议改到周五了，请写条通知。","各位好，本周例会调整至周五，请留意日程。","补充下午三点，线上开。","本周例会改为周五下午三点线上举行，会议链接稍后发送。"]
+    ],
+    "test": [
+      ["Could you help me choose a houseplant?","How much daylight does the room get?","Only a little in the morning.","A snake plant tolerates low light. Let the soil dry between waterings."],
+      ["第一次坐高铁，提前多久到站？","建议至少提前半小时，留出安检和找站台的时间。","我还带着小孩。","那就再多留十五分钟，带好证件和饮用水。"],
+      ["Write a thank-you note to my neighbor.","Thanks for looking after my cat while I was away.","Make it warmer and mention her name is Pip.","I loved coming home to a happy, relaxed Pip. Thank you for giving her so much care!"],
+      ["How do I start a compost bin?","Mix dry leaves with kitchen scraps and keep the pile damp.","Can I add coffee grounds?","Yes, scatter them in thin layers and mix in some shredded cardboard for airflow."]
+    ]
+  }
+}
