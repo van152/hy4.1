@@ -102,6 +102,10 @@ EngramReader::Stats Engram::prefetch(History history, const int* ids, int n) {
     return stats;
 }
 
+size_t Engram::poll_pending() {
+    return impl_->reader.poll_pending();
+}
+
 const Rows& Engram::rows(int layer) {
     int i = index_of(layer);
     auto& r = impl_->results[i];

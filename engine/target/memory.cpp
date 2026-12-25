@@ -59,7 +59,15 @@ Memory::Memory(Weights weights, int batch, int first, int end, std::shared_ptr<r
 void Memory::prefetch(const Run& r, const vector<int>& history) {
     runtime::History h;
     for (int i = std::max(0,r.pos-2); i < r.pos; ++i) h.push(history[i]);
-    io->prefetch(h,history.data()+r.pos,r.k);
+    auto s = io->prefetch(h,history.data()+r.pos,r.k);
+    if (r.profile) {
+        auto& a = r.profile->aio;
+        a.rows += s.rows;
+        a.raw_pages += s.raw_pages;
+        a.pages += s.pages;
+        a.reads += s.reads;
+        a.submits += s.submits;
+    }
 }
 
 void Memory::add(const Run& r, int layer, const vector<int>& history, float* streams) {
@@ -68,6 +76,14 @@ void Memory::add(const Run& r, int layer, const vector<int>& history, float* str
     const Site& site = it->second;
     const size_t count = r.k*heads;
     auto start = Clock::now();
+    // Profile already synchronizes the last layer-0 hc_post. Sample the
+    // entire round before the first consumer; never fence the normal path.
+    if (r.profile && layer == runtime::engram_layers.front()) {
+        size_t pending = io->poll_pending();
+        ++r.profile->aio_rounds;
+        r.profile->aio_late_rounds += pending != 0;
+        r.profile->aio_pending_after_l0 += pending;
+    }
     const auto& rows = io->rows(layer).data;
     double us = elapsed(start);
     if (r.profile) r.profile->us[Profile::engram_io] += us;

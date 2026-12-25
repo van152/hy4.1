@@ -88,6 +88,7 @@ public:
         size_t rows, raw_pages, pages, reads, submits;
     };
     Stats submit(const Lookup* requests, size_t count);
+    size_t poll_pending();  // reap available completions without waiting; return outstanding reads
     void collect(size_t first, Row* output, size_t count);
     void gather(const Lookup* requests, Row* output, size_t count);
 

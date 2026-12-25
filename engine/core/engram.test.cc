@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <iostream>
 #include <random>
@@ -37,6 +38,7 @@ std::deque<iocb> pending;
 enum Fault { none, partial, short_read, failed_read, failed_submit, failed_wait };
 Fault fault;
 int submits, waits, drained;
+size_t available;
 size_t eof[32]{};
 
 std::byte pattern(int fd, size_t at) {
@@ -84,8 +86,16 @@ long syscall(int, aio_context_t) {
     return 0;
 }
 long syscall(int, aio_context_t, size_t n, iocb** list) { return fake::submit(n,list); }
-long syscall(int, aio_context_t, long, size_t n, io_event* out, std::nullptr_t) {
-    return fake::complete(n,out);
+long syscall(int, aio_context_t, long minimum, size_t n, io_event* out, timespec* timeout) {
+    if (minimum) {
+        check(minimum == 1 && !timeout,"blocking collect");
+        return fake::complete(n,out);
+    }
+    check(timeout && !timeout->tv_sec && !timeout->tv_nsec,"nonblocking poll");
+    size_t count = std::min(n,fake::available);
+    for (size_t i = 0; i < count; ++i) fake::complete(n-i,out+i);
+    fake::available -= count;
+    return long(count);
 }
 
 Shard::Shard(std::string p) : path(p), fd_(std::stoi(p)), size_(fake::eof[fd_]) {}
@@ -311,6 +321,19 @@ void faults(const Catalog& c) {
         check(pending.size() == 1,"old round drain");
     }
     check(drained == 1,"destroy fence");
+    {
+        EngramReader reader(c);
+        reader.submit(q,4);
+        check(reader.poll_pending() == 4 && !waits,"poll must not block");
+        available = 2;
+        check(reader.poll_pending() == 2 && reader.poll_pending() == 2,"partial snapshot");
+        available = 2;
+        check(!reader.poll_pending() && pending.empty(),"full overlap");
+        reader.collect(0,out,4);
+        Reference ref(c);
+        for (size_t i = 0; i < 4; ++i) ref.compare(q[i],out[i]);
+        check(waits == 4,"no duplicate reap");
+    }
     {
         EngramReader reader(c);
         fault = partial;

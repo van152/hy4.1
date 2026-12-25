@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <ctime>
 #include <stdexcept>
 #include <system_error>
 #ifndef HY4_ENGRAM_TEST
@@ -90,14 +91,15 @@ struct EngramReader::Impl {
             throw std::logic_error("Engram extent count");
     }
 
-    void reap() {
+    void reap(bool wait = true) {
         io_event events[max_batch];
+        timespec zero{};
         long n;
         do {
-            n = syscall(SYS_io_getevents, ctx, 1L, pending, events, nullptr);
+            n = syscall(SYS_io_getevents, ctx, wait ? 1L : 0L, pending, events, wait ? nullptr : &zero);
         } while (n < 0 && errno == EINTR);
         if (n < 0) throw std::system_error(errno, std::generic_category(), "io_getevents");
-        if (!n) throw std::runtime_error("no Engram completion");
+        if (!n && wait) throw std::runtime_error("no Engram completion");
         for (long e = 0; e < n; ++e) {
             const size_t id = events[e].data;
             const auto got = events[e].res;
@@ -143,6 +145,17 @@ EngramReader::Stats EngramReader::submit(const Lookup* req, size_t count) {
         return impl_->stats;
     } catch (...) {
         impl_.reset(); // io_destroy fences all outstanding writes before freeing blocks.
+        throw;
+    }
+}
+
+size_t EngramReader::poll_pending() {
+    if (!impl_) throw std::logic_error("Engram reader unavailable");
+    try {
+        if (impl_->pending) impl_->reap(false);
+        return impl_->pending;
+    } catch (...) {
+        impl_.reset();
         throw;
     }
 }
