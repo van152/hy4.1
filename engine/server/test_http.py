@@ -1,7 +1,9 @@
 """Run python -m unittest discover -s engine/server from the repository root.
 Optional HY4_TEST_MODEL points at the tokenizer/template directory. To test
 the native pipe too, set HY4_TEST_CPU to test_decode from make -C engine/target
-cpu-check or the equivalent C++17 Windows build. Neither test needs a GPU.
+cpu-check or the equivalent C++17 Windows build. The image test uses CPU
+torch, Pillow, numpy and a fake tower. HY4_TEST_SDK=1 enables local loopback
+calls using the openai and anthropic packages. No test needs a GPU.
 """
 import asyncio
 import http.client
@@ -88,6 +90,18 @@ def events(data):
     values = [s.removeprefix("data: ") for s in frames if not s.startswith(":")]
     assert values.pop() == "[DONE]"
     return [json.loads(s) for s in values]
+
+
+def named_events(data):
+    frames = []
+    for item in data.decode().strip().split("\n\n"):
+        if item.startswith(":"):
+            continue
+        name, body = item.splitlines()
+        frame = json.loads(body.removeprefix("data: "))
+        assert name == "event: "+frame["type"]
+        frames.append(frame)
+    return frames
 
 
 class HTTPTests(unittest.IsolatedAsyncioTestCase):
@@ -237,6 +251,18 @@ class HTTPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await run("hello", stop="A"), 0)
         self.assertEqual(await run("helloAB"), 0)
 
+        # Same IDs, same session and effort, different API: cold first, then
+        # report the exact native hit rather than charging the prompt twice.
+        for hit in (0, 7):
+            params = request(messages=[dict(role="user", content="helloAB?")], max_tokens=4, stream=True)
+            status, _, raw = await self.send(params, "/v1/messages", session="a")
+            self.assertEqual(status, 200)
+            frames = named_events(raw)
+            usage = frames[0]["message"]["usage"]
+            self.assertEqual((usage["input_tokens"], usage["cache_read_input_tokens"]), (8-hit, hit))
+            self.assertEqual(frames[-2]["usage"]["output_tokens"], 3)
+        self.assertEqual(await run("helloAB?"), 0)
+
         # EOS can reveal a malformed envelope only after the worker sent
         # "done". A failed response must not authorize reuse of that tip.
         class Incomplete(ByteCodec):
@@ -293,6 +319,251 @@ class HTTPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(last["choices"][0]["message"]["content"], "Hello, ")
         self.assertEqual(last["usage"]["prompt_tokens_details"]["cached_tokens"], 0)
         self.assertTrue(worker.ready)
+
+    async def test_messages_tools_thinking_and_replay(self):
+        self.worker.text = "原因🙂"+END_THINK+"正文"+MULTI
+        params = request(max_tokens=2048, system=[dict(type="text", text="help")],
+                         thinking=dict(type="enabled", budget_tokens=1024),
+                         tools=[dict(name=t["function"]["name"], input_schema=t["function"]["parameters"])
+                                for t in tools()])
+        path = "/v1/messages"
+        status, _, raw = await self.send(params, path)
+        self.assertEqual(status, 200, raw)
+        msg = json.loads(raw)
+        self.assertEqual(msg["stop_reason"], "tool_use")
+        self.assertEqual(msg["usage"]["output_tokens"], len(self.worker.text.encode())+1)
+        self.assertEqual([b["type"] for b in msg["content"]], ["thinking", "text", "tool_use", "tool_use"])
+        thinking, text, first, second = msg["content"]
+        self.assertEqual((thinking["thinking"], text["text"], first["input"], second["input"]),
+                         ("原因🙂", "正文", ARGS, {}))
+        status, _, raw = await self.send(dict(params, stream=True), path)
+        self.assertEqual(status, 200)
+        frames = named_events(raw)
+        self.assertEqual([e["type"] for e in frames if not e["type"].endswith("_delta")],
+                         ["message_start"]+["content_block_start", "content_block_stop"]*4+["message_stop"])
+        self.assertEqual(frames[0]["message"]["usage"]["input_tokens"], 13)
+        self.assertEqual(frames[-2]["usage"]["output_tokens"], msg["usage"]["output_tokens"])
+        self.assertEqual(frames[-2]["delta"], dict(stop_reason="tool_use", stop_sequence=None))
+        for i, kind in enumerate(("thinking", "text", "tool_use", "tool_use")):
+            parts = [f for f in frames if f.get("index") == i]
+            self.assertEqual(parts[0]["content_block"]["type"], kind)
+            self.assertEqual(parts[-1]["type"], "content_block_stop")
+            if kind == "tool_use":
+                self.assertEqual(json.loads("".join(e["delta"]["partial_json"] for e in parts[1:-1])),
+                                 msg["content"][i]["input"])
+            elif i == 0:
+                self.assertEqual(parts[-2]["delta"]["signature"], thinking["signature"])
+
+        self.worker.text = END_THINK+"ok"
+        history = params["messages"]+[dict(role="assistant", content=msg["content"])]
+        results = [dict(type="tool_result", tool_use_id=b["id"], content="answer") for b in (second, first)]
+        def turn(items):
+            return dict(params, messages=history+[dict(role="user", content=items)])
+        status, _, raw = await self.send(turn(results), path)
+        self.assertEqual((status, json.loads(raw)["stop_reason"]), (200, "end_turn"))
+        for bad in [results[:1], results[:1]*2, results*2, [dict(results[0], tool_use_id="x"), results[1]],
+                    [dict(type="text", text="before")]+results]:
+            self.assertEqual((await self.send(turn(bad), path))[0], 400)
+        thinking["thinking"] += "!"
+        self.assertEqual((await self.send(turn(results), path))[0], 400)
+        self.assertEqual(self.worker.calls, 3)
+
+    async def test_stop_no_tool_exposure(self):
+        self.worker.block = 8
+        for anth in (False, True):
+            path = "/v1/messages" if anth else "/v1/chat/completions"
+            options = dict(tools=tools(), reasoning_effort="no_think")
+            if anth:
+                options = dict(tools=[dict(name=t["function"]["name"], input_schema=t["function"]["parameters"])
+                                      for t in tools()])
+            for stop in ("京", "clock", "TAIL", None):
+                self.worker.text = MULTI+"TAIL"
+                args = request(max_tokens=2048 if stop else len(MULTI.encode()), **options)
+                if stop:
+                    args["stop_sequences" if anth else "stop"] = [stop]
+                for stream in (True, False):
+                    status, _, wire = await self.send(dict(args, stream=stream), path)
+                    self.assertEqual(status, 200, wire)
+                    self.assertNotIn(b'"tool_calls"', wire)
+                    self.assertNotIn(b'"tool_use"', wire)
+                    self.assertNotIn(b'"input_json_delta"', wire)
+                    if anth:
+                        last = named_events(wire)[-2]["delta"] if stream else json.loads(wire)
+                        self.assertEqual(last["stop_reason"], "stop_sequence" if stop else "max_tokens")
+                        self.assertEqual(last["stop_sequence"], stop)
+                    else:
+                        last = events(wire)[-1] if stream else json.loads(wire)
+                        self.assertEqual(last["choices"][0]["finish_reason"], "stop" if stop else "length")
+            self.worker.text = MULTI.replace("clock", "not_declared")
+            status, _, wire = await self.send(request(max_tokens=2048, stream=True, **options), path)
+            self.assertEqual(status, 200)
+            self.assertNotIn(b'"tool_use"', wire)
+            self.assertNotIn(b'"tool_calls"', wire)
+            self.assertNotIn(b'message_stop', wire)
+            self.assertNotIn(b'[DONE]', wire)
+            self.assertIn(b'"error"', wire)
+            if anth:
+                self.assertEqual(named_events(wire)[-1]["type"], "error")
+            status, _, wire = await self.send(request(max_tokens=2048, **options), path, half_close=True)
+            self.assertEqual(status, 502)
+
+    async def test_missing_completion_fence(self):
+        class LostAck(Scripted):
+            async def run(self, *args):
+                await super().run(*args)
+                raise RuntimeError("lost native done after EOS")
+
+        self.app.worker = backend = LostAck()
+        backend.block = 8
+        backend.text = MULTI
+        for path, params in [
+            ("/v1/chat/completions", dict(reasoning_effort="no_think", tools=tools())),
+            ("/v1/messages", dict(tools=[dict(name=t["function"]["name"],
+                                               input_schema=t["function"]["parameters"]) for t in tools()]))
+        ]:
+            status, _, wire = await self.send(request(max_tokens=2048, stream=True, **params),
+                                               path, session="a")
+            self.assertEqual(status, 200)
+            self.assertIn(b'"error"', wire)
+            for item in (b'"tool_calls"', b'"tool_use"', b'"input_json_delta"', b'message_stop', b'[DONE]'):
+                self.assertNotIn(item, wire)
+            self.assertIsNone(self.app.domain)
+
+    async def test_messages_validation(self):
+        path = "/v1/messages"
+        for params in (request(), request(max_tokens=2, temperature=1), request(max_tokens=3, stop_sequences="!"),
+                       request(max_tokens=3, thinking={"type": "enabled", "budget_tokens": 3}),
+                       request(max_tokens=3, tool_choice={"type": "any"}),
+                       request(max_tokens=3, tools=[dict(name="x", input_schema={"$ref":"file:///x"})])):
+            status, _, raw = await self.send(params, path)
+            self.assertEqual(status, 400)
+            self.assertEqual(json.loads(raw)["type"], "error")
+        self.assertEqual(self.worker.calls, 0)
+        params = request(max_tokens=12, thinking=dict(type="enabled", budget_tokens=3))
+        status, _, raw = await self.send(params, path)
+        result = json.loads(raw)
+        self.assertEqual((status, result["content"][0]["thinking"], result["stop_reason"]),
+                         (200, "hel", "max_tokens"))
+
+    @unittest.skipUnless(os.getenv("HY4_TEST_MODEL") and os.getenv("HY4_TEST_CPU"), "native image pipe")
+    async def test_native_vision(self):
+        from base64 import b64encode
+        from io import BytesIO
+        import torch
+        from PIL import Image
+        from engine.server.codec import parse
+        from engine.server.vision import prepare
+
+        class Tower:
+            calls = 0
+            def encode(inner, pixels, cancelled):
+                self.assertFalse(cancelled())
+                self.assertEqual(tuple(pixels.shape), (64, 96, 3))
+                self.assertTrue(torch.allclose(pixels[0, 0], torch.tensor([1., -1., -1.]), atol=.01))
+                inner.calls += 1
+                return torch.arange(8*3072, dtype=torch.float32).reshape(8, 3072)
+
+        def encode(size, fmt):
+            f = BytesIO()
+            Image.new("RGB", size, "red").save(f, fmt)
+            return b64encode(f.getvalue()).decode()
+        model = os.environ["HY4_TEST_MODEL"]
+        worker = await Worker.launch([os.environ["HY4_TEST_CPU"], model, "serve", "256"], 256)
+        self.addAsyncCleanup(worker.close)
+        self.app.worker = worker
+        self.app.codec = await asyncio.to_thread(HyCodec, model)
+        self.app.tower = Tower()
+        data = encode((96, 64), "PNG")
+        uri = "data:image/png;base64,"+data
+        part = dict(type="image_url", image_url=dict(url=uri))
+        source = dict(type="image", source=dict(type="base64", media_type="image/jpeg",
+                                                data=encode((96, 64), "JPEG")))
+        def body(*items):
+            content = [dict(type="text", text="left"), *items, dict(type="text", text="right")]
+            return request(messages=[dict(role="user", content=content)], max_tokens=10)
+        prompt = prepare(parse(body(part), "hy"), self.app.codec, 256, self.app.tower, lambda: False)
+        self.assertEqual(prompt[prompt.start-1:prompt.start+9], [120118]+[120120]*8+[120119])
+        self.assertEqual(prompt.grid, (2, 4))
+        self.assertEqual(prompt.features[-1, -1], 8*3072-1)
+        for path, block in [("/v1/chat/completions", part), ("/v1/messages", source)]:
+            status, _, raw = await self.send(body(block), path, session="a")
+            self.assertEqual(status, 200, raw)
+            response = json.loads(raw)
+            if "choices" in response:
+                self.assertEqual(response["usage"]["prompt_tokens"], len(prompt))
+            else:
+                self.assertEqual(response["usage"]["cache_read_input_tokens"], 0)
+            self.assertIsNone(self.app.domain)
+            # Even an identical repeated image must not inherit the previous
+            # tip by matching text IDs and a run of indistinguishable PADs.
+            req = dict(body(block), stream=True)
+            if block is part:
+                req["stream_options"] = dict(include_usage=True)
+            status, _, raw = await self.send(req, path, session="a")
+            self.assertEqual(status, 200)
+            if block is part:
+                self.assertEqual(events(raw)[-1]["usage"]["prompt_tokens_details"]["cached_tokens"], 0)
+            else:
+                self.assertEqual(named_events(raw)[0]["message"]["usage"]["cache_read_input_tokens"], 0)
+            self.assertIsNone(self.app.domain)
+        for url in ("file:///x", "http://localhost/", "data:image/jpeg;base64,"+data,
+                    uri+"?", "data:image/png;base64,"+encode((2048,2048), "PNG")):
+            self.assertEqual((await self.send(body(dict(part, image_url=dict(url=url)))))[0], 400)
+        self.assertEqual((await self.send(body(part, part)))[0], 400)
+        self.assertEqual((await self.send(body(dict(part, image_url=dict(url=uri, detail="high")))))[0], 400)
+        self.assertEqual(self.app.tower.calls, 5)
+
+        class BrokenTower:
+            def encode(self, pixels, cancelled):
+                raise EOFError("short weight read")
+
+        self.app.tower = BrokenTower()
+        self.assertEqual((await self.send(body(source), "/v1/messages"))[0], 503)
+        self.assertTrue(worker.ready)
+        self.assertEqual((await self.send(request(max_tokens=10), session="a"))[0], 200)
+
+    @unittest.skipUnless(os.getenv("HY4_TEST_SDK"), "optional real Python SDK clients")
+    async def test_sdk_roundtrip(self):
+        from anthropic import AsyncAnthropic
+        from openai import AsyncOpenAI
+        url = f"http://127.0.0.1:{self.port}"
+        self.worker.text = "reason"+END_THINK+"visible"+MULTI
+        self.worker.block = 8
+        async with AsyncAnthropic(api_key="local", base_url=url, max_retries=0) as client:
+            opts = request(max_tokens=2048, thinking=dict(type="enabled", budget_tokens=1024),
+                           tools=[dict(name=t["function"]["name"], input_schema=t["function"]["parameters"])
+                                  for t in tools()])
+            async with client.messages.stream(**opts) as messages:
+                msg = await messages.get_final_message()
+            self.assertEqual(msg.stop_reason, "tool_use")
+            self.assertEqual(msg.content[0].thinking, "reason")
+            self.assertEqual(msg.content[2].input, ARGS)
+            self.assertEqual(msg.usage.output_tokens, len(self.worker.text.encode())+1)
+            self.worker.text = END_THINK+"done"
+            opts["messages"].extend([dict(role="assistant", content=msg.content),
+                                     dict(role="user", content=[
+                                         dict(type="tool_result", tool_use_id=b.id, content="result")
+                                         for b in msg.content[2:]])])
+            result = await client.messages.create(**opts)
+            self.assertEqual(result.content[0].text, "done")
+        async with AsyncOpenAI(api_key="local", base_url=url+"/v1", max_retries=0) as client:
+            self.worker.text = END_THINK+MULTI
+            api = client.chat.completions
+            opts = request(max_tokens=2048, tools=tools())
+            full = await api.create(**opts)
+            self.assertEqual(full.choices[0].finish_reason, "tool_calls")
+            self.assertEqual(json.loads(full.choices[0].message.tool_calls[0].function.arguments), ARGS)
+            stream = await api.create(**opts, stream=True)
+            valid = [c.choices[0] async for c in stream]
+            self.assertEqual(valid[-1].finish_reason, "tool_calls")
+            group, = [c.delta.tool_calls for c in valid if c.delta.tool_calls]
+            self.assertEqual([(f.index, f.function.name, json.loads(f.function.arguments)) for f in group],
+                             [(0, "weather", ARGS), (1, "clock", {})])
+            stream = await api.create(**opts, stream=True, stop=["clock"], stream_options={"include_usage": True})
+            chunks = [c async for c in stream]
+            self.assertFalse(any(c.choices[0].delta.tool_calls for c in chunks[:-1]))
+            self.assertEqual(chunks[-2].choices[0].finish_reason, "stop")
+            self.assertGreater(chunks[-1].usage.completion_tokens, 0)
 
     async def test_invalid_worker_retires_pipe(self):
         peer = """print('{"capacity":4096}')

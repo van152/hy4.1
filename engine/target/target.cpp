@@ -313,6 +313,7 @@ struct Target::Impl {
     }
 
     vector<float> forward(Run r, Tokens ids, bool output) {
+        front.cache.bind(r);
         auto& t = tail();
         auto& a = t.a;
         const size_t initial = r.stats ? r.stats->data_legs : 0;
@@ -322,8 +323,10 @@ struct Target::Impl {
             if (back) {
                 lookup_rows(table,ids,a.rows.p,r.k,r.s,r.pos,a.position.p);
                 bridge(r,*bounce,a.rows.p,front,front.a.rows.p,r.k*width*sizeof(uint16_t));
-                expand_rows(front.a.rows.p,front.a.streams.p,r.k,r.s,r.pos,front.a.position.p);
-            } else embed(table,ids,a.streams.p,r.k,r.s,r.pos,a.position.p);
+                table = front.a.rows.p;
+            }
+            front.cache.embed_rows(table,ids,front.a.streams.p,r.k,r.s,r.pos,
+                                   front.a.branch.p,front.a.position.p,bool(back));
         });
         for (int i = 0; i < front.end; ++i) front.layer(r,i,&history);
         if (back) {
@@ -338,6 +341,9 @@ struct Target::Impl {
         vector<float> logits(r.k*vocab);
         r.copy(logits.data(),a.logits.p,logits.size()*sizeof(float),hipMemcpyDeviceToHost,r.s);
         r.wait(r.s);
+        // Check every row before publishing a trace, capture or history.
+        StepStats unused;
+        (r.stats ? *r.stats : unused).classify(logits.data(),r.k);
         if (r.trace) r.trace("logits",logits.data(),logits.size()*sizeof(float));
         return logits;
     }
@@ -359,28 +365,60 @@ void Target::enable_graphs(bool enabled) {
 int Target::length() const { return int(impl_->history.size()); }
 
 int Target::chunk_size() const { return impl_->chunk; }
-void Target::prefill(const vector<int>& ids) {
+void Target::set_image(Image image) {
+    DeviceGuard guard;
+    HY4_HIP(hipSetDevice(0));
+    auto& cache = impl_->front.cache;
+    cache.set_image(std::move(image));
+    if (impl_->back) {
+        HY4_HIP(hipSetDevice(tail()));
+        impl_->back->cache.positions(cache.image);
+    }
+}
+
+vector<float> Target::prefill(const vector<int>& ids, bool final) {
+    auto& front = impl_->front;
     if (!impl_->chunk || ids.empty() || int(ids.size()) > impl_->chunk ||
-        ids.size()+length() > size_t(impl_->front.cache.capacity))
+        ids.size()+length() > size_t(front.cache.capacity))
         throw std::invalid_argument("chunked prefill range");
     ++*impl_->epoch;
     impl_->last = 0;
     try {
         if (impl_->bulk) {
-            impl_->bulk->append(ids,nullptr,nullptr,0);
-            return;
+            prefill::LastRow row{front.a.mix.p,front.a.branch.p,{}};
+            if (front.cache.capacity > 2048)
+                for (int i = 0; i < layers; ++i)
+                    if (runtime::dsa(i)) row.selected[i] = front.selection(i,0);
+            auto logits = impl_->bulk->append(ids,nullptr,nullptr,final ? 1 : 0,false,
+                                              final ? &row : nullptr);
+            if (final) {
+                if (logits.size() != vocab) throw std::logic_error("missing prefill tip");
+                best(logits.data());
+                impl_->last = 1;
+            }
+            return logits;
         }
-        // B25 uses the owner-local decode path for each prompt tile, not
-        // L9's GPU0-only bulk dispatcher. Chunk controls ACK granularity.
+        // B25 keeps every layer on its owner. Only the terminal tile runs
+        // the head; its last physical row supplies the capture on the tail.
+        front.cache.validate(ids);
         DeviceGuard guard;
         HY4_HIP(hipSetDevice(tail()));
+        vector<float> logits;
         for (int i = 0; i < int(ids.size()); i += batch) {
             int k = std::min(batch,int(ids.size())-i);
             Run r{length(),k,impl_->tail().queue.s,nullptr,{}};
+            Tokens tile{};
+            std::copy_n(ids.data()+i,k,tile.id);
             impl_->history.insert(impl_->history.end(),ids.begin()+i,ids.begin()+i+k);
-            impl_->forward(r,checked(ids.data()+i,k),false);
+            bool tip = final && i+k == int(ids.size());
+            auto out = impl_->forward(r,tile,tip);
+            if (tip) {
+                logits.assign(out.end()-vocab,out.end());
+                impl_->last = k;
+            }
         }
-        impl_->front.cache.high_water = std::max(impl_->front.cache.high_water,length());
+        front.cache.high_water = std::max(front.cache.high_water,length());
+        return logits;
     } catch (...) {
         rewind(0);
         throw;
@@ -397,14 +435,19 @@ void Target::rewind(int n) {
     ++*impl_->epoch;
     impl_->last = std::max(0,impl_->last-(length()-n));
     impl_->history.resize(n);
-    if (!n) impl_->front.cache.high_water = 0;
+    if (!n) {
+        impl_->front.cache.high_water = 0;
+        if (impl_->front.cache.image.height) set_image({});
+    }
 }
 
 vector<float> Target::append(const vector<int>& ids, Profile* prof, Trace trace, StepStats* stats) {
     auto& cache = impl_->front.cache;
     if (ids.empty() || ids.size() > max_batch || ids.size()+length() > size_t(cache.capacity))
         throw std::out_of_range("target batch or capacity");
-    Tokens batch_ids = checked(ids.data(),int(ids.size()));
+    cache.validate(ids);
+    Tokens batch_ids{};
+    std::copy(ids.begin(),ids.end(),batch_ids.id);
     DeviceGuard guard;
     HY4_HIP(hipSetDevice(tail()));
     Run r{length(),int(ids.size()),impl_->tail().queue.s,prof,std::move(trace),stats};
@@ -465,6 +508,7 @@ Capture Target::capture() const {
     Capture result{t.a.mix.p,t.a.branch.p,{},length(),impl_->last};
     result.device = tail();
     result.lease = {impl_->epoch,*impl_->epoch};
+    result.rope_delta = impl_->front.cache.image.delta();
     for (int i = 0; i < layers; ++i) {
         auto& stage = i < impl_->front.end ? impl_->front : t;
         result.kv[i] = stage.cache.layer[i]->view();

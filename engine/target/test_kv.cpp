@@ -1,5 +1,6 @@
 #include "layout.hpp"
 #include "state.hpp"
+#include "image.hpp"
 #include "../core/expert_plan.hpp"
 #include "../prefill/history.hpp"
 #include <fstream>
@@ -122,10 +123,27 @@ void geometry() {
         std::vector<int> rows(cap,-1);
         for (int pos = 0; pos < n;) {
             int count = std::min(n-pos,chunk ? chunk : 8);
-            for (int t = pos; t < pos+count; ++t) rows[t%cap] = t;
+            bool stage = count > 8 && pos+count > cap;
+            std::vector<int> tmp(stage ? 512+chunk : 0,-1);
+            auto& tile = stage ? tmp : rows;
+            int mod = int(tile.size());
+            if (stage) {
+                int old = std::min(512,pos);
+                prefill::copy_ring(pos-old,old,cap,mod,[&](int a,int b,int m) {
+                    std::copy_n(rows.begin()+a,m,tmp.begin()+b);
+                });
+            }
+            for (int t = pos; t < pos+count; ++t) tile[t%mod] = t;
             for (int t = pos; t < pos+count; ++t) {
                 int first = std::max(0,t+1-512);
-                if (rows[causal_slot(t+1,512,cap,0)] != first) return false;
+                for (int j = first; j <= t; ++j)
+                    if (tile[causal_slot(t+1,512,mod,j-first)] != j) return false;
+            }
+            if (stage) {
+                int keep = std::min(cap,count);
+                prefill::copy_ring(pos+count-keep,keep,mod,cap,[&](int a,int b,int m) {
+                    std::copy_n(tmp.begin()+a,m,rows.begin()+b);
+                });
             }
             pos += count;
         }
@@ -140,8 +158,8 @@ void geometry() {
     for (int chunk : {0,9,128,511,1024}) {
         Layout l{131072,chunk,KVFormat::q8_0_v1};
         int cap = l.kv_rows(false);
-        check(cap == 512+std::max(chunk,8) && survives(cap,chunk),"unsafe prefill/decode ring");
-        for (int pos : {2,3,4,511,512,cap-1,cap,2047,2048,32767,131064}) {
+        check(cap == 520 && survives(cap,chunk),"unsafe prefill/decode ring");
+        for (int pos : {0,1,2,3,4,511,512,513,cap-1,cap,2047,2048,2050,32767,131064}) {
             std::vector<int> ring(cap,-1), keys(l.key_rows(),-1);
             for (int i = std::max(0,pos-512); i < pos+8; ++i) {
                 ring[i%cap] = i;
@@ -198,11 +216,13 @@ void split(const char* path) {
                    Case{131072,KVFormat::bf16,2477,2140}, Case{131072,KVFormat::q8_0_v1,2597,2226}}) {
         Budget b;
         b.topology = B;
-        b.readers = 12;
+        b.ring_slots = 8;
         Layout layout{t.n,t.n>4096?128:0,t.kv};
         layout.reserve(b);
         check(b.slot_cap==std::array<size_t,2>{t.a,t.b},"S+ physical caps");
-        auto need = (moe_layers*experts-t.a-t.b)*expert_bytes+b.readers*reader_scratch;
+        // Necessary only: tier_loader.test.cc also charges page tables,
+        // runtime, workers, metadata and the actual padded arena.
+        auto need = (moe_layers*experts-t.a-t.b)*expert_bytes+b.ring_slots*reader_scratch+page;
         check(ram_fits(b.host_limit,need,b.host_reserve)==(t.n!=131072),"RAM pass/fail");
         std::array<size_t,2> room{};
         for (int d : {0,1}) {
@@ -227,7 +247,7 @@ void split(const char* path) {
         check(p.gpu_slots==b.slot_cap,"partial stripe dropped");
         check_slots(p,room,moe_layers*experts);
         if (!path) std::cout << "B25 " << t.n << ' ' << name(t.kv) << " slots=" << t.a << '/'
-                             << t.b << " RAM_fit=" << (t.n!=131072) << '\n';
+                             << t.b << " RAM_lower_bound_fit=" << (t.n!=131072) << '\n';
     }
     Budget b;
     b.topology = B;
@@ -283,6 +303,68 @@ void split(const char* path) {
         try { cascade("true"); throw std::runtime_error("unknown cascade"); }
         catch (const std::invalid_argument&) {}
     }
+}
+
+void reseal() {
+    // Give rejected rows different values from their replacements. Rebuild
+    // exactly the keys the production Groups geometry exposes to IndexPool.
+    for (int pos : {0,1,2,3,511,512,513,519,520,2047,2048,2050}) {
+        for (int accepted = 0; accepted <= 8; ++accepted) {
+            std::vector<int> keys(12,-1), ids(pos+16), pool((pos+16)/4,-1);
+            auto append = [&](int start,int n,int value) {
+                prefill::Groups g(start,n);
+                std::vector<int> in(g.carry+n);
+                for (int i = 0; i < g.carry; ++i) in[i] = keys[(4*g.first+i)%12];
+                for (int i = 0; i < n; ++i)
+                    in[g.carry+i] = ids[start+i] = start+i+value;
+                for (int i = 0; i < g.completed; ++i)
+                    pool[g.first+i] = std::accumulate(in.begin()+4*i,in.begin()+4*i+4,0);
+                for (int i = std::max(0,n-12); i < n; ++i)
+                    keys[(start+i)%12] = ids[start+i];
+            };
+            append(0,pos,1);
+            append(pos,8,10000);
+            int tip = pos+accepted;
+            auto h = runtime::before(ids.data(),tip);
+            check(h.prev == (tip ? ids[tip-1] : runtime::pad) &&
+                  h.prev2 == (tip > 1 ? ids[tip-2] : runtime::pad),"stale Engram history");
+            append(tip,8,20000);
+            for (int i = 0; i < (tip+8)/4; ++i)
+                check(pool[i] == std::accumulate(ids.begin()+i*4,ids.begin()+i*4+4,0),
+                      "rejected key survived group re-seal");
+        }
+    }
+}
+
+void vision() {
+    target::Image image;
+    image.start = 2;
+    image.height = 2;
+    image.width = 4;
+    std::vector<int> ids{5,120118,120120,120120,120120,120120,120120,120120,120120,120120,120119};
+    std::vector<float> data(8*runtime::width,.25f);
+    auto read = [&] {
+        std::istringstream stream(std::string(reinterpret_cast<char*>(data.data()),data.size()*4));
+        image.read(stream,ids);
+    };
+    read();
+    check(image.features == data && image.delta() == -4,"image feature framing");
+    for (int j = 0; j < 32; ++j) {
+        int offset = j >= 30 || !(j%3) ? 0 : j%3 == 1 ? 1 : 3;
+        check(image.position(1,j) == 1 && image.position(9,j) == 2+offset &&
+              image.position(10,j) == 6 && image.position(11,j) == 7,"M-RoPE");
+    }
+    auto reject = [&] {
+        try { read(); throw std::runtime_error("bad image accepted"); }
+        catch (const std::invalid_argument&) {}
+    };
+    ids[2] = 0;
+    reject();
+    ids[2] = target::Image::pad;
+    data.back() = NAN;
+    reject();
+    data.pop_back();
+    reject();
 }
 
 void allocation(const char* path) {
@@ -361,11 +443,13 @@ void allocation(const char* path) {
         }
         check(rejected([&] { expert_room(b,d,hot,total,total+1,total); }),"used > physical");
     }
-    size_t need = counts[0]*expert_bytes+10*reader_scratch;
+    // A lower bound only: the full planner also charges page tables, stacks,
+    // metadata and padding. The pinned pool scales with slots, not readers.
+    size_t need = counts[0]*expert_bytes+b.ring_slots*reader_scratch+page;
     size_t required = need+b.host_reserve;
     check(!ram_fits(57*GiB,need,b.host_reserve) && !ram_fits(required-1,need,b.host_reserve)
           && ram_fits(required,need,b.host_reserve) && !ram_fits(1,need,SIZE_MAX),"RAM guard");
-    if (!path) std::cout << "GPU0=533->739 VII=4223 min_available=" << required << '\n';
+    if (!path) std::cout << "GPU0=533->739 VII=4223 host_lower_bound=" << required << '\n';
 }
 } // namespace
 
@@ -373,6 +457,8 @@ int main(int argc, char** argv) try {
     if (argc == 2) { allocation(argv[1]); return 0; }
     if (argc == 3 && std::string(argv[1])=="b25") { split(argv[2]); return 0; }
     split(nullptr);
+    reseal();
+    vision();
     geometry();
     allocation(nullptr);
     accuracy();

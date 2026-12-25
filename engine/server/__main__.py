@@ -1,4 +1,4 @@
-"""Single-sequence greedy Hy4.1 text chat on 127.0.0.1. On oak-direct use
+"""Single-sequence greedy Hy4.1 Chat / Messages (one inline PNG/JPEG, 1 MiB total JSON) on 127.0.0.1. On oak-direct use
 bash engine/target/run.sh serve [capacity] for a guarded 30s smoke. Reuse
 requires the same trusted X-Hy-Session header and reasoning_effort.
 """

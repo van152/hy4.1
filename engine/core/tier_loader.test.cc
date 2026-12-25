@@ -4,6 +4,7 @@
 #define HY4_LOADER_TEST
 #include "tier_loader.hpp"
 #include "cpu_affinity.hpp"
+#include "../target/layout.hpp"
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -163,14 +164,34 @@ Catalog::Catalog(const std::string& path) {
     size_t off = 109;
     auto add = [&](std::string name, size_t n, Kind kind, std::string scale = "") {
         tensors_.emplace(name,Tensor{f,off,n,DType::I32,{},kind,
-                         scale.empty() ? Encoding::plain : Encoding::int4_group128,scale});
+                         scale.empty() ? Encoding::plain : Encoding::int4_group128,scale,
+                         kind==Kind::expert ? std::stoi(name.substr(13)) : 0});
         off += n;
     };
-    if (path=="L3") {
-        // L1 resident count/hot bytes; synthetic hot tensor boundaries.
-        constexpr size_t hot_bytes = 12059259972, nhot = 2209-41*4;
-        for (size_t i = 0; i < nhot; ++i)
-            add("hot."+std::to_string(i),hot_bytes/nhot+(i<hot_bytes%nhot),Kind::hot);
+    if (path=="L3" || path=="serve" || path=="geometry") {
+        if (path=="L3" || path=="serve") {
+            // L1 resident count/hot bytes; synthetic hot tensor boundaries.
+            const size_t vit = path=="serve" ? 933258720 : 0; // L11 CPU tower
+            const size_t hot_bytes = 12059259972-vit, nhot = 2209-41*4-(vit ? 441 : 0);
+            if (vit) add("vit.example",vit,Kind::hot);
+            // Keep the service snapshot's real B25 fixed-byte split. Only
+            // the number and boundaries of tensors per stage are synthetic.
+            auto stage = [&](int layer, size_t total, size_t n) {
+                for (size_t i = 0; i < n; ++i)
+                    add("model.layers."+std::to_string(layer)+".hot."+std::to_string(i),
+                        total/n+(i<total%n),Kind::hot);
+            };
+            if (vit) {
+                stage(0,5124006312,nhot/2);
+                stage(25,hot_bytes-5124006312,nhot-nhot/2);
+            } else stage(0,hot_bytes,nhot);
+        } else {
+            add("hot",mock::hot,Kind::hot);
+            for (int i = 0; i < 42; ++i)
+                add("model.layers."+std::to_string(i)+".hot",100+i,Kind::hot);
+            add("model.layers.2.table",GiB,Kind::engram);
+            add("model.layers.12.table",2*GiB,Kind::engram);
+        }
         for (int i = 1; i <= 41; ++i) {
             for (size_t n : {3072*768,3072*24,1536*768,1536*24})
                 add("model.layers."+std::to_string(i)+"."+std::to_string(n),n*experts,Kind::expert);
@@ -178,7 +199,8 @@ Catalog::Catalog(const std::string& path) {
         return;
     }
     if (path=="huge") {
-        add("experts",58*GiB,Kind::expert);
+        for (unsigned i = 1; i <= mock::layers; ++i)
+            add("model.layers."+std::to_string(i)+".packed",58*GiB/mock::layers,Kind::expert);
         return;
     }
     add("hot",mock::hot,Kind::hot);
@@ -211,6 +233,7 @@ Budget setup() {
     Budget b;
     b.async_load = true;
     b.readers = 4;
+    b.end_layer = mock::layers+1;
     b.ring_slots = 3;
     b.gpu_reserve = {};
     b.gpu_overhead = 0;
@@ -260,7 +283,7 @@ void budgets(const Catalog& cat) {
     rejects([&]{ Model m(cat,b); },"expert order");
     b = setup();
     b.gpu_reserve[0] = SIZE_MAX;
-    rejects([&]{ plan_placement(cat,b); },"byte sum");
+    rejects([&]{ plan_placement(cat,b); },"insufficient VRAM");
     auto saved = mock::capacity;
     mock::capacity = {12059259972+13ull*41*3649536,103ull*41*3649536};
     Budget long_context;
@@ -271,8 +294,195 @@ void budgets(const Catalog& cat) {
     check(dry.host_bytes==59253866496 && dry.host_charge<=57*GiB && !mock::allocated,
           "L3 dry run");
     std::cout << "L3 dry charge=" << dry.host_charge << " slack=" << 57*GiB-dry.host_charge << '\n';
+    // Optimistic, empty 16 GiB cards. Double-counting CPU ViT on top of
+    // the entire runtime allowance would prevent even this short session.
+    mock::capacity = {16*GiB,16*GiB};
+    Catalog service("serve");
+    Budget worker;
+    worker.omit_vision = true;
+    worker.readers = 10;
+    worker.gpu_overhead = 512*MiB;
+    target::Layout layout{4096,0,KVFormat::fp32};
+    layout.reserve(worker);
+    worker.extra_host_bytes = 2*GiB;
+    rejects([&]{ plan_placement(service,worker); },"RAM cap");
+    worker.extra_host_bytes = 0;
+    layout.reserve(worker,true);
+    auto server = plan_placement(service,worker);
+    check(worker.extra_host_bytes==2*GiB && worker.host_reserve==2*GiB &&
+          server.host_charge<=host_ceiling && !mock::allocated,"server dry run");
+    std::cout << "server dry charge=" << server.host_charge << " slack="
+              << host_ceiling-server.host_charge << '\n';
+    // Production runtime and the HTTP pipe must both fit, not just weights.
+    worker.extra_host_bytes += 192*MiB;
+    worker.ring_slots = 8;
+    auto production = plan_placement(service,worker);
+    check(production.host_charge<=host_ceiling,"runtime staging");
+    std::cout << "A0 server 4096 fp32 dry charge=" << production.host_charge
+              << " slack=" << host_ceiling-production.host_charge << '\n';
+    mock::capacity = {16*GiB,15*GiB};
+    rejects([&]{ plan_placement(service,worker); },"RAM cap");
+    mock::capacity = {16*GiB,16*GiB};
+    for (int n : {512,4096,32768,131072}) {
+        for (auto format : {KVFormat::fp32,KVFormat::bf16,KVFormat::q8_0_v1}) {
+            if ((n==512) != (format==KVFormat::fp32)) continue;
+            Budget split;
+            split.topology = Topology::B25;
+            split.omit_vision = true;
+            split.extra_host_bytes = 192*MiB;
+            split.readers = 9;
+            split.ring_slots = 8;
+            target::Layout{n,n==512 ? 3 : n>4096 ? 128 : 0,format}.reserve(split);
+            if (n > 4096) {
+                rejects([&]{ plan_placement(service,split); },"RAM cap");
+                continue;
+            }
+            auto p = plan_placement(service,split);
+            check_split(p);
+            check(p.gpu_bytes[0]==5124006312+p.gpu_slots[0]*expert_bytes &&
+                  p.gpu_bytes[1]==6001994940+p.gpu_slots[1]*expert_bytes &&
+                  p.gpu_slots==split.slot_cap && p.host_charge<=host_ceiling && !mock::allocated,
+                  "B25 full dry run");
+            std::cout << "B25 CLI " << n << ' ' << target::name(format) << " dry charge="
+                      << p.host_charge << " slack=" << host_ceiling-p.host_charge << '\n';
+        }
+    }
+    Catalog geometry("geometry");
+    for (auto topology : {Topology::A0,Topology::B25}) {
+        Budget session;
+        session.host_limit = SIZE_MAX;
+        session.topology = topology;
+        session.extra_host_bytes = 192*MiB;
+        session.ring_slots = 8;
+        session.readers = 9;
+        target::Layout{512,0,KVFormat::bf16}.reserve(session);
+        check(session.host_limit==host_ceiling,"explicit session cap");
+        const auto fit = plan_placement(geometry,session);
+        check(fit.topology==topology && fit.host_charge<=host_ceiling,"session placement");
+        if (topology==Topology::B25) {
+            check_split(fit);
+            size_t front = 0;
+            for (int l = 0; l < split_layer; ++l) front += 100+l;
+            check(fit.gpu_bytes[0]==front+fit.gpu_slots[0]*expert_bytes &&
+                  fit.gpu_slots==session.slot_cap,"wrong B25 arena or quota");
+        }
+        session.host_limit = fit.host_charge-1;
+        rejects([&]{ plan_placement(geometry,session); },"RAM cap");
+        session.host_limit = host_ceiling;
+        session.extra_host_bytes += host_ceiling-fit.host_charge;
+        check(plan_placement(geometry,session).host_charge==host_ceiling,"exact topology cap");
+        ++session.extra_host_bytes;
+        rejects([&]{ plan_placement(geometry,session); },"RAM cap");
+    }
     mock::capacity = saved;
     std::cout << "budget PASS ceiling=" << 57*GiB << " charge=" << p.host_charge << '\n';
+}
+
+// Use the same non-contiguous logical IDs for rank, map and global order.
+int logical(int l, int r) { return (153*r+7*l)%experts; }
+
+struct Policies {
+    std::string map = "loader-"+std::to_string(Clock::now().time_since_epoch().count())+".map";
+    std::string order = map+".order";
+    Policies() {
+        std::ofstream m(map), o(order);
+        for (int l = 1; l <= moe_layers; ++l) {
+            int a = 46+l%5, b = 101+l%3;
+            m << a << ' ' << b;
+            for (int r = 0; r < a+b; ++r) m << ' ' << logical(l,r);
+            m << '\n';
+        }
+        for (int r = 0; r < experts; ++r)
+            for (int l = 1; l <= moe_layers; ++l) o << (l-1)*experts+logical(l,r) << ' ';
+        check(m.good() && o.good(),"writing expert fixtures");
+    }
+    ~Policies() { std::remove(map.c_str()); std::remove(order.c_str()); }
+};
+
+void slices(const Catalog& small) {
+    Catalog whole("geometry");
+    Policies files;
+    auto saved = mock::capacity;
+    constexpr size_t panel = 3649536;
+    struct Window { int lo, hi; size_t ssd, moe; };
+    enum Policy { prefix, ranked, mapped, ordered, reinvest };
+    // True packed + scale sizes. [0,4) used to be short by exactly 4608 B.
+    for (Window w : {Window{0,1,0,0}, Window{0,4,GiB,5605687296},
+                     Window{3,5,0,3737124864}, Window{11,16,2*GiB,9342812160},
+                     Window{0,42,3*GiB,76611059712}}) {
+        const int first = std::max(1,w.lo);
+        const size_t active = w.hi-first;
+        size_t hot = mock::hot;
+        for (int l = w.lo; l < w.hi; ++l) hot += 100+l;
+        for (auto policy : {prefix,ranked,mapped,ordered,reinvest}) {
+            mock::clean();
+            mock::capacity = {hot+60*41*panel,110*41*panel};
+            auto b = setup();
+            b.first_layer = w.lo;
+            b.end_layer = w.hi;
+            b.expert_limit = {54,108};
+            b.expert_rank.clear();
+            if (policy == ranked) {
+                for (int l = 1; l <= moe_layers; ++l)
+                    for (int r = 0; r < experts; ++r) b.expert_rank[l][logical(l,r)] = r;
+            } else if (policy == mapped) b.expert_map = files.map;
+            else if (policy == ordered || policy == reinvest) {
+                b.expert_order = files.order;
+                b.base_slots = {40*active,95*active};
+                b.reinvest = policy == reinvest;
+                b.kv_credit = 2*panel+1;
+            }
+            auto p = plan_placement(whole,b);
+            std::array<size_t,2> slots{};
+            for (int l = 1; l <= moe_layers; ++l) {
+                int a = 54, n = 108;
+                if (policy == mapped) { a = 46+l%5; n = 101+l%3; }
+                if (policy == ordered || policy == reinvest) { a = 40; n = 95; }
+                for (int r = 0; r < experts; ++r) {
+                    const int id = policy == prefix ? r : logical(l,r);
+                    int d = host;
+                    if (l >= first && l < w.hi) {
+                        if (r < a) d = 0;
+                        else if (r < a+n) d = 1;
+                        else if (policy == reinvest && r == a+n && l-first < 2) d = 0;
+                    }
+                    check(p.owner[l-1][id]==d,"sliced owner");
+                    if (d != host) ++slots[d];
+                }
+            }
+            const size_t cold = w.moe-(slots[0]+slots[1])*panel;
+            check(p.gpu_slots==slots && p.gpu_bytes[0]==hot+slots[0]*panel &&
+                  p.gpu_bytes[1]==slots[1]*panel && p.ssd_bytes==w.ssd &&
+                  p.host_bytes==cold && p.host_arena==cold && !mock::allocated,"exact slice bytes");
+
+            // Materialize the same owners at reduced, deliberately unaligned
+            // strides. Real geometry above is always a dry run, never a 76 GB read.
+            if (w.hi > int(mock::layers)+1) continue;
+            mock::capacity = saved;
+            const size_t unit = mock::stride+mock::scales;
+            if (b.kv_credit) b.kv_credit = 2*unit+1;
+            Model m(small,b);
+            auto& q = m.placement();
+            check(q.owner==p.owner && q.load.completed==std::array<size_t,3>{
+                      mock::hot+slots[0]*unit,slots[1]*unit,(active*experts-slots[0]-slots[1])*unit},
+                  "sliced load bytes");
+            for (int l = 1; l <= int(mock::layers); ++l) {
+                const auto name = "model.layers."+std::to_string(l)+".packed";
+                if (l < first || l >= w.hi) {
+                    rejects([&]{ m.weight(name,0); },"");
+                    continue;
+                }
+                for (int id = 0; id < experts; ++id) {
+                    auto x = m.weight(name,id);
+                    check(x.values.device==p.owner[l-1][id] && x.values.device==x.scales.device,
+                          "sliced packed/scale owner");
+                }
+            }
+        }
+        std::cout << "slice [" << w.lo << ',' << w.hi << ") moe=" << w.moe << " policies=5 PASS\n";
+    }
+    mock::capacity = saved;
+    mock::clean();
 }
 
 void verify(const Catalog& cat,Budget b) {
@@ -322,6 +532,7 @@ int main() try {
     using namespace hy4;
     Catalog cat("fixture");
     budgets(cat);
+    slices(cat);
     auto b = setup();
     b.async_load = Budget{}.async_load;
     verify(cat,b);

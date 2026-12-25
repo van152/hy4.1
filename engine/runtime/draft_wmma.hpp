@@ -7,9 +7,9 @@ using Pair = int __attribute__((ext_vector_type(2)));
 using Acc = float __attribute__((ext_vector_type(8)));
 
 template<bool Head>
-__global__ void pack_a(const BF* input, Pair* out, float* scales, const float* parts, int groups) {
+__global__ void pack_a(const BF* input, Pair* out, float* scales, const float* parts, int groups, int* invalid) {
 #if !defined(__gfx1201__)
-    (void)input; (void)out; (void)scales; (void)parts; (void)groups;
+    (void)input; (void)out; (void)scales; (void)parts; (void)groups; (void)invalid;
 #else
     // CTA per 128-wide group across all queries. Head has one scale per
     // query/group, decoder has one scale across the whole activation.
@@ -20,6 +20,7 @@ __global__ void pack_a(const BF* input, Pair* out, float* scales, const float* p
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
         x[j] = fp(reinterpret_cast<BF*>(&src)[j]);
+        if (!isfinite(x[j])) atomicExch(invalid,1);
         peak = fmaxf(peak,fabsf(x[j]));
     }
     if constexpr (Head) {

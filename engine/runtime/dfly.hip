@@ -86,12 +86,20 @@ __global__ void scale_low(BF* low, const BF* scale, int slot) {
 }
 
 __global__ void confidence(const BF* h, const BF* low, const BF* w, const BF* bias,
-                           Output* result, int slot) {
+                           Output* result, int slot, lc::Children* children) {
+    low += blockIdx.x*rank;
     float sum = 0;
     for (int i = threadIdx.x; i < width+rank; i += blockDim.x)
         sum += fp(w[i])*fp(i < width ? h[i] : low[i-width]);
     float s = reduce(sum);
-    if (!threadIdx.x) result->proposals.confidence[slot] = sigmoid(round_bf(s+fp(*bias)));
+    if (!threadIdx.x) {
+        float score = round_bf(s+fp(*bias));
+        float p = sigmoid(score);
+        if (!isfinite(score) || !isfinite(p)) atomicExch(&result->invalid,1);
+        if (blockIdx.x+1 == gridDim.x) result->proposals.confidence[slot] = p;
+        if (children && (!slot || blockIdx.x+1 < gridDim.x))
+            children[blockIdx.x].confidence = p;
+    }
 }
 
 // Keep the dependency chain on-device. Deterministic lowest-id tie break.
@@ -170,7 +178,7 @@ struct DFly::Impl {
     Decoder layers[5];
     Correction lc;
     Activations act;
-    int device;
+    int device, beam;
     mla::Scratch scratch;
     DeviceBuffer<BF> hidden{dim}, x{dim}, a{queries*ff}, b{queries*ff}, kv{queries*kv_dim};
     DeviceBuffer<BF> logits{queries*vocab}, delta{vocab};
@@ -179,7 +187,19 @@ struct DFly::Impl {
     DeviceBuffer<unsigned> winners{vocab/32};
     DeviceBuffer<Output> output{1};
 
-    Impl(Weights& w, Activations mode) : lc(w), act(mode), device(w.device()) {
+    std::unique_ptr<DeviceBuffer<BF>> candidates;
+    std::unique_ptr<DeviceBuffer<BeamScratch<2>>> two;
+    std::unique_ptr<DeviceBuffer<BeamScratch<4>>> four;
+
+    Impl(Weights& w, Activations mode, int size)
+        : lc(w), act(mode), device(w.device()), beam(size) {
+        if (beam != 1) {
+            if ((beam != 2 && beam != 4) || act != Activations::dynamic_fp8)
+                throw std::invalid_argument("expected LC beam 1 or W4A8 beam 2/4");
+            candidates = std::make_unique<DeviceBuffer<BF>>(beam*vocab);
+            if (beam == 2) two = std::make_unique<DeviceBuffer<BeamScratch<2>>>(1);
+            else four = std::make_unique<DeviceBuffer<BeamScratch<4>>>(1);
+        }
         hipDeviceProp_t props{};
         HY4_HIP(hipGetDeviceProperties(&props,device));
         if (std::string(props.gcnArchName).find(device ? "gfx906" : "gfx1201") != 0)
@@ -224,6 +244,39 @@ struct DFly::Impl {
         if (mark) mark("FFN",s);
     }
 
+    // One anchor at slot zero. Later slots preserve one unpruned greedy
+    // control beside B search parents, all in the SAME weight pass.
+    template<int B, int M>
+    void correction(Quant q, int anchor, int i, BeamScratch<B>* work, Marker mark) {
+        static_assert(M == 1 || M == B+1);
+        static_assert(M*width+M <= queries*ff && M*rank <= dim);
+        auto s = q.stream;
+        auto vec = reinterpret_cast<H8*>(q.buf);
+        auto packed = reinterpret_cast<_Float16*>(q.buf);
+        auto scale = q.buf+M*width;
+        auto invalid = &output.ptr->invalid;
+        auto base = logits.ptr+i*vocab;
+        auto branches = M == 1 ? nullptr : candidates->ptr;
+        auto parents = M == 1 ? nullptr : work->paths[1-i%2];
+        pack_lc<<<M,256,0,s>>>(b.ptr+i*width,embed,lc.en,anchor,output.ptr,i,packed,scale,parents);
+        lc_gate<M><<<width/4,128,0,s>>>(lc.gate,lc.up,vec,scale,a.ptr);
+        if (mark) mark("LC_gate",s);
+        pack_mid<width,512><<<M,512,0,s>>>(a.ptr,packed,scale,invalid);
+        lc_down<M><<<rank,128,0,s>>>(lc.down,vec,scale,x.ptr,lc.scales,i);
+        if (mark) mark("LC_down",s);
+        pack_mid<rank,128><<<M,128,0,s>>>(x.ptr,packed,scale,invalid);
+        lc_out<M><<<vocab/32,128,0,s>>>(lc.out,vec,scale,base,winners.ptr,invalid,branches);
+        confidence<<<M,256,0,s>>>(hidden.ptr+i*width,x.ptr,lc.w_conf,lc.bias,output.ptr,i,
+                                  work ? work->row : nullptr);
+        best_id<<<1,256,0,s>>>(winners.ptr,output.ptr,i);
+        if constexpr (B > 1) {
+            constexpr int n = M == 1 ? 1 : B;
+            shortlist<B><<<dim3(lc_tiles,n),256,0,s>>>(branches ? branches : base,work);
+            normalize_candidates<B><<<n,128,0,s>>>(work,invalid);
+            prune<B><<<1,1,0,s>>>(work,output.ptr,i);
+        }
+    }
+
     void run(int anchor, const BF* target, const float* fp32, const Views& views,
              hipStream_t s, int pos, Marker mark) {
         int current;
@@ -236,7 +289,7 @@ struct DFly::Impl {
             cast_hidden<<<width/256,256,0,s>>>(fp32,hidden.ptr);
             target = hidden.ptr;
         }
-        Quant q{s,act == Activations::dynamic_fp8 ? qdq_buf.ptr : nullptr,device == 0,scratch.partial.ptr};
+        Quant q{s,act == Activations::dynamic_fp8 ? qdq_buf.ptr : nullptr,device == 0,scratch.partial.ptr,&output.ptr->invalid};
         HY4_HIP(hipMemsetAsync(output.ptr,0,sizeof(Output),s));
         normalize<<<1,256,0,s>>>(embed+anchor*width,enorm,x.ptr,width,width);
         normalize<<<1,256,0,s>>>(target,hnorm,x.ptr+width,width,width);
@@ -252,17 +305,14 @@ struct DFly::Impl {
         for (int i = 0; i < queries; ++i) {
             auto* h = hidden.ptr+i*width;
             if (q.buf) {
-                auto* vec = reinterpret_cast<H8*>(q.buf);
-                auto* packed = reinterpret_cast<_Float16*>(q.buf);
-                auto* scale = q.buf+width;
-                pack_lc<<<1,256,0,s>>>(b.ptr+i*width,embed,lc.en,anchor,output.ptr,i,packed,scale);
-                lc_gate<<<width/4,128,0,s>>>(lc.gate,lc.up,vec,scale,a.ptr);
-                if (mark) mark("LC_gate",s);
-                pack_mid<width,512><<<1,512,0,s>>>(a.ptr,packed,scale);
-                lc_down<<<rank,128,0,s>>>(lc.down,vec,scale,x.ptr,lc.scales,i);
-                if (mark) mark("LC_down",s);
-                pack_mid<rank,128><<<1,128,0,s>>>(x.ptr,packed,scale);
-                lc_out<<<vocab/32,128,0,s>>>(lc.out,vec,scale,logits.ptr+i*vocab,winners.ptr,&output.ptr->invalid);
+                if (beam == 1) correction<1,1>(q,anchor,i,nullptr,mark);
+                else if (beam == 2) {
+                    if (!i) correction<2,1>(q,anchor,i,two->ptr,mark);
+                    else correction<2,3>(q,anchor,i,two->ptr,mark);
+                } else {
+                    if (!i) correction<4,1>(q,anchor,i,four->ptr,mark);
+                    else correction<4,5>(q,anchor,i,four->ptr,mark);
+                }
             } else {
                 normalize<<<1,256,0,s>>>(h,lc.hn,x.ptr,width,width);
                 previous_embed<<<1,256,0,s>>>(embed,lc.en,x.ptr+width,anchor,output.ptr,i);
@@ -272,10 +322,7 @@ struct DFly::Impl {
                 q.lc_bf16(lc.down,a.ptr,x.ptr);
                 scale_low<<<1,rank,0,s>>>(x.ptr,lc.scales,i);
                 q.lc_bf16(lc.out,x.ptr,delta.ptr);
-            }
-            confidence<<<1,256,0,s>>>(h,x.ptr,lc.w_conf,lc.bias,output.ptr,i);
-            if (q.buf) best_id<<<1,256,0,s>>>(winners.ptr,output.ptr,i);
-            else {
+                confidence<<<1,256,0,s>>>(h,x.ptr,lc.w_conf,lc.bias,output.ptr,i,nullptr);
                 correct<<<tiles,256,0,s>>>(logits.ptr+i*vocab,delta.ptr,output.ptr,best.ptr);
                 select_id<<<1,tiles,0,s>>>(logits.ptr+i*vocab,best.ptr,output.ptr,i);
             }
@@ -293,7 +340,7 @@ struct DFly::Impl {
     }
 };
 
-DFly::DFly(Weights& w, Activations act) : impl_(std::make_unique<Impl>(w,act)) {}
+DFly::DFly(Weights& w, Activations act, int beam) : impl_(std::make_unique<Impl>(w,act,beam)) {}
 DFly::~DFly() = default;
 Proposal DFly::propose(int anchor, const BF* target, const Cache& cache, hipStream_t s, int pos, Marker mark) {
     enqueue(anchor,target,cache,s,pos,mark);
@@ -317,7 +364,7 @@ Proposal DFly::propose(int anchor, const TargetPrefix& p, hipStream_t s, double*
     Views views;
     for (size_t i = 0; i < views.size(); ++i)
         views[i] = {p.kv[i],p.selected[i],p.length};
-    impl_->run(anchor,nullptr,p.hidden,views,s,p.length,nullptr);
+    impl_->run(anchor,nullptr,p.hidden,views,s,p.length+p.rope_delta,nullptr);
     using Clock = std::chrono::steady_clock;
     auto start = Clock::now();
     auto result = collect(s);

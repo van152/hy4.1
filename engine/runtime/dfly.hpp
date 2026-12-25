@@ -14,7 +14,8 @@ enum class Activations { dynamic_fp8, bf16 };
 
 class DFly {
 public:
-    explicit DFly(Weights&, Activations = Activations::dynamic_fp8);
+    // Beam 2/4 is opt-in for the dynamic FP8 / W4-g128 LC path.
+    explicit DFly(Weights&, Activations = Activations::dynamic_fp8, int beam = 1);
     ~DFly();
 
     // Greedy text decode on the binding GPU. target_hidden = [3072] device BF16
@@ -33,7 +34,7 @@ public:
                                hipStream_t stream, int position = -1, Marker mark = nullptr);
     Proposal collect(hipStream_t stream);
     const BF* normalized_hidden() const;  // [7,3072], for head-only parity
-    const BF* logits() const;   // corrected device [7,vocab], until next call
+    const BF* logits() const;   // greedy corrected device [7,vocab], until next call
 
 private:
     struct Impl;

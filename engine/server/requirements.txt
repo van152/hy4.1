@@ -1,3 +1,5 @@
 h11>=0.16,<1
 Jinja2>=3.1.6,<4
 tokenizers>=0.20,<1
+jsonschema>=4.18,<5
+# Image requests only: numpy, Pillow, torch (CPU), safetensors

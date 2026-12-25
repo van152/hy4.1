@@ -68,3 +68,12 @@ Record disproven hypotheses and dead ends here with exact measurements so nobody
 
 - FP32 accumulation does not restore discarded input bits. At 64×96 the 27-layer CPU operand-rounding model missed L11 at V26: max abs 5.204 (BF16) / 0.160 (FP16) vs 0.01. Keep FP32 default; compensated FP16 passed the two CPU fixtures, not yet device-verified. Even at 195 dense FP16 TFLOP/s, 2048² costs ≥242 ms useful and ≥261 ms with the single-component tiles (72→80 attention, 4304→4352 MLP up), before softmax and transfers.
 - Repeating one trigram saved 87.5% of requested pages at V=8, but L7 final + fib8 saved **none** (7,828 → 7,828 over 43 rounds). A single submission creates an overlap window, not proof the SSD met the deadline. Use the synchronized profile's `engram_aio.late_rounds` and `pending_after_l0`, not just row-copy-inclusive `aio_wait_us`. See the [L19 ledger](control/ledger/L19-vit-wmma-and-engram-prefetch.json).
+
+## L16 — truncation and service headroom (offline)
+
+- Buffering tool arguments alone is insufficient. A stop halfway through a structural tag between calls made final parsing raise `Unexpected text in tool envelope` instead of stopping. Validate the whole group on natural EOS and native completion only. Both stop and length now pass all 849 cut boundaries of the two-call sample without publishing any tool.
+- Do not count the CPU tower twice. At 4096 FP32 and even with 16 GiB free on each simulated card, adding 2 GiB on top of the 4 GiB runtime envelope fails the 57 GiB cap. Splitting that envelope into 2 GiB service and 2 GiB remaining reserve charges 61,026,871,520 B; at 16/15 GiB free the planner still rejects. Synthetic boundaries, not a live fit. See the [L16 ledger](control/ledger/L16-anthropic-vision-handoff.json).
+
+## L20 — placement caps are not admission (offline)
+
+- The B25 32K W4 slot calculation passes a lower bound for both BF16 and Q8_0. The full loader rejects both at 57 GiB once the padded arena, runtime, page tables, metadata and workers are included. Even A0 4K FP32 service has only 8,738,592 B of budget slack with two empty simulated 16 GiB cards, 8 pinned credits and the 192 MiB runtime charge. Keep the live checks; do not infer a hardware fit from slot counts. See the [L20 ledger](control/ledger/L20-grand-unification-v2.json).

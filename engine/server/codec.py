@@ -1,9 +1,11 @@
-"""Text-only OpenAI subset. The checkpoint owns both BPE and chat framing."""
+"""Greedy OpenAI subset. The checkpoint owns both BPE and chat framing."""
 import json
 import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
+
+from jsonschema import Draft202012Validator, SchemaError
 
 EOS = 120025
 THINK = "<think:opensource>"
@@ -55,9 +57,9 @@ def fields(obj, allowed):
         raise Invalid("Unsupported field: " + min(extra)[:80])
 
 
-def messages(raw):
+def messages(raw, images):
     require(isinstance(raw, list) and 0 < len(raw) <= 256, "Expected 1..256 messages")
-    pending = set()
+    pending, seen = set(), set()
     for i, m in enumerate(raw):
         require(isinstance(m, dict), "Invalid message")
         role = m.get("role")
@@ -77,10 +79,20 @@ def messages(raw):
             require(not pending, "Missing tool response")
         content = m.get("content")
         if isinstance(content, list):
-            for part in content:
-                fields(part, "type text")
-                require(part.get("type") == "text" and isinstance(part.get("text"), str),
-                        "Only text parts are supported")
+            has_image = False
+            for j, part in enumerate(content):
+                if isinstance(part, dict) and part.get("type") == "image_url":
+                    require(role == "user" and not images, "Expected one user image")
+                    from .vision import image_bytes
+                    images.append(image_bytes(part))
+                    content[j] = {"type": "image"}
+                    has_image = True
+                else:
+                    fields(part, "type text")
+                    require(part.get("type") == "text" and isinstance(part.get("text"), str),
+                            "Invalid text part")
+            if has_image:
+                continue
             m["content"] = content = "".join(p["text"] for p in content)
         if role == "assistant":
             for k in ("reasoning", "reasoning_content"):
@@ -95,8 +107,9 @@ def messages(raw):
                 fields(call, "id type function")
                 key, f = call.get("id"), call.get("function")
                 require(call.get("type") == "function" and isinstance(key, str) and
-                        key and key not in pending, "Invalid tool call id or type")
+                        key.strip() and key not in seen, "Invalid or reused tool call id or type")
                 pending.add(key)
+                seen.add(key)
                 fields(f, "name arguments")
                 require(isinstance(f.get("name"), str) and NAME.fullmatch(f["name"]),
                         "Invalid tool name")
@@ -119,10 +132,31 @@ class Chat:
     stops: tuple
     stream: bool
     usage: bool
+    image: bytes | None = None
+    thinking_budget: int | None = None
 
     @property
     def effort(self):
         return self.template["reasoning_effort"]
+
+
+def validate_schema(schema):
+    # Do not let a request resolve arbitrary files or URLs, directly or via
+    # nested schemas. Only self-contained, reference-free schemas are supported.
+    def check(node):
+        if isinstance(node, dict):
+            require(not (node.keys() & {"$ref", "$dynamicRef", "$recursiveRef"}),
+                    "Tool schema references are unsupported")
+            for v in node.values():
+                check(v)
+        elif isinstance(node, list):
+            for v in node:
+                check(v)
+    check(schema)
+    try:
+        Draft202012Validator.check_schema(schema)
+    except (SchemaError, RecursionError) as exc:
+        raise Invalid("Invalid tool schema") from exc
 
 
 def parse(data, model):
@@ -175,12 +209,14 @@ def parse(data, model):
                 and isinstance(schema.get("required", []), list)
                 and all(isinstance(k, str) for k in schema.get("required", [])),
                 "Expected object parameters")
+        validate_schema(schema)
         schemas[name] = schema
     if choice == "none":
         tools, schemas = [], {}
+    images = []
     template = dict(kwargs, reasoning_effort=effort, tools=tools,
-                    messages=messages(data.get("messages")), add_generation_prompt=True)
-    return Chat(template, schemas, limit, tuple(stops), stream, usage)
+                    messages=messages(data.get("messages"), images), add_generation_prompt=True)
+    return Chat(template, schemas, limit, tuple(stops), stream, usage, images[0] if images else None)
 
 
 def byte_alphabet():
@@ -197,7 +233,7 @@ class HyCodec:
         from jinja2.sandbox import ImmutableSandboxedEnvironment
         from tokenizers import Tokenizer
 
-        directory = Path(model)
+        directory = self.directory = Path(model)
         env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
                                            extensions=["jinja2.ext.loopcontrols"])
         env.filters["tojson"] = json.dumps
@@ -225,7 +261,8 @@ class HyCodec:
         require(text.endswith(expected), "Missing Hy generation prompt")
         encoded = self.tokenizer.encode(text, add_special_tokens=False)
         ids = list(getattr(encoded, "ids", encoded))
-        require(ids and all(0 <= t < 120832 and t not in (120002, 120120, 120124) for t in ids),
+        require(ids and all(0 <= t < 120832 and t not in (120002, 120124) for t in ids)
+                and ids.count(120120) == int(chat.image is not None),
                 "Unsupported text token")
         return ids
 

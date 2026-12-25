@@ -7,12 +7,24 @@
 #include <fstream>
 #include <iomanip>
 #include <numeric>
+#include "../core/cpu_affinity.hpp"
 
 namespace {
 using namespace hy4;
 using namespace hy4::target;
 using std::cout;
 
+// Workspaces and KV are already allocated. Recheck the remaining safety
+// margin rather than charging those allocations twice at READY.
+void ready(const Budget& budget, const Placement& placement) {
+    if (placement.host_charge > budget.host_limit || available_ram() < 2*GiB)
+        throw std::runtime_error("target host budget exhausted");
+    for (int d : {0,1}) {
+        const auto g = gpu_info(d);
+        if (std::min(g.hip_free,g.total-g.used) < 768*MiB)
+            throw std::runtime_error("target runtime VRAM reserve exhausted on "+g.name);
+    }
+}
 struct Measurement {
     bool profile;
     explicit Measurement(bool enable) : profile(enable) {}
@@ -23,12 +35,7 @@ struct Measurement {
     vector<float> run(Target& t, const vector<int>& ids, Trace trace = {}) {
         auto start = Clock::now();
         auto result = t.append(ids,profile && !trace ? &p : nullptr,trace,&stats);
-        for (size_t i = 0; i < ids.size(); ++i) {
-            auto row = result.data()+i*vocab;
-            auto best = std::max_element(row,row+vocab);
-            if (!std::isfinite(*best)) throw std::runtime_error("nonfinite output");
-            predictions.push_back(int(best-row));
-        }
+        predictions.insert(predictions.end(),stats.top1.begin(),stats.top1.begin()+ids.size());
         calls.push_back(elapsed(start));
         return result;
     }
@@ -144,15 +151,19 @@ void report(const Generation& g, const string& mode) {
         waits += r.stats.waits;
         legs += r.stats.data_legs;
         screen_us += r.screen_us;
-        if (r.screen_us) ++screened;
-        pruned += r.proposed_rows-r.predictions.size();
+        if (mode == "cascade" && r.proposed_rows > 1) ++screened;
+        pruned += r.pruned_rows;
         cpu += r.stats.cpu_us;
         sync += r.stats.wait_us;
         if (mode == "serial") continue;
         cout << R"({"pos":)" << r.position << R"(,"anchor":)" << r.anchor
              << R"(,"width":)" << r.predictions.size() << R"(,"commit":)" << r.committed
              << R"(,"proposed_rows":)" << r.proposed_rows << R"(,"screen_us":)" << r.screen_us
+             << R"(,"pruned_rows":)" << r.pruned_rows
              << R"(,"data_legs":)" << r.stats.data_legs << R"(,"copies":)" << r.stats.copies
+             << R"(,"budget":)" << r.budget << R"(,"beam":)" << r.beam
+             << R"(,"leaf_slot":)" << r.leaf_slot << R"(,"sibling":)" << r.sibling
+             << R"(,"leaf_hit":)" << r.leaf_hit
              << R"(,"suffix_order":)" << r.suffix_order << R"(,"shared":)" << r.shared
              << R"(,"agreement":)" << r.agreement << R"(,"price":)" << r.price
              << R"(,"forecast_bytes":)" << r.forecast_bytes << R"(,"draft_us":)" << r.draft_us
@@ -168,16 +179,24 @@ void report(const Generation& g, const string& mode) {
             Measurement::print(vector<int>(std::begin(r.pre_norm.ids),std::end(r.pre_norm.ids)));
         }
         if (r.drafted) {
+            if (r.beam > 1) {
+                cout << R"(,"greedy":)";
+                Measurement::print(vector<int>(std::begin(r.greedy.ids),std::end(r.greedy.ids)));
+            }
             cout << R"(,"draft":)";
             Measurement::print(vector<int>(std::begin(r.draft.ids),std::end(r.draft.ids)));
             cout << R"(,"confidence":)";
             Measurement::print(vector<float>(std::begin(r.draft.confidence),std::end(r.draft.confidence)));
+        } else if (r.budget > 1) {
+            cout << R"(,"suffix":)";
+            Measurement::print(vector<int>(r.draft.ids,r.draft.ids+r.budget-1));
         }
         cout << "}\n";
     }
     size_t decoded = g.tokens.size()-1;
     cout << R"({"mode":")" << mode << R"(","rounds":)" << g.rounds.size()
          << R"(,"decoded":)" << decoded << R"(,"prefill_us":)" << g.prefill_us
+         << R"(,"bulk_rows":)" << g.bulk_rows << R"(,"bulk_chunks":)" << g.bulk_chunks
          << R"(,"wall_us":)" << g.decode_us << R"(,"cpu_us":)" << cpu
          << R"(,"sync_us":)" << sync << R"(,"waits":)" << waits
          << R"(,"cold_bytes":)" << cold << R"(,"copy_bytes":)" << copies
@@ -252,13 +271,28 @@ int main(int argc, char** argv) try {
         else if (policy == "stream") cfg.policy = prefill::Policy::stream;
         else if (policy != "split") throw std::invalid_argument("HY4_COLD: cpu | split | stream");
     }
-    LoadAffinity affinity;
+    const char* size = std::getenv("HY4_LC_BEAM");
+    const char* swap = std::getenv("HY4_LC_LEAF_SWAP");
+    int beam = size ? number(size) : 1;
+    int leaf = swap ? number(swap) : 0;
+    if ((beam != 1 && beam != 2 && beam != 4) || (leaf && (leaf != 1 || beam == 1)))
+        throw std::invalid_argument("HY4_LC_BEAM=1|2|4; HY4_LC_LEAF_SWAP=1 requires beam 2/4");
+    const auto cores = affinity::startup();
+    const char* requested = std::getenv("HY4_SAFE_CORES");
+    if ((requested && string(requested) != "9" && string(requested) != "10") ||
+        cores.count != (requested && string(requested) == "9" ? 9u : 10u))
+        throw std::runtime_error("target requires all 9 or 10 safe cores");
     Catalog catalog(argv[1]);
     Monitor monitor;
     auto start = Clock::now();
     Budget budget;
     budget.topology = topo;
-    budget.readers = topo == Topology::B25 ? 12 : 10;
+    static_assert(host_ceiling == 57*GiB);
+    budget.host_limit = 57*GiB;
+    budget.host_reserve = 2*GiB;
+    budget.extra_host_bytes = 192*MiB;
+    budget.readers = cores.count;
+    budget.ring_slots = 8; // bound pinned staging while retaining async overlap
     budget.omit_vision = true;
     budget.omit_draft = !speculative;
     budget.gpu_overhead = 512*MiB;
@@ -271,7 +305,7 @@ int main(int argc, char** argv) try {
     }
     expert_policy(budget);
     Layout layout{cap,cfg.chunk,cfg.format};
-    layout.reserve(budget);
+    layout.reserve(budget,worker);
     Model model(catalog,budget);
     auto& p = model.placement();
     cout << R"({"load_s":)" << elapsed(start)/1e6 << R"(,"ranked":)" << !budget.expert_rank.empty();
@@ -285,39 +319,33 @@ int main(int argc, char** argv) try {
     cout << R"(,"expert_slots":[)" << p.gpu_slots[0] << ',' << p.gpu_slots[1] << ','
          << moe_layers*experts-p.gpu_slots[0]-p.gpu_slots[1]
          << R"(],"payload_bytes":[)" << p.gpu_bytes[0] << ',' << p.gpu_bytes[1] << ',' << p.host_bytes
-         << R"(],"capacity":)" << cap << R"(,"chunk":)" << cfg.chunk
-         << R"(,"kv":")" << name(cfg.format) << R"(","mla_bytes":)" << layout.mla()
-         << R"(,"kv_credit":)" << budget.kv_credit << "}\n";
+         << R"(],"host_limit":)" << budget.host_limit << R"(,"host_charge":)" << p.host_charge
+         << R"(,"async_load":)" << budget.async_load << R"(,"ring_slots":)" << budget.ring_slots
+         << R"(,"load_jobs":)" << p.load.jobs << R"(,"load_spans":)" << p.load.spans
+         << R"(,"cores":)" << cores.count << R"(,"lc_beam":)" << beam
+         << R"(,"leaf_swap":)" << leaf << R"(,"capacity":)" << cap << R"(,"chunk":)" << cfg.chunk
+         << R"(,"full_prefill":true,"vision":true,"kv":")" << name(cfg.format)
+         << R"(","mla_bytes":)" << layout.mla() << R"(,"kv_credit":)" << budget.kv_credit << "}\n";
     Target target(catalog,model,cap,{},{},cfg);
     if (const char* graphs = std::getenv("HY4_GRAPH")) target.enable_graphs(string(graphs) == "1");
-    // Re-sample after materializing both target workspaces and, if present,
-    // tail draft scratch. Never publish a worker that spent the safety band.
-    auto check_headroom = [&] {
-        if (topo != Topology::B25) return;
-        for (int d : {0,1}) {
-            auto info = gpu_info(d);
-            if (std::min(info.hip_free,info.total-info.used) < 768*MiB)
-                throw std::runtime_error("B25 safety reserve exhausted on "+info.name);
-        }
-        if (available_ram() < 2*GiB) throw std::runtime_error("B25 RAM reserve exhausted");
-    };
-    if (!speculative) check_headroom();
-    affinity.restore();
+    affinity::verify_openmp(cores);
+    if (!speculative) ready(budget,p);
     if (speculative) {
         HY4_HIP(hipSetDevice(target.tail()));
         hy4::runtime::Weights w(catalog,&model);
-        hy4::runtime::DFly draft(w);
-        check_headroom();
+        hy4::runtime::DFly draft(w,hy4::runtime::Activations::dynamic_fp8,beam);
+        ready(budget,p);
         if (worker) {
-            hy4::server::serve(target,cap,[&](const vector<int>& ids, int n, const Options& opt) {
-                auto options = opt;
-                options.cascade = screening;
-                return generate(target,ids,n,&draft,options);
+            hy4::server::serve(target,cap,[&](const vector<int>& ids, int n, Options opt) {
+                opt.cascade = screening;
+                opt.leaf_swap = leaf;
+                return generate(target,ids,n,&draft,opt);
             },std::cin,cout);
             return 0;
         }
         Options opt;
         opt.cascade = screening;
+        opt.leaf_swap = leaf;
         opt.adaptive = mode != "check8";
         opt.audit = mode == "audit";
         if (const char* input = std::getenv("HY4_PRE_NORM")) opt.pre_norm = string(input) == "1";

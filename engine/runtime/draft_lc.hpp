@@ -1,5 +1,6 @@
 #pragma once
 #include "quant.hpp"
+#include "lc_beam.hpp"
 
 namespace hy4::runtime::ops {
 
@@ -24,11 +25,14 @@ __device__ inline float dot8(unsigned bits, H8 v) {
 }
 
 template<int K, int Threads>
-__device__ void pack_token(const BF* x, _Float16* q, float* scale) {
+__device__ void pack_token(const BF* x, _Float16* q, float* scale, int* invalid) {
+    q += blockIdx.x*K;
+    scale += blockIdx.x;
     float a[K/Threads], peak = 0;
     #pragma unroll
     for (int j = 0; j < K/Threads; ++j) {
         a[j] = fp(x[j*Threads+threadIdx.x]);
+        if (!isfinite(a[j])) atomicExch(invalid,1);
         peak = fmaxf(peak,fabsf(a[j]));
     }
     float s = fmaxf(reduce<true>(peak),1.e-12f)/448.f;
@@ -41,13 +45,16 @@ __device__ void pack_token(const BF* x, _Float16* q, float* scale) {
 }
 
 template<int K, int Threads>
-__global__ void pack_mid(const BF* x, _Float16* q, float* scale) {
-    pack_token<K,Threads>(x,q,scale);
+__global__ void pack_mid(const BF* x, _Float16* q, float* scale, int* invalid) {
+    pack_token<K,Threads>(x+blockIdx.x*K,q,scale,invalid);
 }
 
 __global__ void pack_lc(const BF* h, const BF* embedding, const BF* gamma,
-                        int anchor, const DraftResult* result, int slot, _Float16* q, float* scale) {
-    int id = slot ? result->proposals.ids[slot-1] : anchor;
+                        int anchor, DraftResult* result, int slot, _Float16* q, float* scale,
+                        const BeamPath* parents) {
+    // Last lane tracks greedy even when the beam has pruned its prefix.
+    int id = !slot ? anchor : blockIdx.x+1 == gridDim.x ? result->proposals.ids[slot-1]
+                                                        : parents[blockIdx.x].ids[slot-1];
     const auto* e = embedding+id*width;
     float inv = inv_rms(e,width,1.e-5f);
     __shared__ BF input[2*width];
@@ -58,65 +65,186 @@ __global__ void pack_lc(const BF* h, const BF* embedding, const BF* gamma,
         input[width+d] = bf(fp(e[d])*inv*fp(gamma[d]));
     }
     // pack_token reads the same stride and lane that wrote each entry.
-    pack_token<2*width,256>(input,q,scale);
+    pack_token<2*width,256>(input,q,scale,&result->invalid);
 }
+
+// One packed read per pack and weight matrix, reused across all parents.
+// M=1 is the original greedy reduction, including the BF16 boundaries.
+struct Group {
+    unsigned bits;
+    float scale;
+    // Keep the original dot_group multiply separate from accumulation.
+    __device__ float dot(H8 v) const { return scale*dot8(bits,v); }
+};
 
 template<int K>
-__device__ inline float dot_group(Linear a, int row, int i, H8 x) {
-    auto w = static_cast<const unsigned*>(a.weight);
-    float scale = fp(a.scales[row*(K/128)+i/16]);
-    return scale*dot8(w[row*(K/8)+i],x);
+__device__ inline Group load_group(Linear a, int row, int i) {
+    return {static_cast<const unsigned*>(a.weight)[row*(K/8)+i],
+            fp(a.scales[row*(K/128)+i/16])};
 }
 
+template<int M>
 __global__ void lc_gate(Linear gate, Linear up, const H8* x, const float* scale, BF* mid) {
     constexpr int k = 2*width;
     int row = blockIdx.x*4+threadIdx.x/32;
-    float g = 0, u = 0;
+    float g[M]{}, u[M]{};
     #pragma unroll 4
     for (int i = threadIdx.x%32; i < k/8; i += 32) {
-        H8 v = x[i];
-        g += dot_group<k>(gate,row,i,v);
-        u += dot_group<k>(up,row,i,v);
+        auto wg = load_group<k>(gate,row,i), wu = load_group<k>(up,row,i);
+        #pragma unroll
+        for (int m = 0; m < M; ++m) {
+            H8 v = x[m*(k/8)+i];
+            g[m] += wg.dot(v);
+            u[m] += wu.dot(v);
+        }
     }
-    g = round_bf(sum0(g)*scale[0]);
-    u = round_bf(sum0(u)*scale[0]);
-    if (!(threadIdx.x%32)) mid[row] = bf(g*sigmoid(g)*u);
+    #pragma unroll
+    for (int m = 0; m < M; ++m) {
+        float a = round_bf(sum0(g[m])*scale[m]);
+        float b = round_bf(sum0(u[m])*scale[m]);
+        if (!(threadIdx.x%32)) mid[m*width+row] = bf(a*sigmoid(a)*b);
+    }
 }
 
+template<int M>
 __global__ void lc_down(Linear down, const H8* x, const float* scale, BF* low,
                         const BF* scales, int slot) {
     int i = threadIdx.x;
-    float s = 0;
+    float s[M]{};
     static_assert(width % (8*128) == 0);
     #pragma unroll
-    for (int j = 0; j < width/8; j += 128)
-        s += dot_group<width>(down,blockIdx.x,i+j,x[i+j]);
-    s = round_bf(reduce(s)*scale[0]);
-    if (!i) low[blockIdx.x] = bf(s*fp(scales[slot]));
+    for (int j = 0; j < width/8; j += 128) {
+        auto w = load_group<width>(down,blockIdx.x,i+j);
+        #pragma unroll
+        for (int m = 0; m < M; ++m)
+            s[m] += w.dot(x[m*(width/8)+i+j]);
+    }
+    #pragma unroll
+    for (int m = 0; m < M; ++m) {
+        float v = round_bf(reduce(s[m])*scale[m]);
+        if (!i) low[m*128+blockIdx.x] = bf(v*fp(scales[slot]));
+    }
 }
 
-__global__ void lc_out(Linear a, const H8* x, const float* scale, BF* logits, unsigned* winners, int* invalid) {
+template<int M>
+__global__ void lc_out(Linear a, const H8* x, const float* scale, BF* logits,
+                       unsigned* winners, int* invalid, BF* candidates) {
     int t = threadIdx.x, row = blockIdx.x*32+t/4;
     auto p = static_cast<const uint4*>(a.weight)[row*4+t%4];
     int j = (t%4)*4;
-    float v = dot8(p.x,x[j])+dot8(p.y,x[j+1])+dot8(p.z,x[j+2])+dot8(p.w,x[j+3]);
-    v += __shfl_xor(v,2,4);
-    v += __shfl_xor(v,1,4);
     unsigned key = 0;
-    if (!(t%4)) {
-        float delta = round_bf(v*(fp(a.scales[row])*scale[0]));
-        BF y = bf(fp(logits[row])+delta);
-        if (!isfinite(fp(y))) atomicExch(invalid,1);
-        logits[row] = y;
-        // Signed BF16 -> monotone unsigned, treating +/-0 identically.
-        unsigned order = (y&0x8000) ? 0x8000-(y&0x7fff) : 0x8000+y;
-        key = (order<<5) | (31-t/4);
+    float base = t%4 ? 0.f : fp(logits[row]), w = t%4 ? 0.f : fp(a.scales[row]);
+    #pragma unroll
+    for (int m = 0; m < M; ++m) {
+        auto q = x+m*16+j;
+        float v = dot8(p.x,q[0])+dot8(p.y,q[1])+dot8(p.z,q[2])+dot8(p.w,q[3]);
+        v += __shfl_xor(v,2,4);
+        v += __shfl_xor(v,1,4);
+        if (!(t%4)) {
+            float delta = round_bf(v*(w*scale[m]));
+            BF y = bf(base+delta);
+            if (!isfinite(fp(y))) atomicExch(invalid,1);
+            if (m+1 < M) candidates[m*vocab+row] = y;
+            else {
+                logits[row] = y;
+                // Signed BF16 -> monotone unsigned, treating +/-0 identically.
+                unsigned order = (y&0x8000) ? 0x8000-(y&0x7fff) : 0x8000+y;
+                key = (order<<5) | (31-t/4);
+            }
+        }
     }
     __shared__ unsigned partial[4];
     for (int i = 16; i >= 4; i >>= 1) key = max(key,__shfl_xor(key,i,32));
     if (!(t%32)) partial[t/32] = key;
     __syncthreads();
     if (!t) winners[blockIdx.x] = max(max(partial[0],partial[1]),max(partial[2],partial[3]));
+}
+
+// Two-level full-vocabulary log-sum-exp and stable top B. Special IDs
+// participate in the normalizer, but cannot create unsafe verifier rows.
+constexpr int lc_tiles = vocab/1024;
+static_assert(vocab == lc_tiles*1024 && lc_tiles <= 128);
+struct Tile {
+    float peak, sum;
+    int id[4];
+    float value[4];
+};
+
+template<int B>
+struct BeamScratch {
+    Tile tile[B][lc_tiles];
+    lc::Children row[B];
+    BeamPath paths[2][B];
+};
+
+template<int B>
+__global__ void shortlist(const BF* logits, BeamScratch<B>* work) {
+    int t = threadIdx.x;
+    auto& tile = work->tile[blockIdx.y][blockIdx.x];
+    int base = blockIdx.x*1024+t;
+    float v[4], peak = -INFINITY;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        v[i] = fp(logits[blockIdx.y*vocab+base+i*256]);
+        peak = fmaxf(peak,v[i]);
+    }
+    peak = reduce<true>(peak);
+    float sum = 0;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        sum += expf(v[i]-peak);
+        if (base+i*256 >= 120000) v[i] = -INFINITY;
+    }
+    sum = reduce(sum);
+    if (!t) {
+        tile.peak = peak;
+        tile.sum = sum;
+    }
+    for (int k = 0; k < B; ++k) {
+        int j = 0;
+        #pragma unroll
+        for (int i = 1; i < 4; ++i)
+            if (v[i] > v[j]) j = i;
+        float high = reduce<true>(v[j]);
+        int id = base+j*256;
+        int best = -int(reduce<true>(v[j] == high && isfinite(high) ? -float(id) : -float(vocab)));
+        if (!t) {
+            tile.value[k] = high;
+            tile.id[k] = best;
+        }
+        if (id == best) v[j] = -INFINITY;
+    }
+}
+
+template<int B>
+__global__ void normalize_candidates(BeamScratch<B>* work, int* invalid) {
+    int t = threadIdx.x;
+    const Tile& tile = work->tile[blockIdx.x][t < lc_tiles ? t : 0];
+    auto& row = work->row[blockIdx.x];
+    float peak = reduce<true>(t < lc_tiles ? tile.peak : -INFINITY);
+    float log_sum = logf(reduce(t < lc_tiles ? tile.sum*expf(tile.peak-peak) : 0.f));
+    int j = 0;
+    for (int k = 0; k < B; ++k) {
+        float v = t < lc_tiles ? tile.value[j] : -INFINITY;
+        float high = reduce<true>(v);
+        int id = -int(reduce<true>(v == high ? -float(tile.id[j]) : -float(vocab)));
+        if (!t) {
+            float p = (high-peak)-log_sum;
+            bool valid = isfinite(p) && unsigned(id) < 120000;
+            if (!valid) atomicExch(invalid,1);
+            row.id[k] = valid ? id : 0; // stay in bounds until collect rejects
+            row.logp[k] = valid ? p : 0.f;
+        }
+        if (tile.id[j] == id) ++j;
+    }
+}
+
+template<int B>
+__global__ void prune(BeamScratch<B>* work, DraftResult* result, int slot) {
+    auto next = work->paths[slot%2];
+    lc::advance<B>(slot,work->paths[1-slot%2],work->row,next);
+    result->proposals.winner[slot] = next[0];
+    result->proposals.beam = B;
 }
 
 __global__ void best_id(const unsigned* winners, DraftResult* result, int slot) {
