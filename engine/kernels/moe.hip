@@ -8,6 +8,7 @@ constexpr int threads = 128;
 template<int B, bool Down>
 __global__ __launch_bounds__(threads) void project(MoE p, int first) {
     const Job& j = p.jobs[first + blockIdx.y];
+    if (!j.count) return; // masked route in a fixed-grid VRAM screen
     const auto e = p.expert(j.expert);
     int row = (blockIdx.x*threads + threadIdx.x) / lanes;
     int lane = threadIdx.x % lanes;
@@ -52,6 +53,25 @@ __global__ __launch_bounds__(threads) void project(MoE p, int first) {
     }
 }
 
+// Select top-16 including bias. Preserve the original denominator, then
+// drop nonlocal contributions. No host router packet or CPU expert pointers.
+__global__ void hot_routes(const float* logits, const float* bias, const ExpertView* views,
+                           Job* jobs, float* gains) {
+    __shared__ float scores[experts], prob[routes];
+    int e = threadIdx.x, b = blockIdx.x;
+    float p = sigmoid(logits[b*experts+e]), score = p+bias[e];
+    scores[e] = isfinite(score) ? score : -INFINITY;
+    __syncthreads();
+    int rank = screen_route(scores,e,b,views,jobs);
+    if (rank < routes) prob[rank] = isfinite(p) ? p : 0.f;
+    __syncthreads();
+    if (e < routes) {
+        float total = 0;
+        for (float v : prob) total += v;
+        gains[b*routes+e] = (prob[e]/(total+1.e-20f))*3.998f;
+    }
+}
+
 __global__ void combine(MoE p) {
     int i = blockIdx.x * threads + threadIdx.x;
     int token = i / dim;
@@ -84,6 +104,19 @@ __global__ void add(const float* peer, float* out) {
     out[i] += peer[i];
 }
 } // namespace
+
+void gpu_hot(const float* logits, const float* bias, Job* jobs, float* gains,
+             MoE p, int batch, hipStream_t stream) {
+    p.jobs = jobs;
+    p.gains = gains;
+    hot_routes<<<batch,experts,0,stream>>>(logits,bias,p.views,jobs,gains);
+    auto rc = hipMemsetAsync(p.part,0,batch*routes*dim*sizeof(float),stream);
+    if (rc != hipSuccess) throw std::runtime_error(hipGetErrorString(rc));
+    dim3 grid(dim*lanes/threads,batch*routes);
+    project<1,false><<<grid,threads,0,stream>>>(p,0);
+    project<1,true><<<grid,threads,0,stream>>>(p,0);
+    combine<<<batch*dim/threads,threads,0,stream>>>(p);
+}
 
 // Flat expert-major 8-route tiles. Keep route indices global: a cold
 // weight slot can be reused immediately after its two projections finish.

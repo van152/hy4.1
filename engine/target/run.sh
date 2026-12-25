@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # spec: adaptive generation. check/check8: paired serial reference vs adaptive/full.
+# HY4_TOPOLOGY=A0 (default) | B25 (single tail E, CPU cold, prompt tiles <=8).
+# HY4_VRAM_CASCADE=1: full DFly -> local hot screen -> exact surviving prefix.
+# Example: HY4_TOPOLOGY=B25 HY4_KV=bf16 HY4_VRAM_CASCADE=1 bash run.sh check8 12 802 8778
 # audit: paired serial pre/post-norm proposals. serve [capacity]: locked loopback smoke.
 # bash engine/target/run.sh parity | bench [blocks] | speed [blocks] | decode N ID...
 # HY4_EXPERT_MAP=k1|k8 (live marginal slots), hot|block8 (fixed L8), prefix or file.
@@ -37,6 +40,10 @@ if [[ ${HOT:-0} == 1 && -z ${HY4_RANKS:-} ]]; then
         "${PYTHON:-$oracle/.small/bin/python}" rank.py > "$HY4_RANKS"
 fi
 
+# Filter a complete training order per owner; fixed A0 maps cannot migrate.
+if [[ ${HY4_TOPOLOGY:-A0} == B25 && -z ${HY4_EXPERT_MAP:-} && -z ${HY4_EXPERT_ORDER:-} && -z ${HY4_RANKS:-} ]]; then
+    HY4_EXPERT_MAP=k1
+fi
 case ${HY4_EXPERT_MAP:-prefix} in
     prefix) unset HY4_EXPERT_MAP ;;
     k1|k8)
@@ -100,7 +107,7 @@ if [[ $1 == parity ]]; then
     echo "trace $dir" >&2
     set -- parity "$dir"
 fi
-python3 "$q/cache/gpu_lock.py" --owner L13-grand-unification-v1 -- timeout 30s \
+python3 "$q/cache/gpu_lock.py" --owner L17-vram-cascade-and-b25 -- timeout 30s \
     bash -c '
         set -eu
         guard locked

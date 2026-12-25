@@ -1,11 +1,24 @@
 #pragma once
 #include "../kv.hpp"
+#include "../core/expert_plan.hpp"
 #include "../runtime/cache.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <sstream>
 
 namespace hy4::target {
+inline Topology topology(const char* arg) {
+    if (!arg || std::string(arg) == "A0") return Topology::A0;
+    if (std::string(arg) == "B25") return Topology::B25;
+    throw std::invalid_argument("HY4_TOPOLOGY: A0 | B25");
+}
+
+inline bool cascade(const char* arg) {
+    if (!arg || std::string(arg) == "0") return false;
+    if (std::string(arg) == "1") return true;
+    throw std::invalid_argument("HY4_VRAM_CASCADE: 0 | 1");
+}
+
 struct Layout {
     int capacity, chunk;
     KVFormat format;
@@ -32,9 +45,45 @@ struct Layout {
         return bytes;
     }
 
+    // Wave 10 S+ is a ceiling, not evidence of available memory. Charge
+    // compact KV here; the live check below also covers L13's FP32 IndexPool,
+    // angle tables, linear short SWA and actual per-device scratch.
+    size_t compact(int d, bool draft) const {
+        size_t n = capacity;
+        size_t sparse = n*kv_stride(format)+256*((n+3)/4+12);
+        size_t window = std::min(n,size_t(520))*kv_stride(layer_format(format,false));
+        return d ? 5*sparse+12*window+(draft ? 5*9*2048*4 : 0)
+                 : 7*sparse+18*window;
+    }
+    void reserve_split(Budget& b) const {
+        constexpr size_t total[] = {17095983104,17163091968};
+        constexpr size_t baseline[] = {60018688,892379136};
+        const size_t fixed[] = {5124006312,6001994940ULL-(b.omit_draft ? 1277709840 : 0)};
+        const size_t workspace[] = {384*MiB,256*MiB};
+        Layout limit = *this;
+        if (!b.reinvest && format == KVFormat::q8_0_v1) limit.format = KVFormat::bf16;
+        b.gpu_overhead = std::max(b.gpu_overhead,512*MiB);
+        for (int d : {0,1}) {
+            size_t kv = limit.compact(d,!b.omit_draft);
+            size_t extra = 768*MiB+(d && !b.omit_draft ? 40*MiB : 0);
+            size_t fees = baseline[d]+fixed[d]+kv+extra+workspace[d]+512*MiB;
+            if (fees > total[d]) throw std::runtime_error("B25 S+ fixed cost exceeds VRAM");
+            b.slot_cap[d] = std::min((total[d]-fees)/expert_bytes,b.base_slots[d]);
+            // Decode-width target tiles only. Each device uses <64 MiB for
+            // queues, MoE, selected IDs and projections beyond cache().
+            size_t actual = limit.cache(d ? split_layer : 0,d ? runtime::layers : split_layer);
+            size_t required = extra+std::max(kv+workspace[d],actual+64*MiB);
+            b.gpu_reserve[d] = std::max(b.gpu_reserve[d],required);
+        }
+        b.host_limit = std::min(b.host_limit,57*GiB);
+        b.host_reserve = std::max(b.host_reserve,2*GiB+512*MiB);
+        b.kv_credit = 0; // already counted independently on each card
+    }
+
     void reserve(Budget& b) const {
         if (capacity < 1 || capacity > 131072 || chunk < 0 || chunk > 1024)
             throw std::invalid_argument("invalid session geometry");
+        if (b.topology == Topology::B25) return reserve_split(b);
         const size_t bulk = chunk ? 112*MiB+chunk*768*KiB : 0;
         // Keep the same safety and workspace above both formats. The credit
         // is a partition of GPU0's real free space, never added to free VRAM.

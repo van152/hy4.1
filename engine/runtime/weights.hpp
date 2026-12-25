@@ -5,7 +5,7 @@
 
 namespace hy4::runtime {
 
-// Keep the binding device current. L1 resident: GPU0; standalone: GPU0 or GPU1.
+// Keep the binding device current. Resident DFly: target tail; standalone: GPU0 or GPU1.
 // Bind L1 views in production or load only the requested subset standalone.
 // Catalog, optional Model, then Weights must outlive their consumers.
 class Weights {

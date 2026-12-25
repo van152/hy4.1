@@ -1,6 +1,7 @@
 // c++ -std=c++17 -O2 -Wall -Wextra test_decode.cpp -o build/test_decode
 #include "../server/worker.hpp"
 #include <iostream>
+#include <numeric>
 
 using namespace hy4;
 using namespace hy4::target;
@@ -18,6 +19,17 @@ struct Fake {
     std::vector<float> hidden = std::vector<float>(max_batch*runtime::width*2);
     float taps[runtime::layers]{};
     int selected[runtime::layers]{};
+
+    int device = 0, screen_calls = 0, next_rows = 0, exact_rows = 0;
+    unsigned reject_mask = 0;
+    int screen(const int* inputs, int rows) {
+        check(k && rows > 1 && rows <= max_batch && !next_rows,"bad screen");
+        check(inputs[0] == next(ids.back()),"wrong pending anchor");
+        ++screen_calls;
+        k = 0; // the borrowed capture has been overwritten by the scratch pass
+        next_rows = screen_width(reject_mask,rows);
+        return next_rows;
+    }
 
     int chunk = 0, bulk_rows = 0;
     int chunk_size() const { return chunk; }
@@ -37,6 +49,7 @@ struct Fake {
     }
     Capture capture() {
         Capture c{hidden.data(),hidden.data()+runtime::width*max_batch,{},length(),k};
+        c.device = device;
         for (int l = 0; l < runtime::layers; ++l) {
             c.kv[l] = {taps+l,KVFormat::fp32,length()};
             if (length() > runtime::topk) c.selected[l] = selected+l;
@@ -57,6 +70,11 @@ struct Fake {
     }
     std::vector<float> append(std::vector<int> block, void*, int, StepStats* stats) {
         k = int(block.size());
+        if (next_rows) {
+            check(k == next_rows,"exact append must see only the surviving prefix");
+            exact_rows += k;
+            next_rows = 0;
+        }
         check(k > 0 && k <= max_batch,"bad width");
         std::vector<float> rows(k*runtime::vocab);
         for (int i = 0; i < k; ++i) {
@@ -69,7 +87,91 @@ struct Fake {
     }
 };
 
+void hot_routes() {
+    std::array<ExpertView,experts> local{};
+    uint32_t sentinel[1][dim/8]{};
+    std::array<Job,max_batch*routes> jobs{};
+    std::array<int,experts> ids;
+    float scores[experts];
+    for (int mode : {1,2,0}) {
+        for (int e = 0; e < experts; ++e)
+            local[e].gu = mode == 1 || (mode == 2 && e%3) ? sentinel : nullptr;
+        for (int b = 0; b < max_batch; ++b) {
+            for (int e = 0; e < experts; ++e) scores[e] = (b*e*7)%91;
+            std::iota(ids.begin(),ids.end(),0);
+            std::stable_sort(ids.begin(),ids.end(),[&](int x,int y){return scores[x]>scores[y];});
+            for (int e = experts; e-- > 0;) screen_route(scores,e,b,local.data(),jobs.data());
+            for (int k = 0; k < routes; ++k) {
+                int r = b*routes+k;
+                const Job& j = jobs[r];
+                check(j.expert==ids[k] && j.route[0]==r && j.count==int(local[ids[k]].gu!=nullptr),
+                      "top-16 tie, nonlocal expert or stale job");
+            }
+        }
+    }
+}
+
+void cascade_checks() {
+    for (int n = 1; n <= max_batch; ++n)
+        for (unsigned m = 0; m < 128; ++m) {
+            int keep = 1;
+            while (keep < n && !(m & (1u<<(keep-1)))) ++keep;
+            check(screen_width(m,n) == keep,"noncontiguous screen prefix");
+        }
+    Fake ref;
+    auto serial = drive(ref,{1},19,{},{});
+    // All combinations of proxy cutoff and first true target disagreement.
+    // A false negative costs only width; a false positive must still rewind.
+    int rollbacks = 0, pruned = 0;
+    for (int keep = 1; keep <= max_batch; ++keep)
+        for (int wrong = 1; wrong <= max_batch; ++wrong) {
+            Fake f;
+            f.device = 1;
+            f.reject_mask = 1u<<(keep-1);
+            Options opt;
+            opt.cascade = true;
+            auto got = drive(f,{1},19,[&](int anchor,const runtime::TargetPrefix& p,double*) {
+                check(p.device == 1 && p.length == f.length() && f.k &&
+                      p.hidden == f.capture().hidden+(f.k-1)*runtime::width,"proxy leaked into DFly");
+                runtime::Proposal d{};
+                for (int j = 1; j < max_batch; ++j) {
+                    anchor = Fake::next(anchor);
+                    d.ids[j-1] = j == wrong ? 111 : anchor;
+                }
+                return d;
+            },opt);
+            check(f.screen_calls && !f.next_rows && f.exact_rows,"missing cascade stage");
+            check(got.tokens == serial.tokens && f.ids == ref.ids,"cascade greedy or history mismatch");
+            const auto& r = got.rounds.front();
+            check(r.proposed_rows == max_batch && int(r.predictions.size()) == keep &&
+                  r.committed == std::min(keep,wrong),"wrong cutoff, rejection or bonus");
+            check(r.stats.cold_jobs == size_t(300+200*(keep-1)),"charged a pruned panel");
+            pruned += max_batch-keep;
+            rollbacks += f.dropped > 0;
+        }
+    check(rollbacks == 28 && pruned == 224,"missing rollback/trim coverage");
+    Fake f;
+    Options opt;
+    opt.cascade = true;
+    auto draft = [](int a,const runtime::TargetPrefix&,double*) {
+        runtime::Proposal d{};
+        for (int& id : d.ids) id = ++a;
+        return d;
+    };
+    auto stopped = drive(f,{eos-4},10,draft,opt);
+    check(stopped.tokens.back()==eos && f.ids.back()==eos-1 && f.screen_calls==1,
+          "cascade EOS not scored by exact target");
+    f.rewind(0);
+    opt.progress = [](const int*,int n) { return n < 2; };
+    auto cancel = drive(f,{1},9,draft,opt);
+    check(cancel.cancelled && f.length()==0,"cascade cancellation");
+    std::cout << "cascade 64 cases, " << rollbacks << " rollback cases, " << pruned
+              << " first-round rows pruned PASS\n";
+}
+
 void run() {
+    hot_routes();
+    cascade_checks();
     Fake f;
     int calls = 0;
     bool wrong = true;

@@ -53,6 +53,7 @@ struct Measurement {
              << R"(,"aio_wait_us":)" << stats.aio_wait_us << R"(,"cpu_us":)" << stats.cpu_us
              << R"(,"cold_bytes":)" << stats.cold_jobs*sizeof(Expert)
              << R"(,"copy_bytes":)" << stats.bytes
+             << R"(,"data_legs":)" << stats.data_legs << R"(,"copies":)" << stats.copies
              << R"(,"graph_launches":)" << stats.graph_launches
              << R"(,"graph_build_us":)" << stats.graph_build_us;
         if (!profile) {
@@ -129,17 +130,24 @@ void exercise(Target& target, const vector<int>& prompt, int blocks, const Trace
 }
 
 void report(const Generation& g, const string& mode) {
-    size_t cold = 0, copies = 0, waits = 0;
+    size_t cold = 0, copies = 0, waits = 0, screened = 0, pruned = 0, legs = 0;
+    double screen_us = 0;
     double cpu = 0, sync = 0;
     for (const auto& r : g.rounds) {
         cold += r.stats.cold_jobs*sizeof(Expert);
         copies += r.stats.bytes;
         waits += r.stats.waits;
+        legs += r.stats.data_legs;
+        screen_us += r.screen_us;
+        if (r.screen_us) ++screened;
+        pruned += r.proposed_rows-r.predictions.size();
         cpu += r.stats.cpu_us;
         sync += r.stats.wait_us;
         if (mode == "serial") continue;
         cout << R"({"pos":)" << r.position << R"(,"anchor":)" << r.anchor
              << R"(,"width":)" << r.predictions.size() << R"(,"commit":)" << r.committed
+             << R"(,"proposed_rows":)" << r.proposed_rows << R"(,"screen_us":)" << r.screen_us
+             << R"(,"data_legs":)" << r.stats.data_legs << R"(,"copies":)" << r.stats.copies
              << R"(,"suffix_order":)" << r.suffix_order << R"(,"shared":)" << r.shared
              << R"(,"agreement":)" << r.agreement << R"(,"price":)" << r.price
              << R"(,"forecast_bytes":)" << r.forecast_bytes << R"(,"draft_us":)" << r.draft_us
@@ -168,6 +176,9 @@ void report(const Generation& g, const string& mode) {
          << R"(,"wall_us":)" << g.decode_us << R"(,"cpu_us":)" << cpu
          << R"(,"sync_us":)" << sync << R"(,"waits":)" << waits
          << R"(,"cold_bytes":)" << cold << R"(,"copy_bytes":)" << copies
+         << R"(,"data_legs":)" << legs << R"(,"screen_rounds":)" << screened
+         << R"(,"screen_us":)" << screen_us << R"(,"pruned_rows":)" << pruned
+         << R"(,"screen_d2h_bytes":)" << screened*sizeof(unsigned)
          << R"(,"tok_s":)" << (decoded ? 1e6*decoded/g.decode_us : 0.)
          << R"(,"AL":)" << (decoded ? double(decoded)/g.rounds.size() : 0.)
          << R"(,"tokens":)";
@@ -221,12 +232,17 @@ int main(int argc, char** argv) try {
             throw std::invalid_argument("invalid decode length");
     } else throw std::invalid_argument("bad target arguments");
     int cap = worker ? count : std::max(512,int(prompt.size())+count);
+    auto topo = topology(std::getenv("HY4_TOPOLOGY"));
+    bool screening = cascade(std::getenv("HY4_VRAM_CASCADE")) && speculative && mode != "audit";
     Config cfg;
+    if (topo == Topology::B25) cfg.policy = prefill::Policy::cpu;
     cfg.format = kv_format(cap);
     cfg.chunk = cap > 4096 ? 128 : 0;
     if (auto arg = std::getenv("HY4_CHUNK")) cfg.chunk = number(arg);
     if (auto arg = std::getenv("HY4_COLD")) {
         string policy(arg);
+        if (topo == Topology::B25 && policy != "cpu")
+            throw std::invalid_argument("B25 only supports owner-local + CPU cold");
         if (policy == "cpu") cfg.policy = prefill::Policy::cpu;
         else if (policy == "stream") cfg.policy = prefill::Policy::stream;
         else if (policy != "split") throw std::invalid_argument("HY4_COLD: cpu | split | stream");
@@ -236,7 +252,8 @@ int main(int argc, char** argv) try {
     Monitor monitor;
     auto start = Clock::now();
     Budget budget;
-    budget.readers = 10;
+    budget.topology = topo;
+    budget.readers = topo == Topology::B25 ? 12 : 10;
     budget.omit_vision = true;
     budget.omit_draft = !speculative;
     budget.gpu_overhead = 512*MiB;
@@ -253,7 +270,11 @@ int main(int argc, char** argv) try {
     Model model(catalog,budget);
     auto& p = model.placement();
     cout << R"({"load_s":)" << elapsed(start)/1e6 << R"(,"ranked":)" << !budget.expert_rank.empty();
-    if (budget.expert_map.empty() && budget.expert_order.empty())
+    cout << R"(,"topology":")" << (topo == Topology::B25 ? "B25" : "A0")
+         << R"(","vram_cascade":)" << screening;
+    if (topo == Topology::B25)
+        cout << R"(,"slot_cap":[)" << budget.slot_cap[0] << ',' << budget.slot_cap[1] << ']';
+    if (topo == Topology::A0 && budget.expert_map.empty() && budget.expert_order.empty())
         cout << R"(,"experts":[)" << p.gpu_experts[0] << ',' << p.gpu_experts[1] << ','
              << experts-p.gpu_experts[0]-p.gpu_experts[1] << ']';
     cout << R"(,"expert_slots":[)" << p.gpu_slots[0] << ',' << p.gpu_slots[1] << ','
@@ -264,18 +285,34 @@ int main(int argc, char** argv) try {
          << R"(,"kv_credit":)" << budget.kv_credit << "}\n";
     Target target(catalog,model,cap,{},{},cfg);
     if (const char* graphs = std::getenv("HY4_GRAPH")) target.enable_graphs(string(graphs) == "1");
+    // Re-sample after materializing both target workspaces and, if present,
+    // tail draft scratch. Never publish a worker that spent the safety band.
+    auto check_headroom = [&] {
+        if (topo != Topology::B25) return;
+        for (int d : {0,1}) {
+            auto info = gpu_info(d);
+            if (std::min(info.hip_free,info.total-info.used) < 768*MiB)
+                throw std::runtime_error("B25 safety reserve exhausted on "+info.name);
+        }
+        if (available_ram() < 2*GiB) throw std::runtime_error("B25 RAM reserve exhausted");
+    };
+    if (!speculative) check_headroom();
     affinity.restore();
     if (speculative) {
-        HY4_HIP(hipSetDevice(0));
+        HY4_HIP(hipSetDevice(target.tail()));
         hy4::runtime::Weights w(catalog,&model);
         hy4::runtime::DFly draft(w);
+        check_headroom();
         if (worker) {
             hy4::server::serve(target,cap,[&](const vector<int>& ids, int n, const Options& opt) {
-                return generate(target,ids,n,&draft,opt);
+                auto options = opt;
+                options.cascade = screening;
+                return generate(target,ids,n,&draft,options);
             },std::cin,cout);
             return 0;
         }
         Options opt;
+        opt.cascade = screening;
         opt.adaptive = mode != "check8";
         opt.audit = mode == "audit";
         if (const char* input = std::getenv("HY4_PRE_NORM")) opt.pre_norm = string(input) == "1";
@@ -292,7 +329,7 @@ int main(int argc, char** argv) try {
             target.rewind(0);
         }
         auto result = generate(target,prompt,count,&draft,opt);
-        report(result,mode == "check8" ? "full" : "adaptive");
+        report(result,screening ? "cascade" : mode == "check8" ? "full" : "adaptive");
         if (mode != "spec") {
             if (reference.tokens != result.tokens)
                 throw std::runtime_error("speculative greedy mismatch");

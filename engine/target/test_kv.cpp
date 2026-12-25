@@ -1,4 +1,5 @@
 #include "layout.hpp"
+#include "state.hpp"
 #include "../core/expert_plan.hpp"
 #include "../prefill/history.hpp"
 #include <fstream>
@@ -146,16 +147,141 @@ void geometry() {
                 ring[i%cap] = i;
                 keys[i%l.key_rows()] = i;
             }
-            for (int accepted = 0; accepted <= 8; ++accepted) {
-                int end = pos+accepted, first = std::max(0,end-512);
-                for (int i = first; i < end; ++i)
-                    check(ring[causal_slot(end,512,cap,i-first)] == i,"evicted live row");
-                check(causal_slot(end,512,cap,end-first) == -1,"unmasked future");
-                prefill::Groups g(end,8);
-                for (int j = 4*g.first; j < end; ++j)
-                    check(keys[j%l.key_rows()] == j,"lost unsealed group");
+            for (int width = 1; width <= 8; ++width) {
+                // A seven-query screen dirties the speculative tail. Exact
+                // verification overwrites only its own (possibly shorter)
+                // prefix. Neither proxy nor rejected rows can leak on reuse.
+                for (int i = pos; i < pos+7; ++i)
+                    ring[i%cap] = keys[i%l.key_rows()] = -2;
+                for (int i = pos; i < pos+width; ++i)
+                    ring[i%cap] = keys[i%l.key_rows()] = i;
+                for (int accepted = 0; accepted <= width; ++accepted) {
+                    int end = pos+accepted, first = std::max(0,end-512);
+                    for (int i = first; i < end; ++i)
+                        check(ring[causal_slot(end,512,cap,i-first)] == i,"evicted live row");
+                    check(causal_slot(end,512,cap,end-first) == -1,"unmasked future");
+                    prefill::Groups g(end,8);
+                    for (int j = 4*g.first; j < end; ++j)
+                        check(keys[j%l.key_rows()] == j,"lost unsealed group");
+                }
             }
         }
+    }
+}
+
+void split(const char* path) {
+    using namespace target;
+    constexpr auto B = Topology::B25;
+    check(topology(nullptr)==Topology::A0 && topology("B25")==B && topology("A0")==Topology::A0 &&
+          !cascade(nullptr) && !cascade("0") && cascade("1"),"runtime defaults");
+    int dsa[2]{}, moe[2]{}, a0 = 0, b25 = 2*bridge_legs;
+    for (int l = 0; l < runtime::layers; ++l) {
+        int owner = layer_device(B,l);
+        check(hot_device(B,"model.layers."+std::to_string(l)+".self_attn.q_a_proj.weight")==owner,
+              "misplaced layer");
+        dsa[owner] += runtime::dsa(l);
+        if (!l) continue;
+        ++moe[owner];
+        a0 += moe_legs(true);
+        b25 += moe_legs(false);
+    }
+    check(a0==164 && b25==86 && moe[0]==24 && moe[1]==17 && dsa[0]==7 && dsa[1]==5,
+          "wrong cut or transfer budget");
+    for (int l : runtime::shared_layers)
+        check(runtime::dsa(l) && layer_device(B,l)==1,"nonlocal tap");
+    for (auto name : {"model.embed_tokens.weight","model.dfly_layers.lm_head.weight",
+                      "model.hc_head.hc_head_fn","model.norm.weight","lm_head.weight"})
+        check(hot_device(B,name)==1 && hot_device(Topology::A0,name)==0,"tail placement");
+    struct Case { int n; KVFormat kv; size_t a,b; };
+    for (auto t : {Case{4096,KVFormat::bf16,2773,2351}, Case{4096,KVFormat::q8_0_v1,2777,2354},
+                   Case{32768,KVFormat::bf16,2706,2304}, Case{32768,KVFormat::q8_0_v1,2736,2325},
+                   Case{131072,KVFormat::bf16,2477,2140}, Case{131072,KVFormat::q8_0_v1,2597,2226}}) {
+        Budget b;
+        b.topology = B;
+        b.readers = 12;
+        Layout layout{t.n,t.n>4096?128:0,t.kv};
+        layout.reserve(b);
+        check(b.slot_cap==std::array<size_t,2>{t.a,t.b},"S+ physical caps");
+        auto need = (moe_layers*experts-t.a-t.b)*expert_bytes+b.readers*reader_scratch;
+        check(ram_fits(b.host_limit,need,b.host_reserve)==(t.n!=131072),"RAM pass/fail");
+        std::array<size_t,2> room{};
+        for (int d : {0,1}) {
+            size_t fixed = d ? 6001994940 : 5124006312;
+            size_t total = d ? 17163091968 : 17095983104;
+            size_t used = d ? 892379136 : 60018688;
+            room[d] = expert_room(b,d,fixed,total,used,total);
+            check(room[d]/expert_bytes==b.slot_cap[d],"live room differs from planning snapshot");
+            auto fit = fixed+b.gpu_reserve[d]+b.gpu_overhead+b.slot_cap[d]*expert_bytes;
+            for (bool hip : {false,true}) {
+                auto room_at = [&](size_t free) {
+                    return expert_room(b,d,fixed,total,hip ? 0 : total-free,hip ? free : total);
+                };
+                check(room_at(fit-1)/expert_bytes==b.slot_cap[d]-1 &&
+                      room_at(fit)/expert_bytes==b.slot_cap[d] &&
+                      room_at(total)/expert_bytes==b.slot_cap[d],"B25 pressure or cap");
+            }
+        }
+        Placement p;
+        plan_split(nullptr,p,b,room);
+        check_split(p);
+        check(p.gpu_slots==b.slot_cap,"partial stripe dropped");
+        check_slots(p,room,moe_layers*experts);
+        if (!path) std::cout << "B25 " << t.n << ' ' << name(t.kv) << " slots=" << t.a << '/'
+                             << t.b << " RAM_fit=" << (t.n!=131072) << '\n';
+    }
+    Budget b;
+    b.topology = B;
+    Layout{4096,0,KVFormat::bf16}.reserve(b);
+    std::stringstream order;
+    if (path) {
+        std::ifstream file(path);
+        if (!file) throw std::runtime_error("cannot open order");
+        order << file.rdbuf();
+    } else {
+        // Exhaust the VII quota before the first GPU0 ID.
+        for (int i = moe_layers*experts; i-- > 0;) order << i << ' ';
+    }
+    Placement p;
+    plan_split(&order,p,b,{2773*expert_bytes,2351*expert_bytes});
+    check_split(p);
+    check(p.gpu_slots==b.slot_cap,"owner filter failed to fill both cards");
+    if (path) {
+        for (auto& row : p.owner) {
+            for (int id : row) std::cout << (id==host ? 2 : id);
+            std::cout << '\n';
+        }
+    } else {
+        for (int l = 0; l < moe_layers; ++l)
+            for (int id = 0; id < experts; ++id) {
+                int rank = (l < 24 ? 24 : 41)*experts-1-(l*experts+id);
+                int owner = l<24 ? 0 : 1;
+                check(p.owner[l][id]==(size_t(rank)<b.slot_cap[owner] ? owner : host),"wrong hot ID");
+            }
+        std::cout << "full-touch legs A0=" << a0 << " B25=" << b25 << " PASS\n";
+    }
+    // Quotas must still bind if the caller supplies too much room.
+    for (int l = 1; l <= moe_layers; ++l)
+        for (int e = 0; e < experts; ++e) b.expert_rank[l][e] = experts-1-e;
+    plan_split(nullptr,p,b,{16*GiB,16*GiB});
+    check_split(p);
+    check(p.gpu_slots==b.slot_cap,"unbounded hot rank");
+    for (const auto& row : p.owner)
+        check(row.front()==host && row.back()!=host,"rank inversion");
+    p.owner[0][0] = 1;
+    try { check_split(p); throw std::runtime_error("accepted remote B25 map"); }
+    catch (const std::invalid_argument&) {}
+    b.expert_rank.clear();
+    std::istringstream duplicate("1 1");
+    try { plan_split(&duplicate,p,b,{0,0}); throw std::runtime_error("duplicate B25 order"); }
+    catch (const std::invalid_argument&) {}
+    if (!path) {
+        b.reinvest = false;
+        Layout{4096,0,KVFormat::q8_0_v1}.reserve(b);
+        check(b.slot_cap==std::array<size_t,2>{2773,2351},"B25 frozen Q8 baseline");
+        try { topology("B26"); throw std::runtime_error("unknown topology"); }
+        catch (const std::invalid_argument&) {}
+        try { cascade("true"); throw std::runtime_error("unknown cascade"); }
+        catch (const std::invalid_argument&) {}
     }
 }
 
@@ -184,7 +310,7 @@ void allocation(const char* path) {
         Layout{131072,128,f}.reserve(budget);
         std::array<size_t,2> room{
             expert_room(budget,0,hot,total,total-free0,total),
-            expert_room(budget,1,hot,total,0,free1)};
+            expert_room(budget,1,0,total,0,free1)};
         std::istringstream in(synthetic.str());
         Placement p;
         plan_hot(in,p,budget,room);
@@ -223,7 +349,7 @@ void allocation(const char* path) {
         check(fit <= total,"test device too small");
         for (bool physical : {false,true}) {
             auto available = [&](size_t free) {
-                return expert_room(b,d,hot,total,physical ? total-free : 0,physical ? total : free);
+                return expert_room(b,d,d ? 0 : hot,total,physical ? total-free : 0,physical ? total : free);
             };
             std::array<size_t,2> room{total,total};
             room[d] = available(fit);
@@ -245,6 +371,8 @@ void allocation(const char* path) {
 
 int main(int argc, char** argv) try {
     if (argc == 2) { allocation(argv[1]); return 0; }
+    if (argc == 3 && std::string(argv[1])=="b25") { split(argv[2]); return 0; }
+    split(nullptr);
     geometry();
     allocation(nullptr);
     accuracy();

@@ -12,11 +12,11 @@ string tag(int i) { return "L"+to_string(i)+"."; }
 // split count warms the exact kernel path; the next captures and launches.
 // A new append has already retired all previous launches on this stream.
 struct Segment {
-    int tiles = 0;
+    int tiles = 0, device = 0;
     hipGraphExec_t exec{};
     HC hc{};
     ~Segment() {
-        if (exec) { (void)hipSetDevice(0); (void)hipGraphExecDestroy(exec); }
+        if (exec) { (void)hipSetDevice(device); (void)hipGraphExecDestroy(exec); }
     }
     template<class F> HC run(const Run& r, F work) {
         int splits = std::min(r.pos/64+1,8);
@@ -28,6 +28,7 @@ struct Segment {
         }
         if (!exec) {
             auto start = Clock::now();
+            HY4_HIP(hipGetDevice(&device));
             hipGraph_t graph{};
             HY4_HIP(hipStreamBeginCapture(r.s,hipStreamCaptureModeThreadLocal));
             try {
@@ -55,6 +56,8 @@ struct Segment {
 
 struct Workspace {
     Buffer<int> position{1};
+    Buffer<unsigned> rejected{1};
+    Buffer<uint16_t> rows{batch*width};
     Floats kv_row{batch*576}, keys{(batch+3)*128};
     Floats streams{batch*4*width}, mix{batch*width}, branch{batch*width};
     Floats post{batch*4}, partial{batch*9*32};
@@ -80,32 +83,29 @@ void Weights::linear(const Run& r, const string& path, const float* x, float* y,
     }
 }
 
-struct Target::Impl {
+namespace {
+// A Stage owns exactly its layer interval. Only the tail owns the final
+// capture and the five DFly taps. The two stages share one Engram prefetch.
+struct Stage {
     Weights w;
-    Queue queue{0};
+    int first, end;
+    Queue queue;
     Context cache;
     Floats scores;
     Buffer<int> ids;
-    prefill::Stats counters;
-    std::unique_ptr<prefill::Engine> bulk;
-    int chunk;
-    int* selection(int i, int b) const { return ids.p+(i*batch+b)*2048; }
+    int* selection(int i, int b) const { return ids.p+((i-first)*batch+b)*2048; }
     Workspace a;
     Memory memory;
-    Routing routing;
-    vector<int>& history;
-    std::shared_ptr<uint64_t> epoch = std::make_shared<uint64_t>(1);
-    int last = 0;
+    Routing& routing;
     bool graphs = false;
     Segment swa[layers];
 
-    Impl(Weights weights, int n, PlacementFn place, RouteFn trace, Config cfg)
-        : w(weights), cache(w.c,n,cfg.chunk,cfg.format), scores(cache.groups),
-          ids(n > 2048 ? layers*batch*2048 : 1), chunk(cfg.chunk), memory(w),
-          routing(w,std::move(place),std::move(trace)), history(cache.history) {
-        if (chunk) bulk = std::make_unique<prefill::Engine>(
-            w,cache,chunk,0,layers,cfg.policy,false,counters);
-    }
+    Stage(Weights weights, int n, Config cfg, int lo, int hi, Routing& routes,
+          const std::shared_ptr<runtime::Engram>& io)
+        : w(weights), first(lo), end(hi), queue(w.device),
+          cache(w.c,n,cfg.chunk,cfg.format,lo,hi), scores(cache.groups),
+          ids(n > 2048 ? (hi-lo)*batch*2048 : 1),
+          memory(w,batch,lo,hi,io), routing(routes) {}
 
     HC hyper(const Run& r, const string& base, bool final = false) {
         int rows = final ? 4 : 8;
@@ -191,7 +191,7 @@ struct Target::Impl {
         if (r.trace && i < 3) r.dump(tag(i)+"attn_out",a.branch.p,width);
     }
 
-    void ffn(const Run& r, int i) {
+    void ffn(const Run& r, int i, bool screening) {
         auto p = prefix(i)+"mlp.";
         auto shared = [&] {
             int size = i ? dim : dense_width;
@@ -205,7 +205,10 @@ struct Target::Impl {
         // On the fast path hide shared-expert projection behind the CPU shard.
         if (!i || r.profile) r.timed(Profile::dense_shared,shared);
         if (!i) return;
-        routing.apply(r,i,a.packet.p,a.merged.p,shared);
+        if (screening) {
+            shared();
+            routing.screen(r,i,a.packet.p,a.merged.p);
+        } else routing.apply(r,i,a.packet.p,a.merged.p,shared);
         if (r.trace && i < 3) {
             r.dump(tag(i)+"merged",a.merged.p,dim);
             r.dump(tag(i)+"shared",a.shared.p,width);
@@ -237,22 +240,17 @@ struct Target::Impl {
         return hc;
     }
 
-    void layer(const Run& r, int i) {
-        memory.add(r,i,history,a.streams.p);
-        bool capture = graphs && r.k == 1 && !r.profile && !r.trace && !cache.layer[i]->dsa && cache.format == KVFormat::fp32 && cache.capacity <= 4096;
+    void layer(const Run& r, int i, const vector<int>* history) {
+        if (history) memory.add(r,i,*history,a.streams.p);
+        bool capture = history && graphs && r.k == 1 && !r.profile && !r.trace && !cache.layer[i]->dsa && cache.format == KVFormat::fp32 && cache.capacity <= 4096;
         auto hc = capture ? swa[i].run(r,[&] { return pre_route(r,i,true); })
                           : pre_route(r,i,false);
-        ffn(r,i);
+        ffn(r,i,!history);
         r.timed(Profile::ihc,[&] { hc_post(hc,a.branch.p,a.streams.p,r.k,r.s); });
         if (r.trace && i < 3) r.dump(tag(i)+"streams",a.streams.p,width*4);
     }
 
-    vector<float> forward(const Run& r, Tokens ids) {
-        r.timed(Profile::engram_io,[&] { memory.prefetch(r,history); },false);
-        r.timed(Profile::embed,[&] {
-            embed(w.bf("model.embed_tokens.weight",vocab*width),ids,a.streams.p,r.k,r.s,r.pos,a.position.p);
-        });
-        for (int i = 0; i < layers; ++i) layer(r,i);
+    void head(const Run& r) {
         r.timed(Profile::ihc,[&] {
             hyper(r,"model.hc_head.hc_head_",true);
             HY4_HIP(hipMemcpyAsync(a.branch.p,a.mix.p,r.k*width*sizeof(float),
@@ -263,6 +261,80 @@ struct Target::Impl {
         r.dump("collapsed",a.mix.p,width);
         r.dump("hidden",a.branch.p,width);
         r.timed(Profile::head,[&] { w.linear(r,"lm_head",a.branch.p,a.logits.p,vocab,width); });
+    }
+};
+
+// Synchronize each producer before switching devices. A consumer is ordered
+// on its own stream; its D2H at the next hop fences reuse of the same bounce.
+void bridge(Run& r, Pinned& stage, const void* src, Stage& dst, void* out, size_t bytes) {
+    if (bytes > stage.size()) throw std::logic_error("B25 staging");
+    r.copy(stage.data(),src,bytes,hipMemcpyDeviceToHost,r.s,true);
+    r.wait(r.s);
+    HY4_HIP(hipSetDevice(dst.w.device));
+    r.s = dst.queue.s;
+    r.copy(out,stage.data(),bytes,hipMemcpyHostToDevice,r.s,true);
+}
+
+Tokens checked(const int* ids, int n) {
+    Tokens t{};
+    if (!ids || n < 1 || n > batch) throw std::invalid_argument("target tile");
+    for (int i = 0; i < n; ++i) {
+        int id = ids[i];
+        if (id < 0 || id >= vocab || id == 120002 || id == 120120 || id == 120124)
+            throw std::invalid_argument("expected unpadded text IDs");
+        t.id[i] = id;
+    }
+    return t;
+}
+} // namespace
+
+struct Target::Impl {
+    Routing routing;
+    std::shared_ptr<runtime::Engram> io;
+    Stage front;
+    std::unique_ptr<Stage> back;
+    std::unique_ptr<Pinned> bounce;
+    vector<int>& history;
+    prefill::Stats counters;
+    std::unique_ptr<prefill::Engine> bulk;
+    std::shared_ptr<uint64_t> epoch = std::make_shared<uint64_t>(1);
+    int last = 0, chunk;
+    Stage& tail() { return back ? *back : front; }
+
+    Impl(Weights w, int n, PlacementFn place, RouteFn trace, Config cfg)
+        : routing(w,std::move(place),std::move(trace)), io(std::make_shared<runtime::Engram>(w.c)),
+          front(w,n,cfg,0,tail_device(w.m.placement().topology) ? split_layer : layers,routing,io),
+          history(front.cache.history), chunk(cfg.chunk) {
+        if (front.end == split_layer) {
+            back = std::make_unique<Stage>(Weights{w.c,w.m,1},n,cfg,split_layer,layers,routing,io);
+            bounce = std::make_unique<Pinned>(batch*4*width*sizeof(float));
+        } else if (chunk) bulk = std::make_unique<prefill::Engine>(
+            w,front.cache,chunk,0,layers,cfg.policy,false,counters);
+    }
+
+    vector<float> forward(Run r, Tokens ids, bool output) {
+        auto& t = tail();
+        auto& a = t.a;
+        const size_t initial = r.stats ? r.stats->data_legs : 0;
+        r.timed(Profile::engram_io,[&] { front.memory.prefetch(r,history); },false);
+        auto table = t.w.bf("model.embed_tokens.weight",vocab*width);
+        r.timed(Profile::embed,[&] {
+            if (back) {
+                lookup_rows(table,ids,a.rows.p,r.k,r.s,r.pos,a.position.p);
+                bridge(r,*bounce,a.rows.p,front,front.a.rows.p,r.k*width*sizeof(uint16_t));
+                expand_rows(front.a.rows.p,front.a.streams.p,r.k,r.s,r.pos,front.a.position.p);
+            } else embed(table,ids,a.streams.p,r.k,r.s,r.pos,a.position.p);
+        });
+        for (int i = 0; i < front.end; ++i) front.layer(r,i,&history);
+        if (back) {
+            bridge(r,*bounce,front.a.streams.p,t,a.streams.p,r.k*4*width*sizeof(float));
+            for (int i = t.first; i < t.end; ++i) t.layer(r,i,&history);
+            constexpr size_t legs = moe_layers*moe_legs(false)+2*bridge_legs;
+            if (r.stats && r.stats->data_legs-initial != legs)
+                throw std::logic_error("unexpected B25 payload DMA count");
+        }
+        if (!output) { r.wait(r.s); return {}; }
+        t.head(r);
         vector<float> logits(r.k*vocab);
         r.copy(logits.data(),a.logits.p,logits.size()*sizeof(float),hipMemcpyDeviceToHost,r.s);
         r.wait(r.s);
@@ -276,19 +348,39 @@ Target::Target(const Catalog& c, const Model& m, int cap, PlacementFn p, RouteFn
         throw std::invalid_argument("expected context 1..131072, chunk 0..1024");
     if (cfg.chunk && (p || f)) throw std::invalid_argument("custom hooks require decode-only mode");
     DeviceGuard guard;
+    HY4_HIP(hipSetDevice(0));
     impl_ = std::make_unique<Impl>(Weights{c,m},cap,std::move(p),std::move(f),cfg);
 }
 Target::~Target() = default;
-void Target::enable_graphs(bool enabled) { impl_->graphs = enabled; }
+int Target::tail() const { return impl_->tail().w.device; }
+void Target::enable_graphs(bool enabled) {
+    impl_->front.graphs = impl_->tail().graphs = enabled;
+}
 int Target::length() const { return int(impl_->history.size()); }
 
 int Target::chunk_size() const { return impl_->chunk; }
 void Target::prefill(const vector<int>& ids) {
-    if (!impl_->bulk) throw std::logic_error("chunked prefill disabled");
+    if (!impl_->chunk || ids.empty() || int(ids.size()) > impl_->chunk ||
+        ids.size()+length() > size_t(impl_->front.cache.capacity))
+        throw std::invalid_argument("chunked prefill range");
     ++*impl_->epoch;
     impl_->last = 0;
     try {
-        impl_->bulk->append(ids,nullptr,nullptr,0);
+        if (impl_->bulk) {
+            impl_->bulk->append(ids,nullptr,nullptr,0);
+            return;
+        }
+        // B25 uses the owner-local decode path for each prompt tile, not
+        // L9's GPU0-only bulk dispatcher. Chunk controls ACK granularity.
+        DeviceGuard guard;
+        HY4_HIP(hipSetDevice(tail()));
+        for (int i = 0; i < int(ids.size()); i += batch) {
+            int k = std::min(batch,int(ids.size())-i);
+            Run r{length(),k,impl_->tail().queue.s,nullptr,{}};
+            impl_->history.insert(impl_->history.end(),ids.begin()+i,ids.begin()+i+k);
+            impl_->forward(r,checked(ids.data()+i,k),false);
+        }
+        impl_->front.cache.high_water = std::max(impl_->front.cache.high_water,length());
     } catch (...) {
         rewind(0);
         throw;
@@ -296,7 +388,8 @@ void Target::prefill(const vector<int>& ids) {
 }
 
 bool Target::reusable(int n) const {
-    return !n || impl_->cache.capacity <= 4096 || n >= impl_->cache.high_water-max_batch;
+    auto& cache = impl_->front.cache;
+    return !n || cache.capacity <= 4096 || n >= cache.high_water-max_batch;
 }
 
 void Target::rewind(int n) {
@@ -304,28 +397,23 @@ void Target::rewind(int n) {
     ++*impl_->epoch;
     impl_->last = std::max(0,impl_->last-(length()-n));
     impl_->history.resize(n);
-    if (!n) impl_->cache.high_water = 0;
+    if (!n) impl_->front.cache.high_water = 0;
 }
 
 vector<float> Target::append(const vector<int>& ids, Profile* prof, Trace trace, StepStats* stats) {
-    if (ids.empty() || ids.size() > max_batch || ids.size()+length() > size_t(impl_->cache.capacity))
+    auto& cache = impl_->front.cache;
+    if (ids.empty() || ids.size() > max_batch || ids.size()+length() > size_t(cache.capacity))
         throw std::out_of_range("target batch or capacity");
-    Tokens batch_ids{};
-    for (size_t i = 0; i < ids.size(); ++i) {
-        int id = ids[i];
-        if (id < 0 || id >= vocab || id == 120002 || id == 120120 || id == 120124)
-            throw std::invalid_argument("expected unpadded text IDs");
-        batch_ids.id[i] = id;
-    }
+    Tokens batch_ids = checked(ids.data(),int(ids.size()));
     DeviceGuard guard;
-    HY4_HIP(hipSetDevice(0));
-    Run r{length(),int(ids.size()),impl_->queue.s,prof,std::move(trace),stats};
+    HY4_HIP(hipSetDevice(tail()));
+    Run r{length(),int(ids.size()),impl_->tail().queue.s,prof,std::move(trace),stats};
     impl_->history.insert(impl_->history.end(),ids.begin(),ids.end());
     ++*impl_->epoch;
     impl_->last = 0;
     try {
-        auto result = impl_->forward(r,batch_ids);
-        impl_->cache.high_water = std::max(impl_->cache.high_water,length());
+        auto result = impl_->forward(r,batch_ids,true);
+        cache.high_water = std::max(cache.high_water,length());
         impl_->last = r.k;
         return result;
     } catch (...) {
@@ -335,14 +423,53 @@ vector<float> Target::append(const vector<int>& ids, Profile* prof, Trace trace,
     }
 }
 
+int Target::screen(const int* ids, int rows) {
+    auto& t = impl_->tail();
+    if (!impl_->last || rows < 2 || rows > batch || length()+rows > t.cache.capacity)
+        throw std::invalid_argument("screen geometry");
+    auto tokens = checked(ids,rows);
+    DeviceGuard guard;
+    HY4_HIP(hipSetDevice(tail()));
+    // No P2P: crossing the B25 cut would require DDR. The proxy starts at
+    // E on the tail, skips Engram and uses only this card's local layers.
+    // The last draft needs no KV row: row i scores proposal i+1.
+    StepStats stats;
+    Run r{length(),rows-1,t.queue.s,nullptr,{},&stats};
+    ++*impl_->epoch;
+    impl_->last = 0;
+    try {
+        auto& a = t.a;
+        embed(t.w.bf("model.embed_tokens.weight",vocab*width),tokens,a.streams.p,r.k,r.s);
+        for (int i = t.first; i < t.end; ++i) t.layer(r,i,nullptr);
+        t.head(r);
+        screen_mask(a.logits.p,tokens,a.rejected.p,r.k,r.s);
+        unsigned mask;
+        r.copy(&mask,a.rejected.p,sizeof(mask),hipMemcpyDeviceToHost,r.s);
+        r.wait(r.s);
+        if (stats.cold_jobs || stats.copies != 1 || stats.bytes != sizeof(mask))
+            throw std::logic_error("unexpected host traffic during VRAM screen");
+        // Logical rollback: only guard rows and unsealed/new groups were
+        // touched. Exact append rewrites them before they become visible.
+        auto& high = impl_->front.cache.high_water;
+        high = std::max(high,r.pos+r.k);
+        return screen_width(mask,rows);
+    } catch (...) {
+        rewind(0);
+        throw;
+    }
+}
+
 Capture Target::capture() const {
     if (!impl_->last) throw std::logic_error("no live target output");
-    Capture result{impl_->a.mix.p,impl_->a.branch.p,{},length(),impl_->last};
+    auto& t = impl_->tail();
+    Capture result{t.a.mix.p,t.a.branch.p,{},length(),impl_->last};
+    result.device = tail();
     result.lease = {impl_->epoch,*impl_->epoch};
     for (int i = 0; i < layers; ++i) {
-        result.kv[i] = impl_->cache.layer[i]->view();
-        if (length() > 2048 && impl_->cache.layer[i]->dsa)
-            result.selected[i] = impl_->selection(i,result.k-1);
+        auto& stage = i < impl_->front.end ? impl_->front : t;
+        result.kv[i] = stage.cache.layer[i]->view();
+        if (length() > 2048 && stage.cache.layer[i]->dsa)
+            result.selected[i] = stage.selection(i,result.k-1);
     }
     return result;
 }

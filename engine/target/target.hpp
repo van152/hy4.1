@@ -38,7 +38,11 @@ public:
     // Long sessions keep a 512-token SWA window plus speculative guard rows.
     Target(const Catalog&, const Model&, int capacity, PlacementFn = {}, RouteFn = {}, Config = {});
     ~Target();
-    void enable_graphs(bool enabled); // GPU0 SWA, K1 only
+    void enable_graphs(bool enabled); // SWA, K1 only
+    int tail() const;
+    // Scratch pass: consumes the current output lease; never advances history.
+    // Return only a width, including the anchor, never a prediction.
+    int screen(const int* ids, int rows);
     // Single unpadded sequence, 1..8 new tokens. Returns all k*vocab FP32 logits.
     // A profile, if provided, accumulates synchronized wall intervals.
     std::vector<float> append(const std::vector<int>& ids, Profile* = nullptr, Trace = {},

@@ -74,12 +74,19 @@ Placement plan_placement(const Catalog& catalog, const Budget& budget) {
     if (budget.readers == 0 || budget.readers > 32) throw std::invalid_argument("reader count");
     if (budget.first_layer < 0 || budget.first_layer >= budget.end_layer || budget.end_layer > 42)
         throw std::invalid_argument("layer interval");
-    size_t hot = 0, moe = 0;
+    const bool split = budget.topology == Topology::B25;
+    if (split && (budget.first_layer != 0 || budget.end_layer != 42))
+        throw std::invalid_argument("B25 requires a full target session");
+    if (split && (budget.slot_cap[0] == SIZE_MAX || budget.slot_cap[1] == SIZE_MAX))
+        throw std::invalid_argument("B25 requires per-device layout caps");
+    std::array<size_t,2> hot{};
+    size_t moe = 0;
     Placement p;
+    p.topology = budget.topology;
     for (auto& [name, t] : catalog.tensors()) {
         if (excluded(name,budget)) continue;
         switch (t.kind) {
-        case Kind::hot: hot += t.bytes; break;
+        case Kind::hot: hot[hot_device(p.topology,name)] += t.bytes; break;
         case Kind::expert: moe += t.bytes; break;
         case Kind::engram: p.ssd_bytes += t.bytes; break;
         }
@@ -95,14 +102,17 @@ Placement plan_placement(const Catalog& catalog, const Budget& budget) {
     std::array<size_t,2> room{};
     for (int d : {0,1}) {
         const auto info = gpu_info(d);
-        room[d] = expert_room(budget,d,hot,info.total,info.used,info.hip_free);
+        room[d] = expert_room(budget,d,hot[d],info.total,info.used,info.hip_free);
     }
     if (ordered) {
         std::ifstream order(budget.expert_order);
         if (!order) throw std::runtime_error("cannot open expert order: "+budget.expert_order);
-        plan_hot(order,p,budget,room);
+        if (split) plan_split(&order,p,budget,room);
+        else plan_hot(order,p,budget,room);
     } else if (!budget.expert_map.empty()) {
         read_map(budget.expert_map,p,first,end);
+    } else if (split) {
+        plan_split(nullptr,p,budget,room);
     } else if (active) {
         size_t left = count;
         for (int d : {0,1}) {
@@ -122,8 +132,9 @@ Placement plan_placement(const Catalog& catalog, const Budget& budget) {
             }
         }
     }
+    if (split) check_split(p);
     check_slots(p,room,count);
-    p.gpu_bytes = {hot+p.gpu_slots[0]*slot,p.gpu_slots[1]*slot};
+    for (int d : {0,1}) p.gpu_bytes[d] = hot[d]+p.gpu_slots[d]*slot;
     p.host_bytes = (count-p.gpu_slots[0]-p.gpu_slots[1])*slot;
     const size_t need = p.host_bytes + budget.readers*scratch_bytes;
     if (!ram_fits(budget.host_limit,need,budget.host_reserve))
@@ -315,7 +326,7 @@ struct Model::Impl {
                 payload[d+1] += bytes;
             };
             if (t.kind == Kind::hot) {
-                add(0, 0, t.bytes);
+                add(hot_device(layout.topology,name),0,t.bytes);
             } else {
                 // Walk checkpoint order, not heat order: coalesce adjacent IDs on
                 // the same tier and stream directly to their sole final arena.
@@ -352,7 +363,7 @@ struct Model::Impl {
         check_ram(0, budget.host_reserve);
         for (int d : {0,1}) {
             auto g = gpu_info(d);
-            if (g.total-g.used < budget.gpu_reserve[d])
+            if (std::min(g.total-g.used,g.hip_free) < budget.gpu_reserve[d])
                 throw std::runtime_error("physical VRAM reserve exhausted on " + g.name);
         }
     }

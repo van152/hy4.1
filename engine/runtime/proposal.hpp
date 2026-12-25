@@ -12,7 +12,7 @@ struct Proposal {
     float confidence[queries];
 };
 
-// GPU0 linear DSA views ending immediately before the anchor. A null selection
+// Tail-device linear DSA views ending immediately before the anchor. A null selection
 // means the whole dense prefix, never the first 2048 rows of a sparse one.
 struct PrefixLease {
     std::weak_ptr<const uint64_t> epoch;
@@ -30,6 +30,7 @@ struct TargetPrefix {
     std::array<KVView,shared_layers.size()> kv;
     std::array<const int*,shared_layers.size()> selected;
     PrefixLease lease{};
+    int device = 0;
 
     void validate() const {
         lease.validate();

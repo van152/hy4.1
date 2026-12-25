@@ -101,6 +101,13 @@ struct Weight {
     View scales;  // empty for plain
 };
 
+enum class Topology { A0, B25 };
+constexpr int split_layer = 25;
+constexpr int layer_device(Topology t, int layer) {
+    return t == Topology::B25 && layer >= split_layer ? 1 : 0;
+}
+constexpr int tail_device(Topology t) { return layer_device(t,moe_layers); }
+
 struct Budget {
     std::array<size_t, 2> gpu_reserve{768 * MiB, 768 * MiB};
     size_t host_reserve = 2 * GiB;
@@ -123,6 +130,9 @@ struct Budget {
     std::array<size_t,2> base_slots{SIZE_MAX,SIZE_MAX};
     size_t kv_credit = 0; // GPU0 bytes already saved in gpu_reserve[0], not a second discount
     bool reinvest = true;
+    Topology topology = Topology::A0;
+    // Hard ceilings, independent of live free memory and expert policy.
+    std::array<size_t,2> slot_cap{SIZE_MAX,SIZE_MAX};
 };
 
 struct Placement {
@@ -132,6 +142,7 @@ struct Placement {
     std::array<std::array<int8_t, experts>, moe_layers> owner{}; // [layer-1][id], host/0/1
     size_t host_bytes = 0;
     size_t ssd_bytes = 0;
+    Topology topology = Topology::A0;
 };
 
 // Dry run; Model repeats this check immediately before allocation.
