@@ -17,6 +17,15 @@ class BackendTest(unittest.TestCase):
     def setUp(self):
         self.cpu, self.hip = Mock(), Mock()
         self.reader = Mock()
+        self.device = b"AMD Radeon RX 9070 XT"
+
+        def device_name(buf, size, device):
+            self.assertEqual(device, 0)
+            buf.value = self.device
+            return 0
+
+        self.hip.return_value.device = 0
+        self.hip.return_value.lib.hipDeviceGetName.side_effect = device_name
         self.enterContext(patch.dict(sys.modules, {
             "engine.vision.tower": SimpleNamespace(Tower=self.cpu, reader=self.reader),
             "engine.vision.hip": SimpleNamespace(HipTower=self.hip),
@@ -43,6 +52,19 @@ class BackendTest(unittest.TestCase):
         self.assertEqual(prompt.features.dtype, np.dtype("<f4"))
         self.assertTrue(prompt.features.flags.c_contiguous)
         self.assertIn("backend=hip:0:fp16x2 rows=8", self.log.getvalue())
+
+    def test_alternate_device_does_not_claim_fp16x2(self):
+        self.device = b"AMD Radeon VII"
+        self.prepare()
+        self.assertIn("backend=hip:0:fp32", self.log.getvalue())
+        self.device = b"unknown"
+        self.prepare()
+        self.assertIn("backend=hip:0:requested-fp16x2", self.log.getvalue())
+        os.environ["HY4_VIT_BACKEND"] = "hip"
+        with self.assertRaisesRegex(RuntimeError, "HIP vision unavailable"):
+            self.prepare()
+        self.assertEqual(self.hip.return_value.encode.call_count, 2)
+        self.cpu.assert_not_called()
 
     def test_missing_library_and_reserve(self):
         self.hip.side_effect = OSError("no library")

@@ -61,6 +61,28 @@ def warmup():
         return
 
 
+def _hip_backend(tower, strict):
+    # The same fp16x2 request runs as FP32 on gfx906. Do not report requested
+    # precision as observed precision if the device order is unknown.
+    import ctypes as c
+
+    try:
+        get_name = tower.lib.hipDeviceGetName
+        get_name.argtypes = [c.c_char_p, c.c_int, c.c_int]
+        get_name.restype = c.c_int
+        name = c.create_string_buffer(256)
+        if get_name(name, len(name), tower.device) == 0:
+            if b"9070 XT" in name.value or b"gfx1201" in name.value:
+                return "hip:0:fp16x2"
+            if not strict and (b"Radeon VII" in name.value or b"gfx906" in name.value):
+                return "hip:0:fp32"
+    except (AttributeError, OSError):
+        pass
+    if strict:
+        raise RuntimeError("Cannot confirm FP16x2 device")
+    return "hip:0:requested-fp16x2"
+
+
 def _encode(directory, pixels, cancelled):
     from engine.vision.tower import Tower, reader
 
@@ -72,7 +94,8 @@ def _encode(directory, pixels, cancelled):
         try:
             from engine.vision.hip import HipTower
             tower = HipTower(read, device=0, precision="fp16x2")
-            return tower.encode(pixels, cancelled=cancelled), "hip:0:fp16x2"
+            backend = _hip_backend(tower, mode == "hip")
+            return tower.encode(pixels, cancelled=cancelled), backend
         except InterruptedError:
             raise
         except (ImportError, AttributeError, OSError, RuntimeError) as exc:
