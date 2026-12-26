@@ -1,0 +1,429 @@
+{
+  "lane": "L29-a0-dfly-live-sprint",
+  "branch": "exp/L29-a0-dfly-live-sprint",
+  "base": "f43195b8ee8aef50c5e00ff61fbf0d5a046559cb",
+  "code_commit": "7bb517cbf645e1fcb7e0a937f3797eb7b1ea27f2",
+  "status": "PASS for measured token parity and budget checks; throughput is workload dependent.",
+  "coverage": {
+    "invocations": 28,
+    "trials": 43,
+    "matched_including_repeats": 731,
+    "requested_including_repeats": 731,
+    "distinct_prompts": 5,
+    "peak_RSS_KiB": 56409800,
+    "max_host_charge_bytes": 60092530880,
+    "min_available_bytes": 3341283328,
+    "peak_vram_bytes": [16107003904,16171954176],
+    "min_sampled_free_vram_bytes": [988979200,991137792],
+    "min_ready_free_bytes": [989032448,992899072]
+  },
+  "matrices": {
+    "semantics": "Same-load serial vs both policies, device greedy, B=1, no leaf, domain profile (structured=global). One pair per domain, in order code/zh/math/en/structured. Micro rates use total decoded / summed wall; not a mean of tok/s. Single queue and unset are separate processes.",
+    "unset": {
+      "runs": ["wd1","wz1","wm1","we1","ws1"],
+      "decoded": 80,
+      "requested": 85,
+      "serial": {"tok_s":15.348398945318573,"AL":1,"rounds":80,"verify_rows":80,"cold_bytes_per_tok":960785971.2,"wall_us":5212270.041},
+      "legacy": {"tok_s":17.242375403115073,"AL":2.4242424242424243,"rounds":33,"verify_rows":128,"cold_bytes_per_tok":1202567731.2,"wall_us":4639731.947,"matched":85,"speedup":1.12339895936665},
+      "online": {"tok_s":19.691716102260468,"AL":2.2857142857142856,"rounds":35,"verify_rows":100,"cold_bytes_per_tok":976478976,"wall_us":4062622.048,"matched":85,"speedup":1.282981773696119}
+    },
+    "single": {
+      "runs": ["qc","qz","qm","qe","qs"],
+      "decoded": 80,
+      "requested": 85,
+      "serial": {"tok_s":15.077647412381944,"AL":1,"rounds":80,"verify_rows":80,"cold_bytes_per_tok":960831590.4,"wall_us":5305867.541},
+      "legacy": {"tok_s":17.9781930648687,"AL":2.4242424242424243,"rounds":33,"verify_rows":128,"cold_bytes_per_tok":1209228134.4,"wall_us":4449835.404,"matched":85,"speedup":1.192373887858977},
+      "online": {"tok_s":20.50360806822339,"AL":2.2857142857142856,"rounds":35,"verify_rows":100,"cold_bytes_per_tok":976524595.2,"wall_us":3901752.303,"matched":85,"speedup":1.3598678565321525}
+    }
+  },
+  "findings": {
+    "width": "With single queue, online reduced verified rows 128 -> 100 and cold traffic 1.209 -> 0.977 GB per timed token; micro tok/s rose 17.98 -> 20.50 despite AL 2.42 -> 2.29. Structured needed 3 vs 4 rounds. Math regressed in both paired runs; Chinese stayed below serial. HY4_VEFF=online is opt-in.",
+    "profile": "Code prompt, device online, single queue: qg global 25.66 vs qc code 30.09 tok/s; 0.905 vs 0.715 GB/tok. Unset: cg1 25.60 vs cc1 30.02. Placement, CPU load and I/O can vary across launches.",
+    "greedy": "wc1 checks device against host argmax on identical logits including rejected rows. cf2 device vs cfh host check8: both 26 rows, 208 vs 12566528 head bytes; 22.24 vs 24.27 tok/s. Device saves bandwidth (64 B at K=8); these independent timings do not establish a speed win.",
+    "beam": "bc2 same load, B=1/2/4 then B=4 swap: AL 4.0 throughout, 26.77 / 26.47 / 24.25 / 23.85 tok/s; one reserved sibling, no hit. Keep B=1 without swap. el4 English full-width B=4 swap exercised 1 sibling hit in 8 reservations, 62 executed rows, 17/17 matched, 8.60 vs 13.53 serial tok/s; not a speed win.",
+    "queues": "Single queue online 20.50 vs unset 19.69 tok/s across five prompts, not a uniform win. Code 30.09 vs 30.29, Chinese 14.11 vs 11.40 with AIO wait 2.51 vs 25.58 ms/round. No isolated causal claim. No changes to queue or overlap defaults; HY4_OVERLAP=0 throughout.",
+    "limits": "Only 16 timed tokens per prompt, shared hardware, nonrandom run order. No new L0 golden, L28 speed reproduction, B25, overlap=1 or long-context claims."
+  },
+  "machine": {
+    "host": "oak-direct",
+    "date_local": "2026-12-26",
+    "timezone": "UTC+08:00",
+    "cpu": "Ryzen 9 3900X",
+    "taskset": "0-8,12-20",
+    "HY4_SAFE_CORES": 9,
+    "verified_mask": "1ff1ff",
+    "omp_places": "0..8",
+    "toolchain": "ROCm 10.2",
+    "devices": ["gfx1201","gfx906"],
+    "vram_total_bytes": [17095983104,17163091968],
+    "lock": "flock -x /home/oak/aiproj_linux/qwen4-infra2-cache/gpu.lock",
+    "guard": "Both devices <3072 MiB used and <=30% busy before and inside flock. Shared exclusion via the lock inode, not the damaged sidecar. 30s timeout per invocation including model load.",
+    "host_limit_bytes": 61203283968,
+    "min_available_bytes": 2147483648,
+    "min_free_per_gpu_bytes": 805306368
+  },
+  "recipe": {
+    "cwd": "/mnt/z/aiproject/hy4-infra/wt/L29-a0-dfly-live-sprint",
+    "build": "make -C engine/target -j4",
+    "entry": "engine/target/build/safe engine/target/build/target --profile PROFILE MODEL MODE REQUESTED IDS...",
+    "launcher": "bash engine/target/run.sh --profile PROFILE MODE REQUESTED IDS...",
+    "env": "HY4_TOPOLOGY=A0 HY4_OVERLAP=0 HY4_COLD_FORMAT=w4 HY4_GREEDY=<greedy> HY4_VEFF=<first trial policy; legacy for check8> HY4_LC_BEAM=<first trial lc_beam> HY4_LC_LEAF_SWAP=<first trial leaf_swap>; set or unset GPU_MAX_HW_QUEUES as recorded",
+    "shared": "text, vision=false, resident post-RMSNorm DFly2.1 dynamic FP8, W4 target, fp32 KV, capacity=512, chunk=0, async ring=32, cascade off",
+    "raw": "engine/target/build/<run>.log on oak-direct; sha256 over unmodified stdout. end_local from mtime. Multi-trial order follows markers: same serial reference, rewind to 0 and fresh causal state per trial.",
+    "builds": {
+      "8b7b50c": "cc0 cg0 zh0 math0 en0 en1 st0 (legacy before VEFF option)",
+      "ba3c872": "cc1 cg1 zh1 math1 en2 (online)",
+      "7bb517c": "remaining runs incl. paired matrices"
+    },
+    "target_sha256_at_7bb517c": "d0b375cc9aec3a0669b236e9d55d0b8139273e9787794a2f0071829e76bfe1cd",
+    "model": "/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4",
+    "tokenizers": "1.0.1",
+    "tokenizer_sha256": "2e3f3d22065c2be5765ce99ab2410411ae338b32ce809ea20dcdb61d00198e83",
+    "profiles_sha256": "4eb4add59bef7303907ca12d4bb6d2466223c35555ff751fe54a7060e981478f"
+  },
+  "budget": {
+    "finding": "Baseline CLI already skipped vit.*; vision:true was incorrect reporting. No new ViT payload savings claimed. Text CLI has no HTTP/CPU ViT or FP32 image pipe. Worker protocol and extra 2 GiB charge retained.",
+    "a0_text": "2 GiB host floor inside 57 GiB ceiling, plus chunk fees. GPU0 reserves 896 MiB plus KV/bulk and separate 512 MiB planning overhead. Preserve stricter caller limits. Live placement may vary.",
+    "slot_order": ["GPU0","GPU1","host"],
+    "w4_expert_bytes": 3649536,
+    "total_expert_slots": 20992,
+    "non_expert_payload_bytes": 11126001252
+  },
+  "audit": {
+    "validation": "bench.decode.parse per trial + main/sibling append replay, timing and counter sums, profile/slot and payload accounting. Re-encoded and round-tripped prompts using tokenizer.json, no added specials.",
+    "scope": "One prompt/domain. matched includes prefill tip. serial_ids are identical across runs of each prompt. Repeated configurations are not independent prompts.",
+    "timing": "tok_s=1e6*decoded/wall_us; decoded excludes prefill tip. AL=decoded/rounds. cold_bytes_per_tok=cold_bytes/decoded (unique host W4 jobs x expert size, not bus traffic).",
+    "latency": "host_wait_us is sync_us; aio_wait_us separate. Do not add to wall time. draft_readback_us includes queued GPU work and synchronization within draft_us. head_bytes counts timed decode head D2H, 8 B per device row.",
+    "memory": "host_charge is planned bytes incl. reserve. maxrss_KiB is process high-water. vram_peak_bytes and min_available_bytes are system samples (~20 ms) over load, serial and all trials. ready_free_bytes is min(HIP free, physical free) per device at each READY.",
+    "rounds": "width_commit: [executed_rows,committed]; swap_rounds_slot_hit_budget: [zero_based_round,slot,hit,row_budget]. No append beyond budget."
+  },
+  "regression": ["make -s -C engine/target -j4 cpu-check PASS (incl. corrected rollback fixture, causal labels, reserve, K1..8 head return, overlap, 98 profile pairs)","make -s -j2 -C engine/core cpu-check PASS (incl. loader pressure/rollback)","engine/runtime/bench_hybrid.cpp CPU checks PASS","bash -n engine/target/run.sh PASS; unsafe core count rejected"],
+  "prompts": {
+    "code": {"prompt":"def fibonacci(n):\n    if n <= 1:\n","ids":[2345,7779,46866,4363,3894,326,762,312,9548,220,16,926],"serial_ids":[454,1315,312,198,326,1315,7779,46866,4363,516,220,16,8,803,7779,46866,4363]},
+    "en": {"prompt":"Explain how a bicycle stays upright while moving. A simple way to understand this is to imagine","ids":[56908,1382,259,61674,32839,58453,2192,8551,13,360,4209,1967,302,2807,568,341,302,18403],"serial_ids":[259,61674,433,292,49061,63391,347,64,25729,20056,396,808,2198,8,415,341,2264]},
+    "math": {"prompt":"Solve x^2 - 5x + 6 = 0.\nSolution:","ids":[42152,1142,61,17,516,220,20,87,803,220,21,416,220,15,491,21927,25],"serial_ids":[27800,269,18428,25,347,87,516,220,17,5412,87,516,220,18,8,416,220]},
+    "structured": {"prompt":"{\"id\":1,\"value\":1}\n{\"id\":2,\"value\":2}\n","ids":[16249,330,2486,16,4057,3549,2486,16,1240,16249,330,2486,17,4057,3549,2486,17,1240],"serial_ids":[16249,330,2486,18,4057,3549,2486,18,1240,16249,330,2486,19,4057,3549,2486,19]},
+    "zh": {"prompt":"为什么天空在白天看起来是蓝色的，而日落时却是红色的？\n答：这是因为","ids":[7678,25602,443,38249,22442,407,81194,298,994,96466,602,33321,56849,7718,1560,515,37037],"serial_ids":[478,11110,1426,73280,478,503,478,34356,39576,23456,18744,8033,9682,478,3847,5949,6876]}
+  },
+  "runs": {
+    "zh0": {
+      "domain":"zh","profile":"global","mode":"check","greedy":"device","GPU_MAX_HW_QUEUES":"unset","requested":17,"decoded":16,
+      "end_local":"10:42:09","load_s":21.086492314,"expert_slots":[1197,4116,15679],"host_charge":59953588416,"ready_free_bytes":[[989614080,1032130560]],
+      "maxrss_KiB":56274504,"vram_peak_bytes":[16106979328,16131039232],"min_available_bytes":4006080512,"samples":1319,
+      "serial": {"tok_s":9.85823944105,"AL":1,"rounds":16,"verify_rows":16,"wall_us":1623007.85,"prefill_us":752517.043,"cold_bytes":21973856256,"cpu_us":858390.838,"host_wait_us":510854.236,"aio_wait_us":119475.752,"verify_us":1622987.51,"head_bytes":128,"cold_bytes_per_tok":1373366016},
+      "trials": [
+        {"lc_beam":1,"leaf_swap":0,"veff":"legacy","matched":17,"tok_s":6.8536327838,"AL":1.45454545455,"rounds":11,"verify_rows":42,"wall_us":2334528.345,"prefill_us":655682.171,"cold_bytes":40393064448,"cpu_us":1696916.414,"host_wait_us":399651.264,"aio_wait_us":47740.644,"verify_us":2279662.22,"head_bytes":336,"cold_bytes_per_tok":2524566528,"draft_calls":10,"draft_us":54829.005,"draft_readback_us":45930.583,"width_commit":[[5,2],[5,2],[3,3],[3,1],[5,1],[5,1],[5,1],[4,1],[4,2],[2,1],[1,1]]}
+      ],
+      "sha256": "259cc16c74e758a86fa0ae3d62b4832178180ee70e1b4e8198f8679cd02e416a"
+    },
+    "cg0": {
+      "domain":"code","profile":"global","mode":"check","greedy":"device","GPU_MAX_HW_QUEUES":"unset","requested":17,"decoded":16,
+      "end_local":"10:45:04","load_s":21.708312652,"expert_slots":[1197,4116,15679],"host_charge":59953588416,"ready_free_bytes":[[989626368,1021644800]],
+      "maxrss_KiB":56274948,"vram_peak_bytes":[16106934272,16141500416],"min_available_bytes":3878662144,"samples":1269,
+      "serial": {"tok_s":11.7833837152,"AL":1,"rounds":16,"verify_rows":16,"wall_us":1357844.265,"prefill_us":852647.158,"cold_bytes":17368141824,"cpu_us":667892.59,"host_wait_us":529895.489,"aio_wait_us":16405.986,"verify_us":1357823.995,"head_bytes":128,"cold_bytes_per_tok":1085508864},
+      "trials": [
+        {"lc_beam":1,"leaf_swap":0,"veff":"legacy","matched":17,"tok_s":16.2552849589,"AL":4,"rounds":4,"verify_rows":22,"wall_us":984295.264,"prefill_us":528534.256,"cold_bytes":16868155392,"cpu_us":713163.118,"host_wait_us":163012.08,"aio_wait_us":17497.768,"verify_us":950394.883,"head_bytes":176,"cold_bytes_per_tok":1054259712,"draft_calls":4,"draft_us":33884.841,"draft_readback_us":19063.676,"width_commit":[[7,5],[5,1],[8,8],[2,2]]}
+      ],
+      "sha256": "490f05b0a88aacd2185504f43bbbc9387781c8fa3b2a2c0773ad0bb2b8486c5b"
+    },
+    "cc0": {
+      "domain":"code","profile":"code","mode":"check","greedy":"device","GPU_MAX_HW_QUEUES":"unset","requested":17,"decoded":16,
+      "end_local":"10:45:29","load_s":21.682359537,"expert_slots":[1197,4113,15682],"host_charge":59964535232,"ready_free_bytes":[[989614080,1013252096]],
+      "maxrss_KiB":56286104,"vram_peak_bytes":[16106950656,16149889024],"min_available_bytes":4039905280,"samples":1224,
+      "serial": {"tok_s":13.0814315747,"AL":1,"rounds":16,"verify_rows":16,"wall_us":1223107.724,"prefill_us":405142.092,"cold_bytes":12525207552,"cpu_us":498650.966,"host_wait_us":601233.499,"aio_wait_us":15704.243,"verify_us":1223090.184,"head_bytes":128,"cold_bytes_per_tok":782825472},
+      "trials": [
+        {"lc_beam":1,"leaf_swap":0,"veff":"legacy","matched":17,"tok_s":20.2386433816,"AL":4,"rounds":4,"verify_rows":22,"wall_us":790566.823,"prefill_us":428485.26,"cold_bytes":12930306048,"cpu_us":535816.586,"host_wait_us":155820.477,"aio_wait_us":24699.633,"verify_us":765766.856,"head_bytes":176,"cold_bytes_per_tok":808144128,"draft_calls":4,"draft_us":24780.297,"draft_readback_us":19080.017,"width_commit":[[7,5],[5,1],[8,8],[2,2]]}
+      ],
+      "sha256": "257d550edeee1d76905b0d7ccd330e1b8693537902a120b541014853b6788b3e"
+    },
+    "en1": {
+      "domain":"en","profile":"global","mode":"check","greedy":"device","GPU_MAX_HW_QUEUES":"unset","requested":17,"decoded":16,
+      "end_local":"10:46:25","load_s":21.209699694,"expert_slots":[1197,4113,15682],"host_charge":59964556992,"ready_free_bytes":[[989626368,1036324864]],
+      "maxrss_KiB":56284960,"vram_peak_bytes":[16106967040,16126849024],"min_available_bytes":3724537856,"samples":1271,
+      "serial": {"tok_s":11.5879017503,"AL":1,"rounds":16,"verify_rows":16,"wall_us":1380750.402,"prefill_us":768482.821,"cold_bytes":17988562944,"cpu_us":710015.993,"host_wait_us":522446.77,"aio_wait_us":9072.636,"verify_us":1380729.612,"head_bytes":128,"cold_bytes_per_tok":1124285184},
+      "trials": [
+        {"lc_beam":1,"leaf_swap":0,"veff":"legacy","matched":17,"tok_s":11.1526896937,"AL":1.6,"rounds":10,"verify_rows":22,"wall_us":1434631.505,"prefill_us":713059.451,"cold_bytes":20773158912,"cpu_us":844799.242,"host_wait_us":362898.066,"aio_wait_us":60512.997,"verify_us":1367120.474,"head_bytes":176,"cold_bytes_per_tok":1298322432,"draft_calls":10,"draft_us":67471.761,"draft_readback_us":50494.736,"width_commit":[[2,2],[2,1],[2,2],[2,1],[2,1],[2,1],[2,1],[2,2],[4,3],[2,2]]}
+      ],
+      "sha256": "c924f8943bb54842d200b3cf6c4e93491adeafc26b4731796e85864e6cae75f5"
+    },
+    "math0": {
+      "domain":"math","profile":"global","mode":"check","greedy":"device","GPU_MAX_HW_QUEUES":"unset","requested":17,"decoded":16,
+      "end_local":"10:47:10","load_s":21.646249054,"expert_slots":[1197,4113,15682],"host_charge":59964556992,"ready_free_bytes":[[989618176,1044709376]],
+      "maxrss_KiB":56285304,"vram_peak_bytes":[16106950656,16118439936],"min_available_bytes":3585613824,"samples":1243,
+      "serial": {"tok_s":12.350358731,"AL":1,"rounds":16,"verify_rows":16,"wall_us":1295508.928,"prefill_us":778214.578,"cold_bytes":16452108288,"cpu_us":626197.903,"host_wait_us":558070.076,"aio_wait_us":3455.872,"verify_us":1295483.298,"head_bytes":128,"cold_bytes_per_tok":1028256768},
+      "trials": [
+        {"lc_beam":1,"leaf_swap":0,"veff":"legacy","matched":17,"tok_s":24.2010067495,"AL":4,"rounds":4,"verify_rows":19,"wall_us":661129.521,"prefill_us":547979.442,"cold_bytes":15240462336,"cpu_us":414700.075,"host_wait_us":175176.055,"aio_wait_us":13249.131,"verify_us":642147.7,"head_bytes":152,"cold_bytes_per_tok":952528896,"draft_calls":3,"draft_us":18972.42,"draft_readback_us":13747.883,"width_commit":[[5,2],[7,7],[6,6],[1,1]]}
+      ],
+      "sha256": "5223e10eacae474b219e4d83f0934884340d0a8a039b6de3a7fe534563e04cb9"
+    },
+    "st0": {
+      "domain":"structured","profile":"global","mode":"check","greedy":"device","GPU_MAX_HW_QUEUES":"unset","requested":17,"decoded":16,
+      "end_local":"10:47:57","load_s":21.40716419,"expert_slots":[1197,4116,15679],"host_charge":59953588416,"ready_free_bytes":[[989614080,1030033408]],
+      "maxrss_KiB":56272452,"vram_peak_bytes":[16106962944,16133124096],"min_available_bytes":4271284224,"samples":1233,
+      "serial": {"tok_s":13.5115240785,"AL":1,"rounds":16,"verify_rows":16,"wall_us":1184174.332,"prefill_us":794054.246,"cold_bytes":21805977600,"cpu_us":569961.698,"host_wait_us":519900.265,"aio_wait_us":9661.496,"verify_us":1184157.172,"head_bytes":128,"cold_bytes_per_tok":1362873600},
+      "trials": [
+        {"lc_beam":1,"leaf_swap":0,"veff":"legacy","matched":17,"tok_s":23.330166618,"AL":4,"rounds":4,"verify_rows":16,"wall_us":685807.361,"prefill_us":617754.734,"cold_bytes":17433833472,"cpu_us":459245.076,"host_wait_us":146021.512,"aio_wait_us":26121.62,"verify_us":666714.68,"head_bytes":128,"cold_bytes_per_tok":1089614592,"draft_calls":3,"draft_us":19084.071,"draft_readback_us":14182.069,"width_commit":[[6,6],[5,5],[4,4],[1,1]]}
+      ],
+      "sha256": "11bfc2c96259b9005769167d61fbe374e328c144b588701ecc87ed338a0d515e"
+    },
+    "cc1": {
+      "domain":"code","profile":"code","mode":"check","greedy":"device","GPU_MAX_HW_QUEUES":"unset","requested":17,"decoded":16,
+      "end_local":"10:50:06","load_s":22.264114321,"expert_slots":[1197,4116,15679],"host_charge":59953566656,"ready_free_bytes":[[989605888,1004797952]],
+      "maxrss_KiB":56272228,"vram_peak_bytes":[16106987520,16158375936],"min_available_bytes":4257366016,"samples":1217,
+      "serial": {"tok_s":16.5145446759,"AL":1,"rounds":16,"verify_rows":16,"wall_us":968842.939,"prefill_us":304269.385,"cold_bytes":12525207552,"cpu_us":347471.173,"host_wait_us":525330.633,"aio_wait_us":9806.236,"verify_us":968825.869,"head_bytes":128,"cold_bytes_per_tok":782825472},
+      "trials": [
+        {"lc_beam":1,"leaf_swap":0,"veff":"online","matched":17,"tok_s":30.0160907445,"AL":4,"rounds":4,"verify_rows":18,"wall_us":533047.429,"prefill_us":279777.146,"cold_bytes":11441295360,"cpu_us":309042.103,"host_wait_us":139022.467,"aio_wait_us":14639.501,"verify_us":500928.908,"head_bytes":144,"cold_bytes_per_tok":715080960,"draft_calls":4,"draft_us":32106.871,"draft_readback_us":19306.813,"width_commit":[[5,5],[3,1],[5,5],[5,5]]}
+      ],
+      "sha256": "a26b86ec8af3623ff2d5cece28e5841488ebfe9f025514030a38b15c7af24044"
+    },
+    "zh1": {
+      "domain":"zh","profile":"global","mode":"check","greedy":"device","GPU_MAX_HW_QUEUES":"unset","requested":17,"decoded":16,
+      "end_local":"10:51:31","load_s":21.469864515,"expert_slots":[1197,4102,15693],"host_charge":60004777408,"ready_free_bytes":[[989609984,992899072]],
+      "maxrss_KiB":56322764,"vram_peak_bytes":[16106983424,16171954176],"min_available_bytes":4000350208,"samples":1284,
+      "serial": {"tok_s":12.3767154887,"AL":1,"rounds":16,"verify_rows":16,"wall_us":1292750.085,"prefill_us":502660.256,"cold_bytes":22003052544,"cpu_us":581285.097,"host_wait_us":525384.137,"aio_wait_us":19204.636,"verify_us":1292726.165,"head_bytes":128,"cold_bytes_per_tok":1375190784},
+      "trials": [
+        {"lc_beam":1,"leaf_swap":0,"veff":"online","matched":17,"tok_s":8.77534518987,"AL":1.45454545455,"rounds":11,"verify_rows":25,"wall_us":1823290.099,"prefill_us":475517.717,"cold_bytes":27783917568,"cpu_us":740566.18,"host_wait_us":409089.708,"aio_wait_us":535412.786,"verify_us":1761989.997,"head_bytes":200,"cold_bytes_per_tok":1736494848,"draft_calls":11,"draft_us":61266.652,"draft_readback_us":53509.651,"width_commit":[[3,2],[3,2],[2,2],[2,1],[2,1],[2,1],[2,1],[2,1],[2,1],[3,2],[2,2]]}
+      ],
+      "sha256": "59806995a1bd8a569b17f1aa26432f466e63a64d0a4428c8797b094570e24725"
+    },
+    "en2": {
+      "domain":"en","profile":"global","mode":"check","greedy":"device","GPU_MAX_HW_QUEUES":"unset","requested":17,"decoded":16,
+      "end_local":"10:53:06","load_s":21.523659691,"expert_slots":[1197,4089,15706],"host_charge":60052311488,"ready_free_bytes":[[989614080,1045463040]],
+      "maxrss_KiB":56369116,"vram_peak_bytes":[16106979328,16117714944],"min_available_bytes":3960184832,"samples":1231,
+      "serial": {"tok_s":14.7314214248,"AL":1,"rounds":16,"verify_rows":16,"wall_us":1086113.793,"prefill_us":543833.05,"cold_bytes":18061553664,"cpu_us":484049.706,"host_wait_us":517888.614,"aio_wait_us":3231.541,"verify_us":1086088.013,"head_bytes":128,"cold_bytes_per_tok":1128847104},
+      "trials": [
+        {"lc_beam":1,"leaf_swap":0,"veff":"online","matched":17,"tok_s":15.8624174492,"AL":1.33333333333,"rounds":12,"verify_rows":17,"wall_us":1008673.492,"prefill_us":524760.636,"cold_bytes":17652805632,"cpu_us":465261.171,"host_wait_us":402532.418,"aio_wait_us":7883.394,"verify_us":945819.27,"head_bytes":136,"cold_bytes_per_tok":1103300352,"draft_calls":11,"draft_us":62819.202,"draft_readback_us":54914.987,"width_commit":[[2,2],[2,1],[2,2],[1,1],[1,1],[1,1],[1,1],[1,1],[2,2],[2,2],[1,1],[1,1]]}
+      ],
+      "sha256": "2b8517d4f7c50f19655afd70d8fe188444d97ad5f95a8c61f4a3a1c58368e7e2"
+    },
+    "math1": {
+      "domain":"math","profile":"global","mode":"check","greedy":"device","GPU_MAX_HW_QUEUES":"unset","requested":17,"decoded":16,
+      "end_local":"10:55:00","load_s":21.013460907,"expert_slots":[1197,4091,15704],"host_charge":60044996544,"ready_free_bytes":[[989609984,1041264640]],
+      "maxrss_KiB":56363268,"vram_peak_bytes":[16106971136,16121901056],"min_available_bytes":3797012480,"samples":1193,
+      "serial": {"tok_s":14.3412024339,"AL":1,"rounds":16,"verify_rows":16,"wall_us":1115666.561,"prefill_us":496216.851,"cold_bytes":16463056896,"cpu_us":457124.967,"host_wait_us":567957.555,"aio_wait_us":6966.254,"verify_us":1115647.131,"head_bytes":128,"cold_bytes_per_tok":1028941056},
+      "trials": [
+        {"lc_beam":1,"leaf_swap":0,"veff":"online","matched":17,"tok_s":19.7979019772,"AL":3.2,"rounds":5,"verify_rows":23,"wall_us":808166.442,"prefill_us":480956.42,"cold_bytes":19098021888,"cpu_us":516292.546,"host_wait_us":191662.883,"aio_wait_us":24695.44,"verify_us":779660.756,"head_bytes":184,"cold_bytes_per_tok":1193626368,"draft_calls":5,"draft_us":28492.016,"draft_readback_us":23007.871,"width_commit":[[2,1],[5,2],[8,5],[5,5],[3,3]]}
+      ],
+      "sha256": "e49df203322aea5bbe0ce49e69969c09c9482c11b3ccbfb64cd71b1963fffa2f"
+    },
+    "cg1": {
+      "domain":"code","profile":"global","mode":"check","greedy":"device","GPU_MAX_HW_QUEUES":"unset","requested":17,"decoded":16,
+      "end_local":"10:58:24","load_s":23.136268796,"expert_slots":[1197,4078,15717],"host_charge":60092530880,"ready_free_bytes":[[989614080,1040044032]],
+      "maxrss_KiB":56409800,"vram_peak_bytes":[16106946560,16123101184],"min_available_bytes":3341283328,"samples":1278,
+      "serial": {"tok_s":14.9077855353,"AL":1,"rounds":16,"verify_rows":16,"wall_us":1073264.702,"prefill_us":401523.597,"cold_bytes":17473978368,"cpu_us":462327.917,"host_wait_us":517841.175,"aio_wait_us":9743.237,"verify_us":1073244.022,"head_bytes":128,"cold_bytes_per_tok":1092123648},
+      "trials": [
+        {"lc_beam":1,"leaf_swap":0,"veff":"online","matched":17,"tok_s":25.5982950307,"AL":4,"rounds":4,"verify_rows":17,"wall_us":625041.628,"prefill_us":380633.254,"cold_bytes":14565298176,"cpu_us":396108.284,"host_wait_us":147945.909,"aio_wait_us":19165.681,"verify_us":600695.707,"head_bytes":136,"cold_bytes_per_tok":910331136,"draft_calls":4,"draft_us":24335.001,"draft_readback_us":19184.421,"width_commit":[[5,5],[2,1],[4,4],[6,6]]}
+      ],
+      "sha256": "2125f61c551a54ec1e42a7a20a051e635f89b09db079f191d94c3fcf8ac4bbb4"
+    },
+    "ws1": {
+      "domain":"structured","profile":"global","mode":"check-width","greedy":"device","GPU_MAX_HW_QUEUES":"unset","requested":17,"decoded":16,
+      "end_local":"11:15:39","load_s":23.18457168,"expert_slots":[1197,4125,15670],"host_charge":59920678848,"ready_free_bytes":[[989609984,1022562304]],
+      "maxrss_KiB":56242004,"vram_peak_bytes":[16106983424,16140611584],"min_available_bytes":3797504000,"samples":1374,
+      "serial": {"tok_s":13.62567438,"AL":1,"rounds":16,"verify_rows":16,"wall_us":1174253.806,"prefill_us":649929.838,"cold_bytes":21758533632,"cpu_us":576917.53,"host_wait_us":511931.558,"aio_wait_us":9459.457,"verify_us":1174234.196,"head_bytes":128,"cold_bytes_per_tok":1359908352},
+      "trials": [
+        {"lc_beam":1,"leaf_swap":0,"veff":"online","matched":17,"tok_s":26.1220811807,"AL":5.33333333333,"rounds":3,"verify_rows":16,"wall_us":612508.624,"prefill_us":626535.728,"cold_bytes":16481304576,"cpu_us":436532.847,"host_wait_us":113797.422,"aio_wait_us":12799.773,"verify_us":592981.306,"head_bytes":128,"cold_bytes_per_tok":1030081536,"draft_calls":3,"draft_us":19519.608,"draft_readback_us":13603.781,"width_commit":[[7,7],[5,5],[4,4]]},
+        {"lc_beam":1,"leaf_swap":0,"veff":"legacy","matched":17,"tok_s":23.2150561096,"AL":4,"rounds":4,"verify_rows":16,"wall_us":689207.897,"prefill_us":610033.934,"cold_bytes":17411936256,"cpu_us":472614.234,"host_wait_us":140414.247,"aio_wait_us":26113.092,"verify_us":672854.213,"head_bytes":128,"cold_bytes_per_tok":1088246016,"draft_calls":3,"draft_us":16344.034,"draft_readback_us":15330.995,"width_commit":[[6,6],[5,5],[4,4],[1,1]]}
+      ],
+      "sha256": "69268554cb8a71c923bf215500f7d99945c35f08528078cfa74d79a780f33339"
+    },
+    "cf2": {
+      "domain":"code","profile":"code","mode":"check8","greedy":"device","GPU_MAX_HW_QUEUES":"unset","requested":17,"decoded":16,
+      "end_local":"11:16:54","load_s":23.266784928,"expert_slots":[1197,4125,15670],"host_charge":59920658112,"ready_free_bytes":[[989614080,1009991680]],
+      "maxrss_KiB":56241496,"vram_peak_bytes":[16106946560,16153153536],"min_available_bytes":3520331776,"samples":1280,
+      "serial": {"tok_s":14.0649766831,"AL":1,"rounds":16,"verify_rows":16,"wall_us":1137577.428,"prefill_us":355606.748,"cold_bytes":12521558016,"cpu_us":403771.716,"host_wait_us":622957.284,"aio_wait_us":16141.35,"verify_us":1137556.378,"head_bytes":128,"cold_bytes_per_tok":782597376},
+      "trials": [
+        {"lc_beam":1,"leaf_swap":0,"veff":"full","matched":17,"tok_s":22.2355365527,"AL":4,"rounds":4,"verify_rows":26,"wall_us":719568.874,"prefill_us":308010.912,"cold_bytes":14152900608,"cpu_us":454130.548,"host_wait_us":169964.159,"aio_wait_us":18573.662,"verify_us":687157.751,"head_bytes":208,"cold_bytes_per_tok":884556288,"draft_calls":4,"draft_us":32404.153,"draft_readback_us":19846.661,"width_commit":[[8,5],[8,1],[8,8],[2,2]]}
+      ],
+      "sha256": "43e4ae425bcf75123775e1d7aca3acd24d52d9f13ad257a396c1ab27539ebe13"
+    },
+    "wc1": {
+      "domain":"code","profile":"code","mode":"check-width","greedy":"check","GPU_MAX_HW_QUEUES":"unset","requested":17,"decoded":16,
+      "end_local":"11:18:17","load_s":22.53188864,"expert_slots":[1197,4125,15670],"host_charge":59920658112,"ready_free_bytes":[[989605888,1009975296]],
+      "maxrss_KiB":56245912,"vram_peak_bytes":[16107003904,16153202688],"min_available_bytes":4003033088,"samples":1276,
+      "serial": {"tok_s":15.5121524689,"AL":1,"rounds":16,"verify_rows":16,"wall_us":1031449.377,"prefill_us":307386.986,"cold_bytes":12521558016,"cpu_us":356483.951,"host_wait_us":546220.51,"aio_wait_us":16725.245,"verify_us":1031429.966,"head_bytes":7733376,"cold_bytes_per_tok":782597376},
+      "trials": [
+        {"lc_beam":1,"leaf_swap":0,"veff":"legacy","matched":17,"tok_s":26.4858089383,"AL":4,"rounds":4,"verify_rows":22,"wall_us":604097.086,"prefill_us":296145.936,"cold_bytes":12860964864,"cpu_us":349142.374,"host_wait_us":144649.53,"aio_wait_us":19013.214,"verify_us":563509.486,"head_bytes":10633392,"cold_bytes_per_tok":803810304,"draft_calls":4,"draft_us":40577.89,"draft_readback_us":25190.136,"width_commit":[[7,5],[5,1],[8,8],[2,2]]},
+        {"lc_beam":1,"leaf_swap":0,"veff":"online","matched":17,"tok_s":30.4734488526,"AL":4,"rounds":4,"verify_rows":18,"wall_us":525047.233,"prefill_us":281852.75,"cold_bytes":11437645824,"cpu_us":308051.317,"host_wait_us":129818.759,"aio_wait_us":21220.553,"verify_us":506171.78,"head_bytes":8700048,"cold_bytes_per_tok":714852864,"draft_calls":4,"draft_us":18865.513,"draft_readback_us":17531.983,"width_commit":[[5,5],[3,1],[5,5],[5,5]]}
+      ],
+      "sha256": "2183c105c05ebb7bac49a7011ce4a4116e20d1064a48b36bbc921d33ae4d684b"
+    },
+    "ch2": {
+      "domain":"code","profile":"code","mode":"check","greedy":"host","GPU_MAX_HW_QUEUES":"unset","requested":17,"decoded":16,
+      "end_local":"11:19:20","load_s":22.436572175,"expert_slots":[1197,4126,15669],"host_charge":59917000896,"ready_free_bytes":[[989618176,1015812096]],
+      "maxrss_KiB":56240832,"vram_peak_bytes":[16106983424,16147357696],"min_available_bytes":4479504384,"samples":1217,
+      "serial": {"tok_s":16.0850599039,"AL":1,"rounds":16,"verify_rows":16,"wall_us":994711.869,"prefill_us":360040.274,"cold_bytes":12517908480,"cpu_us":348426.886,"host_wait_us":519411.475,"aio_wait_us":16785.386,"verify_us":994693.088,"head_bytes":7733248,"cold_bytes_per_tok":782369280},
+      "trials": [
+        {"lc_beam":1,"leaf_swap":0,"veff":"online","matched":17,"tok_s":29.1316965912,"AL":4,"rounds":4,"verify_rows":19,"wall_us":549229.941,"prefill_us":329413.915,"cold_bytes":11952230400,"cpu_us":323975.014,"host_wait_us":131665.571,"aio_wait_us":21375.653,"verify_us":525944.022,"head_bytes":9183232,"cold_bytes_per_tok":747014400,"draft_calls":4,"draft_us":23276.379,"draft_readback_us":18538.89,"width_commit":[[6,5],[3,1],[5,5],[5,5]]}
+      ],
+      "sha256": "75970a1bf686ee79ba15a9b74986b4b8014654877ee73654e499a7136db1cc26"
+    },
+    "wd1": {
+      "domain":"code","profile":"code","mode":"check-width","greedy":"device","GPU_MAX_HW_QUEUES":"unset","requested":17,"decoded":16,
+      "end_local":"11:20:13","load_s":21.131344005,"expert_slots":[1197,4127,15668],"host_charge":59913347520,"ready_free_bytes":[[989609984,1013723136]],
+      "maxrss_KiB":56235400,"vram_peak_bytes":[16106983424,16149454848],"min_available_bytes":4493131776,"samples":1199,
+      "serial": {"tok_s":17.0748893688,"AL":1,"rounds":16,"verify_rows":16,"wall_us":937048.531,"prefill_us":301863.131,"cold_bytes":12517908480,"cpu_us":346949.934,"host_wait_us":504452.698,"aio_wait_us":10063.833,"verify_us":937028.691,"head_bytes":128,"cold_bytes_per_tok":782369280},
+      "trials": [
+        {"lc_beam":1,"leaf_swap":0,"veff":"online","matched":17,"tok_s":30.287635809,"AL":4,"rounds":4,"verify_rows":18,"wall_us":528268.37,"prefill_us":278897.406,"cold_bytes":11433996288,"cpu_us":308671.766,"host_wait_us":139132.382,"aio_wait_us":20873.499,"verify_us":503709.112,"head_bytes":144,"cold_bytes_per_tok":714624768,"draft_calls":4,"draft_us":24549.298,"draft_readback_us":19313.496,"width_commit":[[5,5],[3,1],[5,5],[5,5]]},
+        {"lc_beam":1,"leaf_swap":0,"veff":"legacy","matched":17,"tok_s":28.0345781641,"AL":4,"rounds":4,"verify_rows":21,"wall_us":570723.765,"prefill_us":283026.389,"cold_bytes":12528857088,"cpu_us":338019.764,"host_wait_us":152076.016,"aio_wait_us":24921.043,"verify_us":550900.993,"head_bytes":168,"cold_bytes_per_tok":783053568,"draft_calls":4,"draft_us":19812.692,"draft_readback_us":18453.25,"width_commit":[[7,5],[4,1],[8,8],[2,2]]}
+      ],
+      "sha256": "148e3a7843f805de9bdb79f0d630f2b4dceab89e127b74f32fb880670bf840c0"
+    },
+    "bc2": {
+      "domain":"code","profile":"code","mode":"check-beam","greedy":"device","GPU_MAX_HW_QUEUES":"unset","requested":17,"decoded":16,
+      "end_local":"11:21:00","load_s":21.073627666,"expert_slots":[1197,4127,15668],"host_charge":59913347520,"ready_free_bytes":[[989626368,1013723136],[989032448,1013637120],[989032448,1013637120]],
+      "maxrss_KiB":56235432,"vram_peak_bytes":[16106967040,16149454848],"min_available_bytes":4252078080,"samples":1300,
+      "serial": {"tok_s":17.0836532666,"AL":1,"rounds":16,"verify_rows":16,"wall_us":936567.826,"prefill_us":305053.628,"cold_bytes":12517908480,"cpu_us":345461.917,"host_wait_us":507419.711,"aio_wait_us":10009.789,"verify_us":936548.726,"head_bytes":128,"cold_bytes_per_tok":782369280},
+      "trials": [
+        {"lc_beam":1,"leaf_swap":0,"veff":"legacy","matched":17,"tok_s":26.7667639247,"AL":4,"rounds":4,"verify_rows":22,"wall_us":597756.234,"prefill_us":283130.43,"cold_bytes":12853665792,"cpu_us":344655.181,"host_wait_us":163821.003,"aio_wait_us":19109.216,"verify_us":565750.763,"head_bytes":176,"cold_bytes_per_tok":803354112,"draft_calls":4,"draft_us":31995.361,"draft_readback_us":19328.237,"width_commit":[[7,5],[5,1],[8,8],[2,2]]},
+        {"lc_beam":2,"leaf_swap":0,"veff":"legacy","matched":17,"tok_s":26.4656599791,"AL":4,"rounds":4,"verify_rows":21,"wall_us":604557,"prefill_us":285014.005,"cold_bytes":12528857088,"cpu_us":358256.45,"host_wait_us":163315.78,"aio_wait_us":25048.186,"verify_us":583229.317,"head_bytes":168,"cold_bytes_per_tok":783053568,"draft_calls":4,"draft_us":21317.393,"draft_readback_us":19808.521,"width_commit":[[7,5],[4,1],[8,8],[2,2]]},
+        {"lc_beam":4,"leaf_swap":0,"veff":"legacy","matched":17,"tok_s":24.2459605158,"AL":4,"rounds":4,"verify_rows":22,"wall_us":659903.739,"prefill_us":303636.786,"cold_bytes":12853665792,"cpu_us":410335.33,"host_wait_us":164530.838,"aio_wait_us":24998.702,"verify_us":637881.962,"head_bytes":176,"cold_bytes_per_tok":803354112,"draft_calls":4,"draft_us":22010.437,"draft_readback_us":20451.975,"width_commit":[[7,5],[5,1],[8,8],[2,2]]},
+        {"lc_beam":4,"leaf_swap":1,"veff":"legacy","matched":17,"tok_s":23.8451634579,"AL":4,"rounds":4,"verify_rows":21,"wall_us":670995.61,"prefill_us":319827.957,"cold_bytes":12528857088,"cpu_us":415989.261,"host_wait_us":162064.227,"aio_wait_us":18719.327,"verify_us":647139.875,"head_bytes":168,"cold_bytes_per_tok":783053568,"draft_calls":4,"draft_us":23841.065,"draft_readback_us":21796.828,"width_commit":[[7,5],[4,1],[8,8],[2,2]],"swap_rounds_slot_hit_budget":[[1,0,0,5]]}
+      ],
+      "sha256": "32cfd74ac33216e1271f3c5a51a5fc8bb870cd5a70f5924b3a2c345f9f0ef69d"
+    },
+    "cfh": {
+      "domain":"code","profile":"code","mode":"check8","greedy":"host","GPU_MAX_HW_QUEUES":"unset","requested":17,"decoded":16,
+      "end_local":"11:21:34","load_s":20.814329559,"expert_slots":[1197,4127,15668],"host_charge":59913347520,"ready_free_bytes":[[989618176,1008676864]],
+      "maxrss_KiB":56237324,"vram_peak_bytes":[16106975232,16154480640],"min_available_bytes":4515446784,"samples":1156,
+      "serial": {"tok_s":16.4320328818,"AL":1,"rounds":16,"verify_rows":16,"wall_us":973707.886,"prefill_us":425098.554,"cold_bytes":12517908480,"cpu_us":346361.526,"host_wait_us":506791.494,"aio_wait_us":9977.88,"verify_us":973689.526,"head_bytes":7733248,"cold_bytes_per_tok":782369280},
+      "trials": [
+        {"lc_beam":1,"leaf_swap":0,"veff":"full","matched":17,"tok_s":24.2652924055,"AL":4,"rounds":4,"verify_rows":26,"wall_us":659378.001,"prefill_us":288715.739,"cold_bytes":14145601536,"cpu_us":388205.723,"host_wait_us":170328.351,"aio_wait_us":24138.203,"verify_us":637433.097,"head_bytes":12566528,"cold_bytes_per_tok":884100096,"draft_calls":4,"draft_us":21938.594,"draft_readback_us":17153.121,"width_commit":[[8,5],[8,1],[8,8],[2,2]]}
+      ],
+      "sha256": "22a05894935572b8fd4700e0415d9c2445a2dfab24c515746a6766de01f9a817"
+    },
+    "wz1": {
+      "domain":"zh","profile":"zh","mode":"check-width","greedy":"device","GPU_MAX_HW_QUEUES":"unset","requested":17,"decoded":16,
+      "end_local":"11:22:11","load_s":20.235103054,"expert_slots":[1197,4126,15669],"host_charge":59917043392,"ready_free_bytes":[[989614080,1011105792]],
+      "maxrss_KiB":56239108,"vram_peak_bytes":[16106975232,16152068096],"min_available_bytes":4490850304,"samples":1306,
+      "serial": {"tok_s":13.1107057596,"AL":1,"rounds":16,"verify_rows":16,"wall_us":1220376.713,"prefill_us":462953.007,"cold_bytes":17360842752,"cpu_us":472842.897,"host_wait_us":553604.788,"aio_wait_us":19885.986,"verify_us":1220358.983,"head_bytes":128,"cold_bytes_per_tok":1085052672},
+      "trials": [
+        {"lc_beam":1,"leaf_swap":0,"veff":"online","matched":17,"tok_s":11.4016047683,"AL":1.45454545455,"rounds":11,"verify_rows":25,"wall_us":1403311.229,"prefill_us":490006.385,"cold_bytes":22477492224,"cpu_us":596225.872,"host_wait_us":393433.191,"aio_wait_us":281383.862,"verify_us":1342918.955,"head_bytes":200,"cold_bytes_per_tok":1404843264,"draft_calls":11,"draft_us":60366.644,"draft_readback_us":52886.877,"width_commit":[[3,2],[3,2],[2,2],[2,1],[2,1],[2,1],[2,1],[2,1],[2,1],[3,2],[2,2]]},
+        {"lc_beam":1,"leaf_swap":0,"veff":"legacy","matched":17,"tok_s":8.64775623293,"AL":1.45454545455,"rounds":11,"verify_rows":44,"wall_us":1850190.913,"prefill_us":454902.976,"cold_bytes":35411447808,"cpu_us":969300.562,"host_wait_us":408781.021,"aio_wait_us":320461.223,"verify_us":1793423.471,"head_bytes":352,"cold_bytes_per_tok":2213215488,"draft_calls":11,"draft_us":56742.572,"draft_readback_us":52959.06,"width_commit":[[5,2],[5,2],[2,2],[4,1],[3,1],[5,1],[5,1],[5,1],[4,1],[4,2],[2,2]]}
+      ],
+      "sha256": "ab927c211c663d3b5ab05b081f86dfe717b2c66c7f56fda32bbc7b27b474099c"
+    },
+    "wm1": {
+      "domain":"math","profile":"math","mode":"check-width","greedy":"device","GPU_MAX_HW_QUEUES":"unset","requested":17,"decoded":16,
+      "end_local":"11:22:49","load_s":21.997066538,"expert_slots":[1197,4125,15670],"host_charge":59920692928,"ready_free_bytes":[[989618176,1006903296]],
+      "maxrss_KiB":56240152,"vram_peak_bytes":[16106971136,16156270592],"min_available_bytes":4525309952,"samples":1270,
+      "serial": {"tok_s":17.2180284169,"AL":1,"rounds":16,"verify_rows":16,"wall_us":929258.543,"prefill_us":511823.799,"cold_bytes":12112809984,"cpu_us":325984.658,"host_wait_us":491095.428,"aio_wait_us":30450.429,"verify_us":929239.893,"head_bytes":128,"cold_bytes_per_tok":757050624},
+      "trials": [
+        {"lc_beam":1,"leaf_swap":0,"veff":"legacy","matched":17,"tok_s":26.4819952233,"AL":4,"rounds":4,"verify_rows":23,"wall_us":604184.083,"prefill_us":377665.024,"cold_bytes":14141952000,"cpu_us":368394.575,"host_wait_us":152283.594,"aio_wait_us":18530.624,"verify_us":579546.706,"head_bytes":184,"cold_bytes_per_tok":883872000,"draft_calls":4,"draft_us":24627.397,"draft_readback_us":19335.281,"width_commit":[[5,1],[8,7],[7,5],[3,3]]},
+        {"lc_beam":1,"leaf_swap":0,"veff":"online","matched":17,"tok_s":25.5974112621,"AL":3.2,"rounds":5,"verify_rows":22,"wall_us":625063.208,"prefill_us":383474.435,"cold_bytes":13612769280,"cpu_us":362281.509,"host_wait_us":182339.268,"aio_wait_us":12948.063,"verify_us":600908.873,"head_bytes":176,"cold_bytes_per_tok":850798080,"draft_calls":5,"draft_us":24142.405,"draft_readback_us":22410.4,"width_commit":[[2,1],[3,3],[8,4],[6,5],[3,3]]}
+      ],
+      "sha256": "a32d8780e3983a9d3a1cd0ee4fc9f6dac83439dcbc04a815eb41b957049639b2"
+    },
+    "we1": {
+      "domain":"en","profile":"en","mode":"check-width","greedy":"device","GPU_MAX_HW_QUEUES":"unset","requested":17,"decoded":16,
+      "end_local":"11:23:27","load_s":21.097290465,"expert_slots":[1197,4125,15670],"host_charge":59920701888,"ready_free_bytes":[[989618176,1029976064]],
+      "maxrss_KiB":56240740,"vram_peak_bytes":[16106975232,16133201920],"min_available_bytes":4512251904,"samples":1258,
+      "serial": {"tok_s":16.8185160021,"AL":1,"rounds":16,"verify_rows":16,"wall_us":951332.448,"prefill_us":457174.336,"cold_bytes":13112782848,"cpu_us":361612.477,"host_wait_us":506567.309,"aio_wait_us":2613.633,"verify_us":951310.828,"head_bytes":128,"cold_bytes_per_tok":819548928},
+      "trials": [
+        {"lc_beam":1,"leaf_swap":0,"veff":"online","matched":17,"tok_s":17.9076957827,"AL":1.33333333333,"rounds":12,"verify_rows":19,"wall_us":893470.617,"prefill_us":430305.709,"cold_bytes":14112755712,"cpu_us":376170.933,"host_wait_us":386151.453,"aio_wait_us":637.077,"verify_us":834190.316,"head_bytes":152,"cold_bytes_per_tok":882047232,"draft_calls":11,"draft_us":59253.471,"draft_readback_us":51536.815,"width_commit":[[2,2],[2,1],[2,2],[2,1],[1,1],[1,1],[1,1],[1,1],[3,3],[2,1],[1,1],[1,1]]},
+        {"lc_beam":1,"leaf_swap":0,"veff":"legacy","matched":17,"tok_s":17.289348141,"AL":1.6,"rounds":10,"verify_rows":24,"wall_us":925425.289,"prefill_us":434511.466,"cold_bytes":16711225344,"cpu_us":451195.994,"host_wait_us":336600.711,"aio_wait_us":14423.778,"verify_us":872231.072,"head_bytes":192,"cold_bytes_per_tok":1044451584,"draft_calls":10,"draft_us":53170.927,"draft_readback_us":49658.167,"width_commit":[[2,2],[3,1],[3,2],[2,1],[2,1],[2,1],[2,1],[2,2],[4,3],[2,2]]}
+      ],
+      "sha256": "ed65428d382a02c94ad7c89e0ab1ea5f907bbeed2a126271717ab0fad6622909"
+    },
+    "qc": {
+      "domain":"code","profile":"code","mode":"check-width","greedy":"device","GPU_MAX_HW_QUEUES":1,"requested":17,"decoded":16,
+      "end_local":"11:24:54","load_s":20.859622437,"expert_slots":[1197,4125,15670],"host_charge":59920658112,"ready_free_bytes":[[1081958400,1053089792]],
+      "maxrss_KiB":56174732,"vram_peak_bytes":[16014630912,16110084096],"min_available_bytes":4889821184,"samples":1192,
+      "serial": {"tok_s":15.1476525862,"AL":1,"rounds":16,"verify_rows":16,"wall_us":1056269.274,"prefill_us":302437.961,"cold_bytes":12521558016,"cpu_us":345628.853,"host_wait_us":616946.367,"aio_wait_us":16692.387,"verify_us":1056250.734,"head_bytes":128,"cold_bytes_per_tok":782597376},
+      "trials": [
+        {"lc_beam":1,"leaf_swap":0,"veff":"online","matched":17,"tok_s":30.0866930761,"AL":4,"rounds":4,"verify_rows":18,"wall_us":531796.564,"prefill_us":283163.07,"cold_bytes":11437645824,"cpu_us":310673.861,"host_wait_us":137921.799,"aio_wait_us":21218.826,"verify_us":507557.501,"head_bytes":144,"cold_bytes_per_tok":714852864,"draft_calls":4,"draft_us":24228.773,"draft_readback_us":18615.175,"width_commit":[[5,5],[3,1],[5,5],[5,5]]},
+        {"lc_beam":1,"leaf_swap":0,"veff":"legacy","matched":17,"tok_s":27.7325076367,"AL":4,"rounds":4,"verify_rows":21,"wall_us":576940.254,"prefill_us":298518.025,"cold_bytes":12536156160,"cpu_us":340904.68,"host_wait_us":152483.142,"aio_wait_us":25012.08,"verify_us":557496.452,"head_bytes":168,"cold_bytes_per_tok":783509760,"draft_calls":4,"draft_us":19434.051,"draft_readback_us":17939.939,"width_commit":[[7,5],[4,1],[8,8],[2,2]]}
+      ],
+      "sha256": "e779205df0f51f26c6942fc1168e3d1a872ad6b77b69d1ad6c91e11dfbadd5dc"
+    },
+    "qg": {
+      "domain":"code","profile":"global","mode":"check-width","greedy":"device","GPU_MAX_HW_QUEUES":1,"requested":17,"decoded":16,
+      "end_local":"11:25:23","load_s":20.784960978,"expert_slots":[1197,4125,15670],"host_charge":59920678848,"ready_free_bytes":[[1081958400,1065676800]],
+      "maxrss_KiB":56176856,"vram_peak_bytes":[16014639104,16097505280],"min_available_bytes":4574302208,"samples":1227,
+      "serial": {"tok_s":13.8801582934,"AL":1,"rounds":16,"verify_rows":16,"wall_us":1152724.606,"prefill_us":386893.176,"cold_bytes":17324347392,"cpu_us":457220.499,"host_wait_us":593526.126,"aio_wait_us":16454.624,"verify_us":1152705.065,"head_bytes":128,"cold_bytes_per_tok":1082771712},
+      "trials": [
+        {"lc_beam":1,"leaf_swap":0,"veff":"online","matched":17,"tok_s":25.6603319566,"AL":4,"rounds":4,"verify_rows":17,"wall_us":623530.515,"prefill_us":362557.38,"cold_bytes":14477709312,"cpu_us":398010.094,"host_wait_us":144636.594,"aio_wait_us":19109.997,"verify_us":599320.39,"head_bytes":136,"cold_bytes_per_tok":904856832,"draft_calls":4,"draft_us":24198.435,"draft_readback_us":18895.188,"width_commit":[[5,5],[2,1],[4,4],[6,6]]},
+        {"lc_beam":1,"leaf_swap":0,"veff":"legacy","matched":17,"tok_s":18.0591821544,"AL":4,"rounds":4,"verify_rows":21,"wall_us":885975.891,"prefill_us":430870.774,"cold_bytes":16499552256,"cpu_us":631952.146,"host_wait_us":162151.489,"aio_wait_us":21032.526,"verify_us":864632.252,"head_bytes":168,"cold_bytes_per_tok":1031222016,"draft_calls":4,"draft_us":21329.579,"draft_readback_us":19520.963,"width_commit":[[7,5],[4,1],[8,8],[2,2]]}
+      ],
+      "sha256": "e9cfc951ab9f3bc62d48756140a827f1e4ba82e9a42c543b8ca040a6538dc140"
+    },
+    "qz": {
+      "domain":"zh","profile":"zh","mode":"check-width","greedy":"device","GPU_MAX_HW_QUEUES":1,"requested":17,"decoded":16,
+      "end_local":"11:25:54","load_s":20.792363743,"expert_slots":[1197,4125,15670],"host_charge":59920701632,"ready_free_bytes":[[1081946112,1055182848]],
+      "maxrss_KiB":56174576,"vram_peak_bytes":[16014647296,16107995136],"min_available_bytes":4896190464,"samples":1292,
+      "serial": {"tok_s":15.0159570775,"AL":1,"rounds":16,"verify_rows":16,"wall_us":1065533.147,"prefill_us":535431.736,"cold_bytes":17360842752,"cpu_us":466096.363,"host_wait_us":522738.567,"aio_wait_us":3469.002,"verify_us":1065514.096,"head_bytes":128,"cold_bytes_per_tok":1085052672},
+      "trials": [
+        {"lc_beam":1,"leaf_swap":0,"veff":"online","matched":17,"tok_s":14.1093276473,"AL":1.45454545455,"rounds":11,"verify_rows":25,"wall_us":1134001.591,"prefill_us":424215.705,"cold_bytes":22477492224,"cpu_us":599269.604,"host_wait_us":376859.452,"aio_wait_us":27592.775,"verify_us":1074830.217,"head_bytes":200,"cold_bytes_per_tok":1404843264,"draft_calls":11,"draft_us":59143.854,"draft_readback_us":51533.496,"width_commit":[[3,2],[3,2],[2,2],[2,1],[2,1],[2,1],[2,1],[2,1],[2,1],[3,2],[2,2]]},
+        {"lc_beam":1,"leaf_swap":0,"veff":"legacy","matched":17,"tok_s":10.1771374082,"AL":1.45454545455,"rounds":11,"verify_rows":44,"wall_us":1572151.319,"prefill_us":424585.599,"cold_bytes":35936980992,"cpu_us":978018.953,"host_wait_us":383635.773,"aio_wait_us":60785.146,"verify_us":1516198.035,"head_bytes":352,"cold_bytes_per_tok":2246061312,"draft_calls":11,"draft_us":55927.233,"draft_readback_us":52207.671,"width_commit":[[5,2],[5,2],[2,2],[4,1],[3,1],[5,1],[5,1],[5,1],[4,1],[4,2],[2,2]]}
+      ],
+      "sha256": "7a91b5aee2ee09493a76899893bc0f2f8272233bb2996e0eb8d0c2431765eefb"
+    },
+    "qm": {
+      "domain":"math","profile":"math","mode":"check-width","greedy":"device","GPU_MAX_HW_QUEUES":1,"requested":17,"decoded":16,
+      "end_local":"11:26:23","load_s":20.620648828,"expert_slots":[1197,4125,15670],"host_charge":59920692928,"ready_free_bytes":[[1081962496,1048899584]],
+      "maxrss_KiB":56175012,"vram_peak_bytes":[16014630912,16114278400],"min_available_bytes":4851720192,"samples":1197,
+      "serial": {"tok_s":15.8701563952,"AL":1,"rounds":16,"verify_rows":16,"wall_us":1008181.621,"prefill_us":401493.694,"cold_bytes":12112809984,"cpu_us":335475.693,"host_wait_us":590265.267,"aio_wait_us":10359.659,"verify_us":1008162.33,"head_bytes":128,"cold_bytes_per_tok":757050624},
+      "trials": [
+        {"lc_beam":1,"leaf_swap":0,"veff":"legacy","matched":17,"tok_s":26.2005715553,"AL":4,"rounds":4,"verify_rows":23,"wall_us":610673.701,"prefill_us":379742.813,"cold_bytes":14141952000,"cpu_us":375684.783,"host_wait_us":154055.774,"aio_wait_us":18550.444,"verify_us":587172.534,"head_bytes":184,"cold_bytes_per_tok":883872000,"draft_calls":4,"draft_us":23491.607,"draft_readback_us":18298.302,"width_commit":[[5,1],[8,7],[7,5],[3,3]]},
+        {"lc_beam":1,"leaf_swap":0,"veff":"online","matched":17,"tok_s":25.6209147421,"AL":3.2,"rounds":5,"verify_rows":22,"wall_us":624489.803,"prefill_us":380071.915,"cold_bytes":13612769280,"cpu_us":363110.043,"host_wait_us":182830.353,"aio_wait_us":13131.177,"verify_us":599785.493,"head_bytes":176,"cold_bytes_per_tok":850798080,"draft_calls":5,"draft_us":24691.699,"draft_readback_us":23026.114,"width_commit":[[2,1],[3,3],[8,4],[6,5],[3,3]]}
+      ],
+      "sha256": "62b0a9dd6e3e0a41ee583f080ccea07be4ce1254af7a59ab06f706aba4c62807"
+    },
+    "qe": {
+      "domain":"en","profile":"en","mode":"check-width","greedy":"device","GPU_MAX_HW_QUEUES":1,"requested":17,"decoded":16,
+      "end_local":"11:26:54","load_s":20.619983841,"expert_slots":[1197,4125,15670],"host_charge":59920701888,"ready_free_bytes":[[1081946112,1071960064]],
+      "maxrss_KiB":56176600,"vram_peak_bytes":[16014643200,16091217920],"min_available_bytes":4654731264,"samples":1261,
+      "serial": {"tok_s":15.8176245291,"AL":1,"rounds":16,"verify_rows":16,"wall_us":1011529.89,"prefill_us":708532.055,"cold_bytes":13112782848,"cpu_us":396729.978,"host_wait_us":523619.638,"aio_wait_us":2957.147,"verify_us":1011507.25,"head_bytes":128,"cold_bytes_per_tok":819548928},
+      "trials": [
+        {"lc_beam":1,"leaf_swap":0,"veff":"online","matched":17,"tok_s":16.0720954342,"AL":1.33333333333,"rounds":12,"verify_rows":19,"wall_us":995514.248,"prefill_us":486035.67,"cold_bytes":14112755712,"cpu_us":447903.066,"host_wait_us":387854.533,"aio_wait_us":10134.417,"verify_us":934862.951,"head_bytes":152,"cold_bytes_per_tok":882047232,"draft_calls":11,"draft_us":60616.144,"draft_readback_us":50554.824,"width_commit":[[2,2],[2,1],[2,2],[2,1],[1,1],[1,1],[1,1],[1,1],[3,3],[2,1],[1,1],[1,1]]},
+        {"lc_beam":1,"leaf_swap":0,"veff":"legacy","matched":17,"tok_s":15.7515996675,"AL":1.6,"rounds":10,"verify_rows":24,"wall_us":1015769.848,"prefill_us":482669.931,"cold_bytes":16711225344,"cpu_us":526247.16,"host_wait_us":344009.904,"aio_wait_us":22914.121,"verify_us":964999.638,"head_bytes":192,"cold_bytes_per_tok":1044451584,"draft_calls":10,"draft_us":50744.779,"draft_readback_us":47042.336,"width_commit":[[2,2],[3,1],[3,2],[2,1],[2,1],[2,1],[2,1],[2,2],[4,3],[2,2]]}
+      ],
+      "sha256": "a0999d7348c93b4779310f3b3a05bd87121caf6f61bce271cb1d7ce430c183e8"
+    },
+    "qs": {
+      "domain":"structured","profile":"global","mode":"check-width","greedy":"device","GPU_MAX_HW_QUEUES":1,"requested":17,"decoded":16,
+      "end_local":"11:27:24","load_s":20.604223123,"expert_slots":[1197,4125,15670],"host_charge":59920678848,"ready_free_bytes":[[1081962496,1065668608]],
+      "maxrss_KiB":56175152,"vram_peak_bytes":[16014630912,16097509376],"min_available_bytes":4868878336,"samples":1246,
+      "serial": {"tok_s":13.7415299582,"AL":1,"rounds":16,"verify_rows":16,"wall_us":1164353.609,"prefill_us":714194.135,"cold_bytes":21758533632,"cpu_us":566969.159,"host_wait_us":513349.308,"aio_wait_us":9474.884,"verify_us":1164336.119,"head_bytes":128,"cold_bytes_per_tok":1359908352},
+      "trials": [
+        {"lc_beam":1,"leaf_swap":0,"veff":"online","matched":17,"tok_s":25.9761303358,"AL":5.33333333333,"rounds":3,"verify_rows":16,"wall_us":615950.097,"prefill_us":606225.702,"cold_bytes":16481304576,"cpu_us":435907.42,"host_wait_us":113242.965,"aio_wait_us":18800.437,"verify_us":597581.966,"head_bytes":128,"cold_bytes_per_tok":1030081536,"draft_calls":3,"draft_us":18360.441,"draft_readback_us":13430.998,"width_commit":[[7,7],[5,5],[4,4]]},
+        {"lc_beam":1,"leaf_swap":0,"veff":"legacy","matched":17,"tok_s":23.7283009174,"AL":4,"rounds":4,"verify_rows":16,"wall_us":674300.282,"prefill_us":614342.364,"cold_bytes":17411936256,"cpu_us":457724.189,"host_wait_us":139921.811,"aio_wait_us":25955.969,"verify_us":660077.427,"head_bytes":128,"cold_bytes_per_tok":1088246016,"draft_calls":3,"draft_us":14213.355,"draft_readback_us":13085.515,"width_commit":[[6,6],[5,5],[4,4],[1,1]]}
+      ],
+      "sha256": "2ab47cf4e31d13892f8c52b08def64c9fb27cbef3c4acecf2b19993cbcb9aba8"
+    },
+    "el4": {
+      "domain":"en","profile":"en","mode":"check8","greedy":"device","GPU_MAX_HW_QUEUES":"unset","requested":17,"decoded":16,
+      "end_local":"11:27:54","load_s":20.801690955,"expert_slots":[1197,4125,15670],"host_charge":59920701888,"ready_free_bytes":[[989614080,1029967872]],
+      "maxrss_KiB":56242376,"vram_peak_bytes":[16106967040,16133193728],"min_available_bytes":4236488704,"samples":1242,
+      "serial": {"tok_s":13.5312447126,"AL":1,"rounds":16,"verify_rows":16,"wall_us":1182448.499,"prefill_us":558378.479,"cold_bytes":13112782848,"cpu_us":431330.982,"host_wait_us":639610.527,"aio_wait_us":9770.516,"verify_us":1182425.648,"head_bytes":128,"cold_bytes_per_tok":819548928},
+      "trials": [
+        {"lc_beam":4,"leaf_swap":1,"veff":"full","matched":17,"tok_s":8.596716627,"AL":1.6,"rounds":10,"verify_rows":62,"wall_us":1861175.69,"prefill_us":503268.403,"cold_bytes":35951579136,"cpu_us":1195177.605,"host_wait_us":414431.619,"aio_wait_us":59989.816,"verify_us":1801647.095,"head_bytes":496,"cold_bytes_per_tok":2246973696,"draft_calls":10,"draft_us":59509.445,"draft_readback_us":51084.701,"width_commit":[[7,2],[8,2],[7,1],[7,1],[8,1],[7,1],[7,1],[6,3],[3,2],[2,2]],"swap_rounds_slot_hit_budget":[[0,1,0,8],[1,0,1,8],[2,0,0,8],[3,0,0,8],[5,1,0,8],[6,1,0,8],[7,0,0,7],[8,0,0,4]]}
+      ],
+      "sha256": "fb07b6bfd31e3b0037e611590982482956309afcac3797fc542d17cce68c97f4"
+    }
+  },
+  "excluded": [
+    {"tag":"orig","status":"baseline RAM cap rejection; global check8 9 before decode"},
+    {"tag":"first","status":"GPU0 READY rejected with intermediate 640 MiB reserve","expert_slots":[1270,4141,15581],"ring_slots":7,"load_s":24.988237788,"host_charge":59490099904},
+    {"tag":"second","status":"reused probe log; final attempt timed out after READY, no matched summary","load_s":29.149678218,"ready_free_bytes":[989614080,1032126464]},
+    {
+      "tag": "en0",
+      "status": "exit 124 despite complete matched:17 and peaks; retained as diagnostic only",
+      "diagnostic": {
+        "domain":"en","profile":"global","mode":"check","greedy":"device","GPU_MAX_HW_QUEUES":"unset","requested":17,"decoded":16,
+        "end_local":"10:42:50","load_s":21.235617951,"expert_slots":[1197,4116,15679],"host_charge":59953588416,"ready_free_bytes":[[989609984,1032130560]],
+        "maxrss_KiB":56274040,"vram_peak_bytes":[16106962944,16131026944],"min_available_bytes":3301978112,"samples":1468,
+        "serial": {"tok_s":5.42205508765,"AL":1,"rounds":16,"verify_rows":16,"wall_us":2950910.631,"prefill_us":1253660.015,"cold_bytes":17988562944,"cpu_us":1761599.764,"host_wait_us":902131.16,"aio_wait_us":92867.245,"verify_us":2950889.321,"head_bytes":128,"cold_bytes_per_tok":1124285184},
+        "trials": [
+          {"lc_beam":1,"leaf_swap":0,"veff":"legacy","matched":17,"tok_s":5.61756697823,"AL":1.6,"rounds":10,"verify_rows":25,"wall_us":2848208.141,"prefill_us":1258596.826,"cold_bytes":22652669952,"cpu_us":1971586.927,"host_wait_us":624139.4,"aio_wait_us":14870.854,"verify_us":2785797.296,"head_bytes":200,"cold_bytes_per_tok":1415791872,"draft_calls":10,"draft_us":62376.665,"draft_readback_us":45301.143,"width_commit":[[2,2],[3,1],[3,2],[2,1],[2,1],[2,1],[2,1],[2,1],[5,4],[2,2]]}
+        ],
+        "sha256": "91ada7f532e2fdfcad912b105fa8880d7b2c34ac4e0563e8af2217ed765927f8"
+      }
+    },
+    {"tag":"cf0","status":"preflight exit 75; no measurement"},
+    {"tag":"st1","status":"watchdog exit 124, no summary"},
+    {"tag":"st2","status":"RAM preflight exit 75; no measurement"},
+    {"tag":"bc1","status":"exit 124 after serial, before first trial completed","load_s":28.219582501,"serial_tok_s":16.43093583,"expert_slots":[1197,4079,15716],"host_charge":60088852928,"ready_free_bytes":[989605888,1023266816]},
+    {"status":"Transient SSH 255 and idle/preflight 75 retries without complete invocations excluded. No throughput inferred from batch success."}
+  ]
+}
