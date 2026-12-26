@@ -293,7 +293,15 @@ __global__ void lc_prefix(const float* partial, DraftResult* result) {
         }
         path.sibling[0] = path.sibling[1] = -1;
         path.logp = joint;
-        if (!slot) d.beam = 1;
+        if (!slot) {
+            d.beam = 1;
+            // The zeroed result would otherwise propose token 0 with
+            // probability one just beyond the active LC window.
+            for (int j = gridDim.x; j < queries; ++j) {
+                d.ids[j] = d.winner[j].ids[j] = pad;
+                d.winner[j].logp = -INFINITY;
+            }
+        }
     }
 }
 

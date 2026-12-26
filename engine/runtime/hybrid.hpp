@@ -10,7 +10,24 @@
 
 namespace hy4::runtime {
 
-enum class Piece : unsigned char { other, word, han, attached, snake, name };
+// One synchronous DFly call on the decoder thread. Standalone calls,
+// audits and multi-parent beams still have all seven LC steps.
+struct DraftWindow {
+    inline static thread_local int slots = queries;
+    int previous = slots;
+    explicit DraftWindow(int n) { slots = std::clamp(n,1,queries); }
+    ~DraftWindow() { slots = previous; }
+    DraftWindow(const DraftWindow&) = delete;
+};
+
+struct Piece {
+    enum Kind : unsigned char { other, word, han, attached, snake, name };
+    enum Form : unsigned char { plain, polarity, line, emphasis, period, colon, stop, pause, particle, first_alias };
+    Kind kind;
+    unsigned char form = plain;
+    constexpr Piece(Kind k = other) : kind(k) {}
+    constexpr operator Kind() const { return kind; }
+};
 inline bool prose(Piece p) { return p == Piece::word || p == Piece::han; }
 
 struct SuffixMatch {
@@ -184,6 +201,17 @@ struct HybridPlan {
             }
         }
         return slot;
+    }
+
+    // Do not pay for a long tail on a weak prose prefix. The first
+    // candidate is already drafted; beyond it require joint mass >= 52%.
+    // Called only for the single-parent chain, never a copied suffix.
+    void prose_width(const Proposal& d, int limit) {
+        rows = 1;
+        for (int i = 0; i+1 < limit; ++i) {
+            if (!SuffixIndex::text(d.ids[i]) || (i && !(d.winner[i].logp >= -.65f))) break;
+            ids[rows++] = d.ids[i];
+        }
     }
 
     int accepted(const int* target_argmax) const {

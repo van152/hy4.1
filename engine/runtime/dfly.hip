@@ -1,4 +1,5 @@
 #include "dfly.hpp"
+#include "hybrid.hpp"
 #include "draft_mla.hpp"
 // The LC definitions live in a shared header. Give this TU's instantiations
 // their actual launch limits: the default 1024-thread group forces gfx906
@@ -393,7 +394,8 @@ struct DFly::Impl {
     // One anchor at slot zero. Later slots preserve one unpruned greedy
     // control beside B search parents, all in the SAME weight pass.
     template<int B, int M>
-    void correction(Quant q, int anchor, int i, BeamScratch<B>* work, Marker mark) {
+    void correction(Quant q, int anchor, int i, BeamScratch<B>* work, Marker mark,
+                    int draft_slots = queries) {
         static_assert(M == 1 || M == B+1);
         static_assert(M*width+M <= queries*ff && M*rank <= dim);
         auto s = q.stream;
@@ -420,8 +422,8 @@ struct DFly::Impl {
         lc_out<M><<<vocab/32,128,0,s>>>(lc.out,vec,scale,base,winners.ptr,invalid,branches);
         if constexpr (B > 1)
             confidence<<<M,256,0,s>>>(hidden.ptr+i*width,low,lc.w_conf,lc.bias,output.ptr,i,work->row);
-        else if (i+1 == queries)
-            confidence<true><<<queries,256,0,s>>>(hidden.ptr,x.ptr,lc.w_conf,lc.bias,output.ptr,0,nullptr);
+        else if (i+1 == draft_slots)
+            confidence<true><<<draft_slots,256,0,s>>>(hidden.ptr,x.ptr,lc.w_conf,lc.bias,output.ptr,0,nullptr);
         best_id<<<1,256,0,s>>>(winners.ptr,output.ptr,i);
         if constexpr (B > 1) {
             constexpr int n = M == 1 ? 1 : B;
@@ -450,10 +452,11 @@ struct DFly::Impl {
         q.draft(head,hidden.ptr,logits.ptr,true);
         if (mark) mark("head",s);
         if (q.buf) normalize<<<queries,256,0,s>>>(hidden.ptr,lc.hn,b.ptr);
-        for (int i = 0; i < queries; ++i) {
+        const int draft_slots = beam == 1 && fp32 && q.buf ? DraftWindow::slots : queries;
+        for (int i = 0; i < draft_slots; ++i) {
             auto* h = hidden.ptr+i*width;
             if (q.buf) {
-                if (beam == 1) correction<1,1>(q,anchor,i,nullptr,mark);
+                if (beam == 1) correction<1,1>(q,anchor,i,nullptr,mark,draft_slots);
                 else if (beam == 2) {
                     if (!i) correction<2,1>(q,anchor,i,two->ptr,mark);
                     else correction<2,3>(q,anchor,i,two->ptr,mark);
@@ -479,8 +482,8 @@ struct DFly::Impl {
         if (beam == 1) {
             // The QDQ scratch is dead. No extra allocation or host sync.
             static_assert(mass_tiles*queries <= queries*ff);
-            lc_mass<<<dim3(mass_tiles,queries),256,0,s>>>(logits.ptr,output.ptr,qdq_buf.ptr);
-            lc_prefix<<<queries,mass_tiles,0,s>>>(qdq_buf.ptr,output.ptr);
+            lc_mass<<<dim3(mass_tiles,draft_slots),256,0,s>>>(logits.ptr,output.ptr,qdq_buf.ptr);
+            lc_prefix<<<draft_slots,mass_tiles,0,s>>>(qdq_buf.ptr,output.ptr);
         }
         HY4_HIP(hipGetLastError());
     }

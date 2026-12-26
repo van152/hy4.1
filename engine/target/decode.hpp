@@ -5,6 +5,21 @@
 #include "../runtime/hybrid.hpp"
 #include <chrono>
 #include <functional>
+#include <memory>
+#include <string_view>
+
+#if __has_include(<jansson.h>)
+#include <jansson.h>
+#else
+extern "C" {
+struct json_t;
+struct json_error_t;
+json_t* json_load_file(const char*, size_t, json_error_t*);
+void json_delete(json_t*);
+json_t* json_object_get(const json_t*, const char*);
+int json_unpack(json_t*, const char*, ...);
+}
+#endif
 
 namespace hy4::target {
 
@@ -40,24 +55,47 @@ struct PhraseScore {
     int rank;
 };
 
-// Only the first deviation can be rescued. Charge its log-odds gap
-// plus uncertainty. One very strong hit can repay a near tie; otherwise
-// require a longer run. Never count the unproposed bonus row.
+inline bool phrase_candidate(int id, const runtime::Piece* words, const uint8_t* groups) {
+    return words[id].form != runtime::Piece::polarity &&
+           (words[id].form >= runtime::Piece::period || groups[id]);
+}
+
+// One disagreement per append. Near-ties may use the target's correction
+// on the proposed prefix; larger gaps need exact, low-surprisal successors.
 inline bool rescue(const runtime::HybridPlan& plan, const Round& r, int j,
                    const PhraseScore* scores, const runtime::Piece* words, const uint8_t* groups) {
-    if (j+2 >= plan.rows) return false;
+    if (j+1 >= plan.rows) return false;
     int id = plan.ids[j+1], best = r.predictions[j];
-    if (!groups[id] || groups[id] != groups[best] ||
-        !runtime::prose(words[id]) || words[id] != words[best]) return false;
+    using runtime::Piece;
+    auto a = words[id], b = words[best];
+    auto prev = words[plan.ids[j]], next = words[r.predictions[j+1]];
+    if (!phrase_candidate(id,words,groups) || !phrase_candidate(best,words,groups) ||
+        prev.form == Piece::polarity || next.form == Piece::polarity) return false;
+    bool same = a.form && a.form == b.form;
+    if (!same && (!groups[id] || groups[id] != groups[best])) return false;
+    if (same && (a.form == Piece::period || a.form == Piece::colon)) {
+        // Preserve the Chinese mark; only the trailing line breaks vary.
+        if (prev != Piece::han || (next != Piece::han && next.form != Piece::line &&
+                                   next.form != Piece::emphasis)) return false;
+    } else if (same && a.form == Piece::stop) {
+        // A dot in an identifier or decimal must not count as prose.
+        if (prev != Piece::word || next.form != Piece::line ||
+            j+2 >= plan.rows || plan.ids[j+2] != r.predictions[j+1]) return false;
+    } else if (same && a.form == Piece::particle) {
+        if (prev != Piece::han || (next.form != Piece::period && next.form != Piece::pause)) return false;
+    } else if (a == Piece::other) {
+        if (!same || b != Piece::other || !runtime::prose(prev) || prev != next) return false;
+    } else if (!runtime::prose(a) || a != b || prev != a || next != a) return false;
     auto s = scores[j];
     if (s.rank < 1 || s.rank > 3 || !(s.gap <= 1.5f && s.nll <= 2.3f)) return false;
-    float debt = s.gap+.25f*s.nll;
+    bool tie = s.rank <= 2 && s.gap <= .4f && s.nll <= 1.6f;
+    float debt = s.gap+.15f*s.nll;
     for (int t = j+1; t+1 < plan.rows; ++t) {
-        if (plan.ids[t+1] != r.predictions[t] || scores[t].nll > 1.f) break;
-        debt -= .85f-scores[t].nll;
-        if (debt <= 0 && (t >= j+2 || (s.rank <= 2 && scores[t].nll < .15f))) return true;
+        if (plan.ids[t+1] != r.predictions[t] || !(scores[t].nll <= 1.f)) break;
+        debt -= 1.2f-scores[t].nll;
+        if (debt <= 0) return true;
     }
-    return false;
+    return tie;
 }
 
 struct DecodePolicy {
@@ -93,6 +131,65 @@ struct Generation {
 };
 
 std::vector<runtime::Piece> word_classes(const std::string& model);
+
+// Supplement the CLI's word classes with small, closed sets of whole
+// ByteLevel pieces. Resolve spellings against the active checkpoint.
+inline std::vector<runtime::Piece> word_classes(const char* path) {
+    std::string model(path);
+    auto words = word_classes(model);
+    std::unique_ptr<json_t,decltype(&json_delete)> doc(
+        json_load_file((model+"/tokenizer.json").c_str(),0,nullptr),json_delete);
+    auto tok = doc ? json_object_get(doc.get(),"model") : nullptr;
+    auto vocab = tok ? json_object_get(tok,"vocab") : nullptr;
+    if (!vocab) throw std::runtime_error("missing tokenizer vocabulary");
+
+    unsigned char group = runtime::Piece::first_alias;
+    auto add = [&](std::initializer_list<std::string_view> forms, unsigned char tag = 0) {
+        if (!tag) tag = group++;
+        for (auto s : forms) {
+            std::string key;
+            for (unsigned char b : s) {
+                int c = b < 33 ? b+256 : b == 173 ? 323 : b >= 127 && b <= 160 ? b+162 : b;
+                if (c < 128) key += char(c);
+                else {
+                    key += char(0xc0 | (c>>6));
+                    key += char(0x80 | (c&63));
+                }
+            }
+            int id;
+            auto entry = json_object_get(vocab,key.c_str());
+            if (entry && !json_unpack(entry,"i",&id) && runtime::SuffixIndex::text(id))
+                words[id].form = tag;
+        }
+    };
+    add({"不","没","没有","未","非","无","别","并非","不是","不能","不会","不过",
+         " not"," never"," no"," cannot"," without"," neither"," nor","n't"},runtime::Piece::polarity);
+    add({"\n","\n\n"},runtime::Piece::line);
+    add({"**"},runtime::Piece::emphasis);
+    add({"，","；"},runtime::Piece::pause);
+    add({"。","。\n","。\n\n"},runtime::Piece::period);
+    add({"！","！\n","！\n\n"});
+    add({"：","：\n","：\n\n"},runtime::Piece::colon);
+    add({" —"," –"});
+    add({".",".\n",".\n\n"},runtime::Piece::stop);
+    add({"呀","啊"},runtime::Piece::particle);
+    add({"与","和","及","以及"});
+    add({"来说","而言"});
+    add({"我们","咱们"});
+    add({"特别是","尤其是"});
+    add({"正好","刚好","恰好"});
+    add({"叫作","称作","称为","叫做"});
+    add({"也叫","又称"});
+    add({"举个例子","比如说","例如","比如"});
+    add({"换句话说","也就是说","就是说"});
+    add({"但是","但","然而"});
+    add({"接下来","随后","接着","然后"});
+    add({"现在","如今"});
+    add({" especially"," particularly"});
+    add({" tiny"," small"});
+    add({" normally"," typically"," usually"," generally"});
+    return words;
+}
 
 using Draft = std::function<runtime::Proposal(int,const runtime::TargetPrefix&,double*)>;
 struct Options {
@@ -144,6 +241,7 @@ struct OnlinePrior {
         // The final committed prediction is a valid label even when width
         // was clipped. Never train on predictions after the first mismatch.
         for (int i = 0; i < std::min(r.committed,runtime::queries); ++i) {
+            if (!runtime::SuffixIndex::text(r.greedy.ids[i])) break;
             int b = band(r.greedy.confidence[i]);
             bool hit = r.greedy.ids[i] == r.predictions[i];
             hits[b] = .9*hits[b]+hit;
@@ -281,6 +379,48 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         return !result.cancelled;
     };
     DecodeScope scope(opt.policy);
+    // Q8 short text workers: row_ms prices an extra row higher for ZH.
+    // Keep the more expensive profile local and shorten its serial LC tail.
+    const bool compact = opt.policy.fast && opt.policy.phrase && opt.policy.reuse > 0 &&
+                         opt.span && opt.adaptive && !opt.audit && !opt.cascade &&
+                         opt.margin == 0 && !target.chunk_size();
+    int slots = runtime::queries;
+    if (compact) {
+        auto& p = scope.policy;
+        if (p.row_ms > 4) {
+            slots = 5;
+            p.cold = .30f;
+            p.tail = .34f;
+            p.local = .15f;
+            p.peer = .01f;
+        } else {
+            slots = 6;
+            p.cold = p.tail = .34f;
+            p.local = .135f;
+            p.unrestricted = 8;
+            p.reuse = .025f;
+        }
+    }
+    static unsigned test_index = 0;
+    int test = 0;
+    if (const char* tests = getenv("HY4_TEST_POLICY")) test = tests[test_index++]-'0';
+    auto original = scope.policy;
+    if (test == 1 || test == 2) {
+        auto& p=scope.policy;
+        p.cold = .24f; p.tail = .28f; p.local = .1f; p.peer = .03f;
+        p.unrestricted = 12; p.reuse = 0;
+    }
+    if (test == 3 || test == 4) {
+        auto& p=scope.policy;
+        p.cold = .18f; p.tail = .22f; p.local = .065f; p.peer = .02f;
+        p.unrestricted = 12; p.reuse = 0;
+    }
+    if (test == 5 || test == 6) scope.policy = {};
+    if (test == 7 || test == 8) {
+        auto& p=scope.policy;
+        p.cold = .29f; p.tail = .33f; p.local = .12f; p.peer = .035f;
+        p.unrestricted = 12; p.reuse = 0;
+    }
     Forecast forecast;
     forecast.row_ms = opt.policy.row_ms;
     DraftGate gate;
@@ -311,6 +451,7 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         if (end == prompt.size()) output.push_back(ids.back());
         if (!publish(int(output.size()))) return result;
     }
+    if (test%2 || test == 9) scope.policy = original;
     runtime::SuffixIndex history;
     history.reset(prompt.data(),int(prompt.size()));
     result.prefill_us = us(started);
@@ -326,6 +467,7 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         auto propose = [&](int anchor) {
             auto t = Clock::now();
             r.drafted = true;
+            runtime::DraftWindow window(compact ? std::min(slots,cap-1) : runtime::queries);
             proposal = draft(anchor,prefix(target.capture(),!opt.audit && opt.pre_norm),&r.readback_us);
             r.greedy = r.draft = proposal;
             r.beam = std::max(1,proposal.beam);
@@ -368,16 +510,15 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
             }
             plan.rerank(d);
         }
-        // A greedy boundary at a synonym would leave no following row
-        // with which to verify the phrase. Buy at most two rows when LC
-        // already puts most of the next token's mass on one continuation.
         const bool prose = opt.policy.phrase && opt.groups && opt.words &&
                            opt.margin == 0 && opt.span && r.beam == 1;
-        if (prose && r.drafted && !r.injected) {
+        if (compact && r.drafted && r.beam == 1 && !r.injected)
+            plan.prose_width(proposal,cap);
+        else if (prose && r.drafted && !r.injected) {
             for (int i = std::max(1,plan.rows-1); i <= plan.rows && i+1 < cap; ++i) {
                 int id = proposal.ids[i-1], next = proposal.ids[i];
                 if (!runtime::SuffixIndex::text(id) || !runtime::SuffixIndex::text(next) ||
-                    !opt.groups[id] || !(r.logp[i]-r.logp[i-1] >= -.35f)) continue;
+                    !phrase_candidate(id,opt.words,opt.groups) || !(r.logp[i]-r.logp[i-1] >= -.35f)) continue;
                 plan.ids[i] = id;
                 plan.ids[i+1] = next;
                 plan.rows = i+2;
@@ -415,8 +556,8 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         scope.router_us = scope.peer_us = 0;
         auto verify = Clock::now();
         PhraseScore scores[max_batch]{};
-        bool phrase = prose && plan.rows >= 3 &&
-                      std::any_of(plan.ids+1,plan.ids+plan.rows-1,[&](int id){ return opt.groups[id]; });
+        bool phrase = prose && plan.rows >= 2 &&
+                      std::any_of(plan.ids+1,plan.ids+plan.rows,[&](int id){ return phrase_candidate(id,opt.words,opt.groups); });
         result.phrase_checks += phrase;
         scope.scoring = phrase ? scores : nullptr;
         r.predictions = greedy({plan.ids,plan.ids+plan.rows},r.stats,&r);
