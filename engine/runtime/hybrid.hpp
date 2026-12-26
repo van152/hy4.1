@@ -49,6 +49,30 @@ public:
         }
     }
 
+    // Find a source spanning the boundary between the pending anchor and
+    // its draft. An exact two-token seed can recover a split identifier
+    // before the regular three-gram lookup would fire. Read only committed
+    // text; no self-overlap into this tile, even for a periodic prompt.
+    SuffixMatch span(const int* prefix, int n) const {
+        SuffixMatch m;
+        if (!prefix || n < 2 || n > block) return m;
+        int first = std::max(0,size_-512);
+        for (int end = size_-1; end >= first+2; --end) {
+            if (at(end-1) != prefix[n-1] || !text(at(end))) continue;
+            int k = 0;
+            while (k < n && end-k > first && at(end-1-k) == prefix[n-1-k]) ++k;
+            if (k < 2 || k <= m.order) continue;
+            m.order = k;
+            m.n = 0;
+            while (m.n < queries && end+m.n < size_ && text(at(end+m.n))) {
+                m.ids[m.n] = at(end+m.n);
+                ++m.n;
+            }
+            if (k == n) break;
+        }
+        return m;
+    }
+
     // The already-emitted anchor participates in the key, NOT the source.
     // No mutation on lookup, rejected tails, retries or cache.commit(0).
     SuffixMatch lookup(int anchor) const {
@@ -210,6 +234,54 @@ struct HybridPlan {
         return a;
     }
 };
+
+struct Injection {
+    int first = 0, count = 0, order = 0; // order zero denotes an in-draft echo
+};
+
+// B1 only. An injected suffix is a new candidate, never an extension
+// scored by LC after changing its predecessor. Keep greedy intact for
+// calibration and stop the candidate at the end of the copied text.
+inline Injection inject_span(HybridPlan& plan, const SuffixIndex& history,
+                             const Proposal& d, int cap) {
+    if (!plan.drafted || d.beam > 1 || plan.rows < 2) return {};
+    if (plan.rows > cap || cap > block) throw std::invalid_argument("span budget");
+    const int last = std::min(plan.rows,cap-1);
+    for (int i = 2; i <= last; ++i) {
+        if (!SuffixIndex::text(d.ids[i-1])) break;
+        auto m = history.span(plan.ids,i);
+        if (m.n && (i == plan.rows || d.confidence[i-1] < .65f)) {
+            // Don't overwrite a confident disagreement. Charge at most
+            // three extra rows, and only one for a weak (two-ID) seed.
+            int budget = std::min(cap,plan.rows+(m.order == 2 ? 1 : 3));
+            int n = std::min(m.n,budget-i);
+            int same = 0;
+            while (same < n && m.ids[same] == d.ids[i-1+same]) ++same;
+            if (same < n && (!SuffixIndex::text(d.ids[i-1+same]) ||
+                             d.confidence[i-1+same] >= .65f)) n = same;
+            if (i+n > plan.rows || same < n) {
+                std::copy_n(m.ids,n,plan.ids+i);
+                plan.rows = i+n;
+                return {i,n,m.order};
+            }
+        }
+
+        // A confidence trough just before a repeated high-confidence
+        // operand can be a changed line leader. Try its previous leader
+        // once; the target supplies the operand (or the correction).
+        if (i >= queries || d.confidence[i-1] >= .9f || d.confidence[i] < .95f ||
+            d.confidence[i-2] < .95f || !SuffixIndex::text(d.ids[i])) continue;
+        for (int j = i-2; j >= 1; --j) {
+            if (plan.ids[j+1] == d.ids[i] && plan.ids[j] != d.ids[i-1] &&
+                d.confidence[j-1] >= .95f && d.confidence[j] >= .95f) {
+                plan.ids[i] = plan.ids[j];
+                plan.rows = i+1;
+                return {i,1,0};
+            }
+        }
+    }
+    return {};
+}
 
 // Greedy only. Seed history with the same committed prompt as cache.
 // auto p = hybrid(history, anchor, cost, [&](int a){ return d.propose(a,h,cache); }, limit);

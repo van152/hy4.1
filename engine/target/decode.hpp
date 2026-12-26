@@ -27,6 +27,7 @@ struct Round {
     bool drafted = false, audited = false;
     int suffix_order = 0, shared = 0, agreement = 0;
     int proposed_rows = 1, pruned_rows = 0;
+    runtime::Injection injection{};
     double screen_us = 0;
     std::vector<int> predictions;
     std::vector<AppendTrace> appends;
@@ -51,6 +52,7 @@ struct Options {
     std::function<bool(const int*,int)> progress;
     bool trace_appends = false;
     bool online_width = false;
+    bool prompt_span = false;
 };
 
 inline runtime::TargetPrefix prefix(const Capture& c, bool pre_norm = false) {
@@ -246,6 +248,7 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
             plan = opt.online_width
                 ? runtime::hybrid(history,r.anchor,cost,propose,cap,forecast.prior)
                 : runtime::hybrid(history,r.anchor,cost,propose,cap);
+            if (opt.prompt_span) r.injection = runtime::inject_span(plan,history,proposal,cap);
         } else if (draft && cap > 1) {
             auto d = propose(r.anchor);
             for (int i = 0; i < cap-1; ++i) {

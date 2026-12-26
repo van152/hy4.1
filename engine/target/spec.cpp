@@ -1,6 +1,7 @@
 #include "spec.hpp"
 #include "runtime.hpp"
 #include <cstdio>
+#include <cstdlib>
 
 namespace hy4::target {
 
@@ -38,12 +39,25 @@ Generation generate(Target& target, const vector<int>& prompt, int count,
     HY4_HIP(hipSetDevice(target.tail()));
     if (!draft) return drive(target,prompt,count,{},options);
     Queue queue(target.tail());
+    auto opt = options;
+    if (const char* span = std::getenv("HY4_SPAN")) {
+        if (string(span) == "1") opt.prompt_span = true;
+        else if (string(span) != "0") throw std::invalid_argument("HY4_SPAN: 0 | 1");
+    }
     vector<runtime::Frontier> rows;
     auto result = drive(target,prompt,count,[&](int anchor, const runtime::TargetPrefix& p, double* us) {
         auto d = draft->propose(anchor,p,queue.s,us);
         if (options.audit && us && d.beam == 4) rows.push_back(d.frontier);
         return d;
-    },options);
+    },opt);
+    if (opt.prompt_span && opt.trace_appends)
+        for (const auto& r : result.rounds) {
+            auto x = r.injection;
+            if (x.count)
+                std::fprintf(stderr,
+                    R"({"pos":%d,"copy_row":%d,"count":%d,"order":%d,"accepted":%d})" "\n",
+                    r.position,x.first,x.count,x.order,std::max(0,r.committed-x.first));
+        }
     if (!rows.empty()) shadow(result,rows);
     return result;
 }
