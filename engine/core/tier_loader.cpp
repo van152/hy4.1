@@ -161,7 +161,7 @@ Shape shape(const Catalog& catalog, const Budget& b, const Placement& p,
         if (!sparse) s.jobs = plus(s.jobs,1+(t.bytes-1)/chunk);
         runs.clear();
         if (t.kind == Kind::hot) {
-            runs.push_back({hot_device(p.topology,name),0,t.bytes});
+            runs.push_back({storage_device(b,name),0,t.bytes});
         } else {
             const auto& row = p.owner.at(t.expert_layer-1);
             const size_t stride = t.bytes/experts;
@@ -322,7 +322,8 @@ Placement plan_placement(const Catalog& catalog, const Budget& budget) {
         if (excluded(name,budget)) continue;
         switch (t.kind) {
         case Kind::hot: {
-            auto& bytes = hot[hot_device(p.topology,name)];
+            int d = storage_device(budget,name);
+            auto& bytes = d == host ? p.host_bytes : hot.at(d);
             bytes = plus(bytes,t.bytes);
             break;
         }
@@ -389,7 +390,8 @@ Placement plan_placement(const Catalog& catalog, const Budget& budget) {
     if (split) check_split(p);
     check_slots(p,room,count,slot);
     for (int d : {0,1}) p.gpu_bytes[d] = plus(hot[d],times(p.gpu_slots[d],slot));
-    p.host_bytes = times(count-p.gpu_slots[0]-p.gpu_slots[1],mixed ? cold::example_bytes : slot);
+    p.host_bytes = plus(p.host_bytes,times(count-p.gpu_slots[0]-p.gpu_slots[1],
+                                            mixed ? cold::example_bytes : slot));
     auto s = shape(catalog,budget,p,p.host_arena,[](const auto&...) {});
     preflight(budget,p,s);
     return p;
@@ -759,6 +761,17 @@ void Pinned::upload(View src, int device, void* dst) const {
     }
 }
 
+namespace {
+std::mutex tap_mutex;
+std::map<const void*,RouterTap> taps;
+} // namespace
+
+RouterTap router_tap(const void* weight) {
+    std::lock_guard<std::mutex> lock(tap_mutex);
+    auto it = taps.find(weight);
+    return it == taps.end() ? RouterTap{} : it->second;
+}
+
 struct Model::Impl {
     Placement layout;
     std::map<std::pair<int, std::string>, Arena> arenas;
@@ -769,6 +782,97 @@ struct Model::Impl {
     PartBytes part_bytes{};
     std::vector<Panel> panels;
     bool poisoned = false;
+    bool resident_bias = false;
+    void* registered = nullptr;
+    const std::byte* mapped_embedding = nullptr;
+
+    std::unique_ptr<Arena> counters;
+    std::array<const void*,moe_layers> gate{};
+    size_t promotions = 0;
+
+    void start_tracking() {
+        auto arg = std::getenv("HY4_PROMOTE_VII");
+        if (!arg) return;
+        char* end = nullptr;
+        promotions = std::strtoul(arg,&end,10);
+        if (end == arg || *end || promotions > 1024)
+            throw std::invalid_argument("HY4_PROMOTE_VII: expected 0..1024");
+        if (!promotions) return;
+        if (layout.topology != Topology::A0 || layout.expert_profile.empty() ||
+            layout.cold_format != ColdFormat::w4)
+            throw std::invalid_argument("VII promotion requires an A0 W4 profile");
+        counters = std::make_unique<Arena>();
+        counters->device = 0;
+        counters->size = moe_layers*experts*sizeof(unsigned);
+        counters->allocate();
+        HY4_HIP(hipMemset(counters->ptr,0,counters->size));
+        auto local = [&](const std::string& name) {
+            const auto& slices = entries.at(name).slices;
+            if (slices.size() != 1 || slices[0].arena->device != 0)
+                throw std::logic_error("nonlocal router");
+            return slices[0].arena->ptr+slices[0].start;
+        };
+        std::lock_guard<std::mutex> lock(tap_mutex);
+        for (int i = 0; i < moe_layers; ++i) {
+            auto prefix = "model.layers."+std::to_string(i+1)+".mlp.gate.";
+            gate[i] = local(prefix+"weight");
+            taps[gate[i]] = {reinterpret_cast<const float*>(local(prefix+"e_score_correction_bias")),
+                             reinterpret_cast<unsigned*>(counters->ptr)+i*experts};
+        }
+    }
+
+    void map_embedding() {
+        const auto& e = entries.at(embedding);
+        const auto& s = e.slices.at(0);
+        if (e.slices.size() != 1 || s.arena->device != host || s.bytes != e.tensor.bytes)
+            throw std::logic_error("expected contiguous host embedding");
+        HY4_HIP(hipSetDevice(0));
+        // Register only after the loader has filled the host arena. Map
+        // whole pages, keeping any leading alignment slack out of the view.
+        const size_t start = s.start/page*page, offset = s.start-start;
+        void* ptr = s.arena->ptr+start;
+        HY4_HIP(hipHostRegister(ptr,align_up(offset+s.bytes,page),hipHostRegisterMapped));
+        registered = ptr;
+        void* alias = nullptr;
+        HY4_HIP(hipHostGetDevicePointer(&alias,ptr,0));
+        mapped_embedding = static_cast<const std::byte*>(alias)+offset;
+    }
+
+    // Approximate routing: use initial placement as a per-card prior on
+    // selection only. Keep it fixed across LFU exchanges: a cache hit must
+    // not reinforce its own score. Combine still uses the raw probabilities.
+    void prefer_resident() {
+        const char* arg = std::getenv("HY4_HOT_MARGIN");
+        if (!arg) return;
+        std::istringstream in(arg);
+        float local, peer;
+        char comma;
+        if (!(in >> local >> comma >> peer) || comma != ',' || !(in >> std::ws).eof() ||
+            !(local >= 0.f && local <= .15f && peer >= 0.f && peer <= .15f))
+            throw std::invalid_argument("HY4_HOT_MARGIN: expected GPU0,VII in 0..0.15");
+        if (!local && !peer) return;
+        if (layout.expert_profile.empty() || layout.topology != Topology::A0)
+            throw std::invalid_argument("HY4_HOT_MARGIN requires A0 and a named profile");
+        HY4_HIP(hipSetDevice(0));
+        for (int l = 0; l < moe_layers; ++l) {
+            auto key = "model.layers."+std::to_string(l+1)+".mlp.gate.e_score_correction_bias";
+            const auto& e = entries.at(key);
+            std::array<float,experts> bias;
+            if (e.tensor.dtype != DType::F32 || e.slices.size() != 1 ||
+                e.slices.front().bytes != sizeof(bias) || e.slices.front().arena->device != 0)
+                throw std::runtime_error("invalid A0 gate bias");
+            const auto& s = e.slices.front();
+            auto dst = s.arena->ptr+s.start;
+            HY4_HIP(hipMemcpy(bias.data(),dst,sizeof(bias),hipMemcpyDeviceToHost));
+            for (int id = 0; id < experts; ++id) {
+                int d = layout.owner[l][id];
+                if (d != host) bias[id] += d ? peer : local;
+            }
+            HY4_HIP(hipMemcpy(dst,bias.data(),sizeof(bias),hipMemcpyHostToDevice));
+        }
+        resident_bias = true;
+        std::fprintf(stderr,"hy4 approximate hot margin=%g,%g\n",local,peer);
+    }
 
     void index_panels(const Budget& budget) {
         profile_budget = budget;
@@ -838,6 +942,9 @@ struct Model::Impl {
         check_ram(plus(layout.host_arena,layout.staging),plus(budget.host_reserve,runtime));
         HY4_HIP(hipSetDevice(0));
         Pipeline(work,budget,layout,cores).run();
+        if (reclaim(budget)) map_embedding();
+        prefer_resident();
+        start_tracking();
         if (!mixed && !layout.expert_profile.empty()) index_panels(budget);
         check_ram(runtime,budget.host_reserve);
         for (int d : {0,1}) {
@@ -850,6 +957,15 @@ struct Model::Impl {
     ~Impl() {
         int previous;
         const bool saved = hipGetDevice(&previous) == hipSuccess;
+        if (counters) {
+            std::lock_guard<std::mutex> lock(tap_mutex);
+            for (auto ptr : gate) if (ptr) taps.erase(ptr);
+        }
+        counters.reset();
+        if (registered) {
+            (void)hipSetDevice(0);
+            (void)hipHostUnregister(registered);
+        }
         arenas.clear();
         if (saved) (void)hipSetDevice(previous);
     }
@@ -889,7 +1005,11 @@ MorphResult Model::morph(const std::string& name, const std::function<void()>& r
     // Profile swaps require a lossless W4 source for every promoted expert.
     if (live.cold_format != ColdFormat::w4)
         throw std::invalid_argument("mixedbit requires a static profile");
-    if (name == live.expert_profile) return {live.profile_epoch,{}};
+    bool refresh = name == live.expert_profile;
+    if (refresh && !m.promotions) return {live.profile_epoch,{}};
+    // Routing caches the bias once at construction, not at rebind.
+    if (m.resident_bias && !refresh)
+        throw std::invalid_argument("HY4_HOT_MARGIN cannot change the seed profile");
     auto b = m.profile_budget;
     b.expert_profile = name;
     // No reallocation and no second spend of the Q8 credit. Re-plan with
@@ -898,9 +1018,12 @@ MorphResult Model::morph(const std::string& name, const std::function<void()>& r
     b.base_slots = live.gpu_slots;
     check_ram(morph_workspace,b.host_reserve);
     if (live.host_charge > ram_limit(b)) throw std::runtime_error("profile RAM cap");
-    Placement desired;
-    plan_profile(desired,b,{live.gpu_slots[0]*expert_bytes,live.gpu_slots[1]*expert_bytes});
-    auto pairs = profile_delta(live,desired);
+    std::vector<Exchange> pairs;
+    if (!refresh) {
+        Placement desired;
+        plan_profile(desired,b,{live.gpu_slots[0]*expert_bytes,live.gpu_slots[1]*expert_bytes});
+        pairs = profile_delta(live,desired);
+    }
     DeviceGuard guard;
     auto drain = [] {
         for (int d : {0,1}) {
@@ -913,19 +1036,42 @@ MorphResult Model::morph(const std::string& name, const std::function<void()>& r
         m.poisoned = true;
         throw ProfileFatal();
     }
+    // A same-name refresh is an explicit idle boundary. Never read or
+    // reset counters while a scoring kernel may still be updating them.
+    if (m.promotions) {
+        HY4_HIP(hipSetDevice(0));
+        if (refresh) {
+            std::vector<unsigned> hits(moe_layers*experts);
+            HY4_HIP(hipMemcpy(hits.data(),m.counters->ptr,m.counters->size,hipMemcpyDeviceToHost));
+            auto seed = profile_order(b.profile_file,name);
+            pairs = promote_vii(live,hits,m.promotions,seed);
+            size_t covered = 0;
+            for (const auto& x : pairs) covered += hits[x.cold];
+            std::fprintf(stderr,"hy4 VII candidates=%zu prior_routes=%zu\n",pairs.size(),covered);
+        }
+        HY4_HIP(hipMemset(m.counters->ptr,0,m.counters->size));
+    }
     Pinned stage(2*expert_bytes);
     check_ram(0,b.host_reserve);
-    auto read = [](int d, void* dst, const void* src, size_t n) {
+    auto transfer = [&](int d, const Panel& gpu, std::byte* ptr, bool upload, auto host_work) {
         HY4_HIP(hipSetDevice(d));
-        HY4_HIP(hipMemcpy(dst,src,n,hipMemcpyDeviceToHost));
-    };
-    auto write = [](int d, void* dst, const void* src, size_t n) {
-        HY4_HIP(hipSetDevice(d));
-        HY4_HIP(hipMemcpy(dst,src,n,hipMemcpyHostToDevice));
+        // The target is idle. One ordered queue and one fence per direction,
+        // including on partial submission before scratch is reused for undo.
+        hipError_t status = hipSuccess;
+        for (size_t i = 0; i < gpu.size(); ++i) {
+            auto n = m.part_bytes[i];
+            status = upload ? hipMemcpyAsync(gpu[i],ptr,n,hipMemcpyHostToDevice,nullptr)
+                            : hipMemcpyAsync(ptr,gpu[i],n,hipMemcpyDeviceToHost,nullptr);
+            if (status != hipSuccess) break;
+            ptr += n;
+        }
+        if (status == hipSuccess) host_work();
+        HY4_HIP(hipStreamSynchronize(nullptr));
+        HY4_HIP(status);
     };
     try {
         return exchange_profile(live,m.panels,m.part_bytes,pairs,name,stage.data(),stage.size(),
-                                read,write,[&] { rebind(); drain(); });
+                                transfer,[&] { rebind(); drain(); });
     } catch (const ProfileFatal&) {
         m.poisoned = true;
         throw;
@@ -958,6 +1104,8 @@ View Model::view(const std::string& name, int id) const {
         throw std::invalid_argument("mixedbit expert has no raw W4 view");
     const size_t bytes = moe ? e.tensor.bytes/experts : e.tensor.bytes;
     if (impl_->poisoned) throw ProfileFatal();
+    if (impl_->mapped_embedding && name == embedding)
+        return {impl_->mapped_embedding,bytes,0};
     if (moe && !impl_->panels.empty()) {
         int l = e.tensor.expert_layer-1;
         auto ptr = impl_->panels.at(l*experts+id)[e.part];
