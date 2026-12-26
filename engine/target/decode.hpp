@@ -24,7 +24,7 @@ struct Round {
     runtime::Chain draft{}, pre_norm{}, greedy{};
     int beam = 1, budget = 1, leaf_slot = -1, sibling = -1;
     bool leaf_hit = false;
-    bool drafted = false, audited = false;
+    bool drafted = false, audited = false, bypassed = false;
     int suffix_order = 0, shared = 0, agreement = 0;
     int proposed_rows = 1, pruned_rows = 0;
     double screen_us = 0;
@@ -51,6 +51,7 @@ struct Options {
     std::function<bool(const int*,int)> progress;
     bool trace_appends = false;
     bool online_width = false;
+    bool bypass = false;
 };
 
 inline runtime::TargetPrefix prefix(const Capture& c, bool pre_norm = false) {
@@ -93,6 +94,32 @@ struct OnlinePrior {
             seen[b] = .9*seen[b]+1;
             if (!hit) break;
         }
+    }
+};
+
+// Per request, before paying for DFly. Estimate *extra* tokens delivered
+// per call (a draft narrowed to K1 also costs time). Two misses after
+// AL=2 reduce the EWMA to 0.25. Never learn misses from skipped calls.
+struct DraftGate {
+    double bonus = 1;
+    int remaining = 0, delay = 4;
+
+    void observe(const Round& r) {
+        if (!r.drafted) return;
+        bonus = .5*bonus + .5*(r.committed-1);
+        if (r.committed > 1) delay = 4;
+        if (bonus <= .25) {
+            remaining = delay;
+            delay = std::min(16,2*delay);
+        }
+    }
+
+    bool skip(const runtime::SuffixIndex& history, int anchor) {
+        if (!remaining || !runtime::SuffixIndex::text(anchor)) return false;
+        --remaining;
+        // The hybrid planner can verify a repeated suffix without DFly.
+        auto match = history.lookup(anchor);
+        return match.order < 6 || match.shared < 3;
     }
 };
 
@@ -181,6 +208,7 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         return !result.cancelled;
     };
     Forecast forecast;
+    DraftGate gate;
     auto started = Clock::now();
     // One producer for every physical row. A full bulk tip includes its own
     // post-norm capture and recall; never rewind a ring to replay that row.
@@ -243,9 +271,12 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
             }
             r.audited = true;
         } else if (draft && opt.adaptive && !opt.cascade) {
-            plan = opt.online_width
-                ? runtime::hybrid(history,r.anchor,cost,propose,cap,forecast.prior)
-                : runtime::hybrid(history,r.anchor,cost,propose,cap);
+            r.bypassed = opt.online_width && opt.bypass && cap > 1 && gate.skip(history,r.anchor);
+            if (!r.bypassed) {
+                plan = opt.online_width
+                    ? runtime::hybrid(history,r.anchor,cost,propose,cap,forecast.prior)
+                    : runtime::hybrid(history,r.anchor,cost,propose,cap);
+            }
         } else if (draft && cap > 1) {
             auto d = propose(r.anchor);
             for (int i = 0; i < cap-1; ++i) {
@@ -309,6 +340,7 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
             throw std::logic_error("broken speculative prefix");
         r.wall_us = us(begin);
         forecast.observe(r,opt.online_width);
+        if (opt.online_width && opt.bypass) gate.observe(r);
         if (!publish(r.committed)) break;
     }
     result.decode_us = us(started);

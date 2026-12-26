@@ -79,14 +79,17 @@ struct Layout {
         b.kv_credit = 0; // already counted independently on each card
     }
 
-    void reserve(Budget& b, bool server = false) const {
+    // The text-only worker rejects the image protocol. Charge Python,
+    // tokenizer and bounded HTTP buffers without the ViT and image pipe.
+    void reserve(Budget& b, bool server = false, bool text_only = false) const {
         if (capacity < 1 || capacity > 131072 || chunk < 0 || chunk > 1024)
             throw std::invalid_argument("invalid session geometry");
         b.host_limit = std::min(b.host_limit,host_ceiling);
         if (server) {
-            if (b.extra_host_bytes > host_ceiling-2*GiB)
+            const size_t http = text_only ? 512*MiB : 2*GiB;
+            if (b.extra_host_bytes > host_ceiling-http)
                 throw std::invalid_argument("server host budget");
-            b.extra_host_bytes += 2*GiB; // HTTP, CPU ViT and the FP32 pipe
+            b.extra_host_bytes += http;
         }
         if (b.topology == Topology::B25) return reserve_split(b);
         const size_t staging = chunk > runtime::block ?
@@ -98,7 +101,7 @@ struct Layout {
         // Keep the same 2 GiB live host floor as the worker. On A0 the
         // target and resident draft share GPU0; leave room for HIP's lazy
         // allocations in addition to the loader's planning overhead.
-        const bool text = !server && b.omit_vision;
+        const bool text = (!server || text_only) && b.omit_vision;
         const size_t required = (text ? 896 : 448)*MiB+bulk+cache(b.first_layer,b.end_layer);
         b.gpu_reserve[0] = text ? std::max(b.gpu_reserve[0],required) : required;
         b.gpu_reserve[1] = std::max(b.gpu_reserve[1],384*MiB+chunk*224*KiB);
@@ -109,6 +112,12 @@ struct Layout {
             // Available only to the marginal allocator; fixed maps cannot grow.
             Layout ref{capacity,chunk,KVFormat::bf16};
             b.kv_credit = ref.mla(b.first_layer,b.end_layer)-mla(b.first_layer,b.end_layer);
+            // Named profiles withhold credit in expert_room, explicit orders
+            // in plan_hot. The prefix/rank allocator otherwise spends it even
+            // with reinvest=0. Honor a larger caller reserve, never add twice.
+            if (b.partial_stripes && !b.reinvest && b.expert_profile.empty() &&
+                b.expert_order.empty() && b.expert_map.empty())
+                b.gpu_reserve[0] = std::max(b.gpu_reserve[0],required+b.kv_credit);
         }
     }
 };
@@ -121,8 +130,9 @@ inline const char* name(KVFormat f) {
 // ring credit for that metadata, without changing the resident slot budget.
 inline unsigned target_ring(const Budget& b) { return b.expert_profile.empty() ? 8 : 7; }
 
-inline KVFormat kv_format(int n) {
+inline KVFormat kv_format(int n, bool serving_defaults = false) {
     auto arg = std::getenv("HY4_KV");
+    if (!arg && serving_defaults) return KVFormat::q8_0_v1;
     if (!arg) return n <= 4096 ? KVFormat::fp32 : KVFormat::bf16;
     for (auto f : {KVFormat::fp32,KVFormat::bf16,KVFormat::q8_0_v1})
         if (std::string(arg) == name(f)) return f;

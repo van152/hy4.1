@@ -5,13 +5,16 @@ source "$root/control/launch.sh"
 case ${1:-} in
     -h|--help)
         cat <<'HELP'
-Usage: hy4-engine [--profile NAME] MODEL {decode|spec|check|check8|audit} N ID...
+Usage: hy4-engine [--profile NAME] MODEL {decode|spec|check|check8|check-width|check-bypass|audit} N ID...
        hy4-engine MODEL {speed|bench} BLOCKS
        hy4-engine MODEL parity EXISTING_TRACE_DIR
-       hy4-engine MODEL serve CAPACITY     (private worker; HTTP uses hy4-server)
+       hy4-engine MODEL {serve|serve-text} CAPACITY     (private worker; HTTP uses hy4-server)
 Optional leading --profile global|code|math|zh|en|chat|code_zh applies to all modes.
 Prebuilt oak smoke only: 9 safe cores, shared GPU lock, 30s including load.
 HY4_GREEDY=host|check|device   HY4_OVERLAP=0|1   HY4_TOPOLOGY=A0|B25
+HY4_KV=q8_0|bf16|fp32   HY4_REINVEST=1|0   HY4_CAPACITY=32768 (decode/check modes)
+check-bypass: same-load serial vs online DFly with/without causal draft bypass.
+Defaults like serve-text: Q8_0 KV, device greedy. Set HY4_CAPACITY for slot A/B.
 HELP
         exit 0 ;;
     --version) exec git -C "$root" rev-parse HEAD ;;
@@ -25,8 +28,8 @@ validate_profile
 case $2 in
     parity) [[ $# == 3 && -d $3 && -w $3 ]] || usage_error 'expected writable trace directory' ;;
     bench|speed) [[ $# == 3 ]] && number "$3" 8 || usage_error 'expected 1..8 blocks' ;;
-    serve) [[ $# == 3 ]] && number "$3" 131072 && (( $3 >= 2 )) || usage_error 'bad capacity' ;;
-    decode|spec|check|check8|audit)
+    serve|serve-text) [[ $# == 3 ]] && number "$3" 131072 && (( $3 >= 2 )) || usage_error 'bad capacity' ;;
+    decode|spec|check|check8|check-width|check-bypass|audit)
         (( $# >= 4 )) && number "$3" 131072 && (( $3 + $# - 3 <= 131072 )) ||
             usage_error 'expected positive count and unpadded token IDs'
         for id in "${@:4}"; do

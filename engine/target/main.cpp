@@ -162,7 +162,7 @@ void report(const Generation& g, const string& mode) {
     size_t cold = 0, copies = 0, waits = 0, screened = 0, pruned = 0, legs = 0;
     double screen_us = 0;
     double cpu = 0, sync = 0, aio = 0, draft = 0, verify = 0;
-    size_t heads = 0, drafts = 0, rows = 0;
+    size_t heads = 0, drafts = 0, rows = 0, bypasses = 0;
     for (const auto& r : g.rounds) {
         cold += r.stats.cold_jobs*g.panel_bytes;
         copies += r.stats.bytes;
@@ -177,11 +177,13 @@ void report(const Generation& g, const string& mode) {
         draft += r.draft_us;
         verify += r.verify_us;
         drafts += r.drafted;
+        bypasses += r.bypassed;
         heads += r.stats.head_bytes;
         rows += r.predictions.size();
         if (mode == "serial") continue;
         cout << R"({"pos":)" << r.position << R"(,"anchor":)" << r.anchor
              << R"(,"width":)" << r.predictions.size() << R"(,"commit":)" << r.committed
+             << R"(,"bypassed":)" << r.bypassed
              << R"(,"proposed_rows":)" << r.proposed_rows << R"(,"screen_us":)" << r.screen_us
              << R"(,"pruned_rows":)" << r.pruned_rows
              << R"(,"data_legs":)" << r.stats.data_legs << R"(,"copies":)" << r.stats.copies
@@ -240,6 +242,7 @@ void report(const Generation& g, const string& mode) {
          << R"(,"sync_us":)" << sync << R"(,"waits":)" << waits
          << R"(,"host_wait_us":)" << sync << R"(,"aio_wait_us":)" << aio
          << R"(,"draft_us":)" << draft << R"(,"draft_calls":)" << drafts
+         << R"(,"bypasses":)" << bypasses
          << R"(,"verify_us":)" << verify << R"(,"verify_rows":)" << rows
          << R"(,"head_bytes":)" << heads
          << R"(,"cold_bytes":)" << cold << R"(,"copy_bytes":)" << copies
@@ -266,10 +269,12 @@ int main(int argc, char** argv) try {
     using namespace hy4::target;
     cout << std::unitbuf << std::setprecision(12);
     const char* selected = profile_option(argc,argv);
-    if (argc < 4) throw std::invalid_argument("target [--profile NAME] MODEL parity DIR | bench BLOCKS | speed BLOCKS | serve CAP | {decode|spec|check|check8|check-width|check-beam|audit} N ID...");
+    if (argc < 4) throw std::invalid_argument("target [--profile NAME] MODEL parity DIR | bench BLOCKS | speed BLOCKS | {serve|serve-text} CAP | {decode|spec|check|check8|check-width|check-bypass|check-beam|audit} N ID...");
     string mode = argv[2];
-    bool worker = mode == "serve";
-    const bool compare = mode == "check-width" || mode == "check-beam";
+    const bool text_worker = mode == "serve-text";
+    const bool worker = text_worker || mode == "serve";
+    const bool serving_defaults = worker || mode == "check-bypass";
+    const bool compare = mode == "check-width" || mode == "check-beam" || mode == "check-bypass";
     bool speculative = worker || compare || mode == "spec" || mode == "check" || mode == "check8" || mode == "audit";
     Trace trace;
     int count = 1;
@@ -301,12 +306,21 @@ int main(int argc, char** argv) try {
             throw std::invalid_argument("invalid decode length");
     } else throw std::invalid_argument("bad target arguments");
     int cap = worker ? count : std::max(512,int(prompt.size())+count);
+    if (!worker && (speculative || mode == "decode")) {
+        // Size a short decode at deployment capacity for paired slot A/B.
+        if (auto arg = std::getenv("HY4_CAPACITY")) {
+            cap = number(arg);
+            if (cap < int(prompt.size())+count || cap > 131072)
+                throw std::invalid_argument("HY4_CAPACITY must cover prompt + output and be <=131072");
+        }
+    }
     auto topo = topology(std::getenv("HY4_TOPOLOGY"));
     bool screening = cascade(std::getenv("HY4_VRAM_CASCADE")) && speculative && mode != "audit";
     Budget budget;
     expert_policy(budget,selected);
     const bool mixed = budget.cold_format == ColdFormat::mixedbit;
     Config cfg;
+    if (serving_defaults) cfg.greedy = GreedyMode::device;
     if (mixed || topo == Topology::B25) cfg.policy = prefill::Policy::cpu;
     if (auto arg = std::getenv("HY4_GREEDY")) {
         string mode(arg);
@@ -320,7 +334,7 @@ int main(int argc, char** argv) try {
         else if (string(arg) == "1") cfg.overlap = true;
         else throw std::invalid_argument("HY4_OVERLAP: 0 | 1");
     }
-    cfg.format = kv_format(cap);
+    cfg.format = kv_format(cap,serving_defaults);
     cfg.chunk = cap > 4096 ? 128 : 0;
     if (auto arg = std::getenv("HY4_CHUNK")) cfg.chunk = number(arg);
     if (auto arg = std::getenv("HY4_COLD")) {
@@ -333,11 +347,24 @@ int main(int argc, char** argv) try {
         else if (policy == "stream") cfg.policy = prefill::Policy::stream;
         else if (policy != "split") throw std::invalid_argument("HY4_COLD: cpu | split | stream");
     }
-    bool online = false;
+    bool online = serving_defaults;
     if (const char* arg = std::getenv("HY4_VEFF")) {
         if (string(arg) == "online") online = true;
-        else if (string(arg) != "legacy") throw std::invalid_argument("HY4_VEFF: online | legacy");
+        else if (string(arg) == "legacy") online = false;
+        else throw std::invalid_argument("HY4_VEFF: online | legacy");
     }
+    if (mode == "check-bypass" && !online)
+        throw std::invalid_argument("check-bypass requires online width");
+    // off is a worker-only K1 control; keep identical DFly residency.
+    bool serial = false, bypass = true, check_worker = false;
+    if (const char* arg = std::getenv("HY4_DRAFT")) {
+        if (string(arg) == "off" && worker) serial = true;
+        else if (string(arg) == "check" && text_worker) check_worker = true;
+        else if (string(arg) == "always") bypass = false;
+        else if (string(arg) != "auto")
+            throw std::invalid_argument("HY4_DRAFT: auto | always | off (worker) | check (serve-text)");
+    }
+    if (worker && (screening || serial)) online = false;
     const char* size = std::getenv("HY4_LC_BEAM");
     const char* swap = std::getenv("HY4_LC_LEAF_SWAP");
     int beam = size ? number(size) : 1;
@@ -371,9 +398,12 @@ int main(int argc, char** argv) try {
                 if (!(file >> rank)) throw std::runtime_error("missing expert ranks");
         if (!(file >> std::ws).eof()) throw std::runtime_error("extra expert ranks");
     }
-    budget.ring_slots = !worker && topo == Topology::A0 ? 32 : target_ring(budget);
+    // Match the A0 CLI's load concurrency for short text. Keep the
+    // smaller ring when charging bulk prefill or the vision server.
+    const bool fast_load = !worker || (text_worker && !cfg.chunk && cap <= 4096);
+    budget.ring_slots = fast_load && topo == Topology::A0 ? 32 : target_ring(budget);
     Layout layout{cap,cfg.chunk,cfg.format};
-    layout.reserve(budget,worker);
+    layout.reserve(budget,worker,text_worker);
     Model model(catalog,budget);
     auto& p = model.placement();
     cout << R"({"load_s":)" << elapsed(start)/1e6 << R"(,"ranked":)" << !budget.expert_rank.empty();
@@ -401,10 +431,15 @@ int main(int argc, char** argv) try {
          << R"(,"load_jobs":)" << p.load.jobs << R"(,"load_spans":)" << p.load.spans
          << R"(,"cores":)" << cores.count << R"(,"lc_beam":)" << beam
          << R"(,"leaf_swap":)" << leaf << R"(,"capacity":)" << cap << R"(,"chunk":)" << cfg.chunk
-         << R"(,"full_prefill":true,"vision":)" << (worker ? "true" : "false")
+         << R"(,"full_prefill":true,"vision":)" << (worker && !text_worker ? "true" : "false")
          << R"(,"veff":")" << (online ? "online" : "legacy") << '"'
          << R"(,"resident_draft":)" << (budget.omit_draft ? "false" : "true")
-         << R"(,"kv":")" << name(cfg.format)
+         << R"(,"reinvest":)" << budget.reinvest;
+    if (worker)
+        cout << R"(,"fusion":"post","draft_policy":")"
+             << (serial ? "off" : online && bypass ? "auto" : "always") << '"'
+             << R"(,"check_serial":)" << check_worker;
+    cout << R"(,"kv":")" << name(cfg.format)
          << R"(","mla_bytes":)" << layout.mla() << R"(,"kv_credit":)" << budget.kv_credit << "}\n";
     Target target(catalog,model,cap,{},{},cfg);
     if (const char* graphs = std::getenv("HY4_GRAPH")) target.enable_graphs(string(graphs) == "1");
@@ -419,12 +454,35 @@ int main(int argc, char** argv) try {
         draft.emplace(w,hy4::runtime::Activations::dynamic_fp8,beam);
         ready(budget,p);
         if (worker) {
+            hy4::server::Reference reference;
+            if (check_worker)
+                reference = [&](const vector<int>& ids, int n) { return generate(target,ids,n).tokens; };
+            const auto log = std::getenv("HY4_SERVER_STATS");
+            const bool stats = log && string(log) == "1";
             hy4::server::serve(target,cap,[&](const vector<int>& ids, int n, Options opt) {
                 opt.online_width = online;
+                opt.bypass = bypass;
                 opt.cascade = screening;
                 opt.leaf_swap = leaf;
-                return generate(target,ids,n,&*draft,opt);
-            },std::cin,cout,[&](const string& name) { return target.morph(model,name); });
+                auto result = generate(target,ids,n,serial ? nullptr : &*draft,opt);
+                if (stats && !result.cancelled) {
+                    size_t calls = 0, skipped = 0, rows = 0;
+                    for (const auto& r : result.rounds) {
+                        calls += r.drafted;
+                        skipped += r.bypassed;
+                        rows += r.predictions.size();
+                    }
+                    // Includes pipe ACK time. Never print tokens or send
+                    // diagnostics down the lock-step stdout protocol.
+                    std::cerr << R"(hy4 turn: {"decoded":)" << result.tokens.size()-1
+                              << R"(,"serial_checked":)" << (check_worker ? result.tokens.size() : 0)
+                              << R"(,"rounds":)" << result.rounds.size() << R"(,"verify_rows":)" << rows
+                              << R"(,"draft_calls":)" << calls << R"(,"bypasses":)" << skipped
+                              << R"(,"decode_us":)" << result.decode_us << "}\n";
+                }
+                return result;
+            },std::cin,cout,[&](const string& name) { return target.morph(model,name); },
+               !text_worker,reference);
             return 0;
         }
         Options opt;
@@ -433,6 +491,7 @@ int main(int argc, char** argv) try {
         opt.trace_appends = true;
         opt.adaptive = mode != "check8";
         opt.online_width = online && opt.adaptive && !screening && mode != "audit";
+        opt.bypass = bypass;
         opt.audit = mode == "audit";
         if (const char* input = std::getenv("HY4_PRE_NORM")) opt.pre_norm = string(input) == "1";
         if (opt.audit) {
@@ -452,6 +511,7 @@ int main(int argc, char** argv) try {
             if (mode != "spec") target.rewind(0);
             if (compare)
                 cout << R"({"trial":true,"lc_beam":)" << beam << R"(,"leaf_swap":)" << opt.leaf_swap
+                     << R"(,"bypass":)" << (opt.bypass && opt.online_width)
                      << R"(,"veff":")" << (opt.online_width ? "online" : "legacy") << "\"}\n";
             auto result = generate(target,prompt,count,&*draft,opt);
             report(result,screening ? "cascade" : mode == "check8" ? "full" : "adaptive");
@@ -463,6 +523,9 @@ int main(int argc, char** argv) try {
         trial();
         if (mode == "check-width") {
             opt.online_width = !opt.online_width;
+            trial();
+        } else if (mode == "check-bypass") {
+            opt.bypass = !opt.bypass;
             trial();
         } else if (mode == "check-beam") {
             for (int size : {2,4}) {

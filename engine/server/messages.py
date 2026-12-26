@@ -83,7 +83,7 @@ def history(raw):
             yield dict(role=role, content=parts)
 
 
-def parse_messages(data, model):
+def parse_messages(data, model, *, vision=True):
     fields(data, "model system messages tools tool_choice max_tokens stop_sequences "
                  "temperature stream thinking")
     messages = []
@@ -113,7 +113,7 @@ def parse_messages(data, model):
     chat = parse(dict(model=data.get("model"), messages=messages, max_tokens=limit,
                       tools=functions, tool_choice=choice.get("type"), stop=stops,
                       temperature=data.get("temperature", 0), stream=data.get("stream", False),
-                      reasoning_effort="high" if budget else "no_think"), model)
+                      reasoning_effort="high" if budget else "no_think"), model, vision=vision)
     chat.thinking_budget = budget
     return chat
 

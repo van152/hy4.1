@@ -8,11 +8,14 @@
 
 namespace hy4::server {
 
+using Reference = std::function<std::vector<int>(const std::vector<int>&,int)>;
+
 // Private lock-step protocol over pipes. Each response is at most one
 // completed prefill/verify block ahead. No model or socket reader thread.
 template<class Backend, class Generate>
 void serve(Backend& target, int capacity, Generate generate, std::istream& in, std::ostream& out,
-           std::function<MorphResult(const std::string&)> morph = {}) {
+           std::function<MorphResult(const std::string&)> morph = {}, bool vision = true,
+           Reference reference = {}) {
     std::vector<int> tip;
     uint64_t epoch = 0;
     std::string line;
@@ -50,6 +53,7 @@ void serve(Backend& target, int capacity, Generate generate, std::istream& in, s
         target::Image image;
         bool visual = line.rfind("image ",0) == 0;
         if (visual) {
+            if (!vision || reference) throw std::invalid_argument("text-only worker");
             req.ignore(6);
             req >> image.start >> image.height >> image.width >> count;
         } else req >> count >> reuse;
@@ -67,7 +71,7 @@ void serve(Backend& target, int capacity, Generate generate, std::istream& in, s
         // Recompute the last prompt row even
         // on an exact hit: logits and selections live only for one append.
         size_t keep = 0;
-        if (reuse)
+        if (reuse && !reference)
             while (keep < tip.size() && keep+1 < prompt.size() && tip[keep] == prompt[keep])
                 ++keep;
         if (!target.reusable(int(keep))) keep = 0; // older SWA rows have been evicted
@@ -75,8 +79,22 @@ void serve(Backend& target, int capacity, Generate generate, std::istream& in, s
         tip.clear();
         if (visual) target.set_image(std::move(image));
         out << "begin " << keep << std::endl;
+        // Diagnostic only: same weights, KV format and owners. Never feed
+        // the serial labels to the draft, the verifier or the width policy.
+        std::vector<int> expected;
+        size_t published = 0;
+        if (reference) {
+            expected = reference(prompt,count);
+            target.rewind(0);
+        }
         target::Options options;
         options.progress = [&](const int* ids, int n) {
+            if (reference && n) {
+                if (published+n > expected.size() ||
+                    !std::equal(ids,ids+n,expected.begin()+published))
+                    throw std::runtime_error("worker speculative greedy mismatch");
+                published += n;
+            }
             out << "block";
             for (int i = 0; i < n; ++i) out << ' ' << ids[i];
             out << std::endl;
@@ -85,6 +103,8 @@ void serve(Backend& target, int capacity, Generate generate, std::istream& in, s
             return true;
         };
         auto result = generate(prompt,count,options);
+        if (reference && !result.cancelled && published != expected.size())
+            throw std::runtime_error("worker speculative length mismatch");
         if (visual) target.rewind(0);
         else if (!result.cancelled) {
             tip = std::move(prompt);
