@@ -304,8 +304,14 @@ class Native(unittest.TestCase):
                 self.assertEqual(info["layers"], 27)
                 ref.update((key, torch.from_numpy(data[key])) for key in data.files if key != "metadata")
         else:
+            if h*w > 1024*16**2:
+                self.fail("prepare large CPU fixture before taking GPU lock")
             Tower(read).encode(pixels, trace=ref)
-        features = self.encoder.encode(pixels, trace=got)
+        trace = got if h*w <= 1024*16**2 else None
+        start = perf_counter()
+        features = self.encoder.encode(pixels, trace=trace)
+        encode_ms = (perf_counter()-start)*1000
+        got["image_features"] = features
         self.assertEqual((len(counts), sum(counts.values())), (441, 933258720))
         self.assertEqual(ref.keys(), got.keys())
         plan = Plan(h, w)
@@ -319,7 +325,7 @@ class Native(unittest.TestCase):
             rel = diff.norm(dim=-1) / expected.double().norm(dim=-1).clamp_min(1e-12)
             stats[key] = [diff.abs().max().item(), rel.max().item()]
         print(json.dumps(dict(size=[h, w], backend=type(self.encoder).__name__,
-                              precision=self.encoder.precision, errors=stats,
+                              precision=self.encoder.precision, errors=stats, encode_ms=encode_ms,
                               sha256=hashlib.sha256(features.numpy()).hexdigest())), flush=True)
         for key, (maximum, relative) in stats.items():
             if ((isinstance(self.encoder, Replay) and self.encoder.precision == "fp32")
@@ -334,3 +340,10 @@ class Native(unittest.TestCase):
 
     def test_rect(self):
         self.compare(256, 288)
+
+    @unittest.skipUnless("HY4_VIT_DEVICE" in os.environ and "HY4_VIT_SIZE" in os.environ,
+                         "prepare a matching large CPU reference outside the GPU lease")
+    def test_large(self):
+        size = int(os.environ["HY4_VIT_SIZE"])
+        self.assertIn(size, (1024, 2048))
+        self.compare(size, size)

@@ -20,7 +20,7 @@ def main():
     p.add_argument("--out", type=Path, required=True)
     source = p.add_mutually_exclusive_group(required=True)
     source.add_argument("--image", type=Path)
-    source.add_argument("--fixture", nargs="?", const="64x96", choices=("64x96", "256x288"))
+    source.add_argument("--fixture", nargs="?", const="64x96", choices=("64x96", "256x288", "1024x1024", "2048x2048"))
     p.add_argument("--hip-device", type=int, choices=(0, 1), help="use make -C engine/vision HIP library")
     p.add_argument("--precision", choices=PRECISIONS, default="fp32",
                    help="gfx1201: fp16x2 compensated WMMA, bf16/fp16 approximate; gfx906: fp16 DOT2, else FP32")
@@ -45,7 +45,10 @@ def main():
         tower = Tower(reader(args.model))
     else:
         tower = HipTower(reader(args.model), args.hip_device, precision=args.precision)
-    x = tower.encode(pixels, trace=trace if args.fixture else None)
+    # Large fixtures retain final features only, not multi-stage activations.
+    stages = args.fixture and pixels.shape[0] * pixels.shape[1] <= 1024 * 16**2
+    start = perf_counter()
+    x = tower.encode(pixels, trace=trace if stages else None)
     done = perf_counter()
     trace["image_features"] = x
     arrays = {k: v.contiguous().numpy() for k, v in trace.items()}
@@ -60,6 +63,7 @@ def main():
         "sha256": hashlib.sha256(arrays["image_features"]).hexdigest(),
         "preprocess_s": ready - begin,
         "tower_s": done - ready,
+        "encode_ms": (done - start) * 1000,
     }
     np.savez(args.out, metadata=json.dumps(metadata), **arrays)
     print(json.dumps(metadata))
