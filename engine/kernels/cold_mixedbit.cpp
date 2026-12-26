@@ -19,77 +19,36 @@ inline float bf16(unsigned s) {
     return f;
 }
 
-struct Packets { __m128i v[4]; };
-inline __m128i load16(const uint8_t* p) {
-    __m128i v;
-    std::memcpy(&v, p, 16);
-    return v;
-}
-template<int B> inline Packets packets(const uint8_t* p) {
-    auto a = load16(p), b = load16(p+16);
-    if constexpr (B == 2) {
-        return {{_mm_cvtepu16_epi32(a), _mm_cvtepu16_epi32(_mm_srli_si128(a, 8)),
-                 _mm_cvtepu16_epi32(b), _mm_cvtepu16_epi32(_mm_srli_si128(b, 8))}};
-    } else if constexpr (B == 3) {
-        // Four triples per lane; never load a fourth vector at the page edge.
-        auto c = load16(p+32);
-        auto mask = _mm_setr_epi8(0,1,2,-128, 3,4,5,-128, 6,7,8,-128, 9,10,11,-128);
-        return {{_mm_shuffle_epi8(a, mask),
-                 _mm_shuffle_epi8(_mm_alignr_epi8(b,a,12), mask),
-                 _mm_shuffle_epi8(_mm_alignr_epi8(c,b,8), mask),
-                 _mm_shuffle_epi8(_mm_srli_si128(c,4), mask)}};
-    } else {
-        return {{a,b,load16(p+32),load16(p+48)}};
-    }
+inline __m256i broadcast(const uint8_t* p) {
+    int word;
+    std::memcpy(&word,p,4);
+    return _mm256_set1_epi32(word);
 }
 
 template<int B, int S = 0>
-inline __m256 unpack(__m256i v, __m256 bias) {
+inline __m256 unpack(__m256i v, __m256i bias) {
     auto sh = _mm256_setr_epi32(S,S+B,S+2*B,S+3*B,S+4*B,S+5*B,S+6*B,S+7*B);
     v = _mm256_and_si256(_mm256_srlv_epi32(v,sh),_mm256_set1_epi32((1<<B)-1));
-    return _mm256_sub_ps(_mm256_castsi256_ps(
-        _mm256_or_si256(v,_mm256_set1_epi32(0x4b000000))),bias);
-}
-template<int B, int J>
-inline __m256 unpack(__m128i packet, __m256 bias) {
-    return unpack<B>(_mm256_broadcastd_epi32(_mm_srli_si128(packet,4*J)),bias);
+    return _mm256_cvtepi32_ps(_mm256_sub_epi32(v,bias));
 }
 
-// One broadcast feeds both live rows. W2 repeats the low 16 bits; no
-// shift selects a bit from the high copy. W3's last triple is in bits
-// 8..31 of the last in-bounds dword, even at the end of a mapped page.
-template<int B, bool Tail = false>
-inline __m256 direct(const uint8_t* p, __m256 bias) {
-    __m256i v;
-    if constexpr (B == 2) {
-        short word;
-        std::memcpy(&word,p,2);
-        v = _mm256_set1_epi16(word);
-    } else {
-        int word;
-        std::memcpy(&word,p-int(Tail),4);
-        v = _mm256_set1_epi32(word);
-    }
-    return unpack<B,Tail ? 8 : 0>(v,bias);
-}
-
-template<int B, bool Low = true, typename Fn>
+template<int B, typename Fn>
 inline void decode(const uint8_t* p, int z, Fn fn) {
-    auto bias = _mm256_set1_ps(8388608.f + z);
-    if constexpr (Low) {
-        constexpr int count = B == 3 ? 15 : 16;
+    auto bias = _mm256_set1_epi32(z);
+    if constexpr (B == 2) {
+        // One in-bounds dword load feeds two consecutive eight-lane FMAs.
+        #pragma GCC unroll 8
+        for (int i = 0; i < 8; ++i) {
+            auto v = broadcast(p+4*i);
+            fn(16*i,unpack<2>(v,bias));
+            fn(16*i+8,unpack<2,16>(v,bias));
+        }
+    } else {
         #pragma GCC unroll 16
-        for (int i = 0; i < count; ++i)
-            fn(8*i,direct<B>(p+B*i,bias));
-        if constexpr (B == 3) fn(120,direct<3,true>(p+45,bias));
-        return;
-    }
-    auto words = packets<B>(p);
-    for (int i = 0; i < 4; ++i) {
-        fn(32*i,    unpack<B,0>(words.v[i],bias));
-        fn(32*i+8,  unpack<B,1>(words.v[i],bias));
-        fn(32*i+16, unpack<B,2>(words.v[i],bias));
-        fn(32*i+24, unpack<B,3>(words.v[i],bias));
+        for (int i = 0; i < (B == 3 ? 15 : 16); ++i)
+            fn(8*i,unpack<B>(broadcast(p+B*i),bias));
+        // W3's last triple occupies the high 24 bits of the final dword.
+        if constexpr (B == 3) fn(120,unpack<3,8>(broadcast(p+44),bias));
     }
 }
 
@@ -105,7 +64,7 @@ inline void dot(const Bank& bank, int row, const float* const* x, float* y) {
     for (int g = 0; g < groups; ++g) {
         const int k = row*groups + g;
         __m256 group[M]{};
-        decode<B,(M <= 2)>(bank.codes+k*16*B, B == 4 ? 8 : bank.zeros[k], [&](int i, __m256 w) {
+        decode<B>(bank.codes+k*16*B, B == 4 ? 8 : bank.zeros[k], [&](int i, __m256 w) {
             for (int t = 0; t < M; ++t)
                 group[t] = _mm256_fmadd_ps(w,_mm256_loadu_ps(x[t]+128*g+i),group[t]);
         });
@@ -116,33 +75,27 @@ inline void dot(const Bank& bank, int row, const float* const* x, float* y) {
     for (int t = 0; t < M; ++t) y[t] = horizontal(acc[t]);
 }
 
-// Split wide M to keep group and row accumulators resident on 16-YMM Zen 2.
 template<int B, int M, bool Down>
-void stripe(const Bank& b, int lo, int hi, const Job& job, MoE p, int base = 0) {
-    if constexpr (M > 4) {
-        stripe<B,4,Down>(b,lo,hi,job,p);
-        stripe<B,M-4,Down>(b,lo,hi,job,p,4);
-    } else {
-        const float* x[M];
-        float* dst[M];
-        for (int t = 0; t < M; ++t) {
-            int r = job.route[base+t];
-            x[t] = Down ? p.mid+r*dim : p.x+(r/routes)*dim;
-            dst[t] = (Down ? p.part : p.mid) + r*dim;
-        }
-        for (int i = lo; i < hi; ++i) {
-            int row = u16(b.ids+2*i);
-            float g[M], u[M];
-            if constexpr (Down) {
-                dot<B,M>(b,i,x,g);
-                for (int t = 0; t < M; ++t) dst[t][row] = g[t];
-            } else {
-                dot<B,M>(b,2*i,x,g);
-                dot<B,M>(b,2*i+1,x,u);
-                for (int t = 0; t < M; ++t) {
-                    float gate = std::min(10.f,g[t]);
-                    dst[t][row] = gate / (1.f+std::exp(-gate)) * std::clamp(u[t],-10.f,10.f);
-                }
+void stripe(const Bank& b, int lo, int hi, const Job& job, MoE p) {
+    const float* x[M];
+    float* dst[M];
+    for (int t = 0; t < M; ++t) {
+        int r = job.route[t];
+        x[t] = Down ? p.mid+r*dim : p.x+(r/routes)*dim;
+        dst[t] = (Down ? p.part : p.mid) + r*dim;
+    }
+    for (int i = lo; i < hi; ++i) {
+        int row = u16(b.ids+2*i);
+        float g[M], u[M];
+        if constexpr (Down) {
+            dot<B,M>(b,i,x,g);
+            for (int t = 0; t < M; ++t) dst[t][row] = g[t];
+        } else {
+            dot<B,M>(b,2*i,x,g);
+            dot<B,M>(b,2*i+1,x,u);
+            for (int t = 0; t < M; ++t) {
+                float gate = std::min(10.f,g[t]);
+                dst[t][row] = gate / (1.f+std::exp(-gate)) * std::clamp(u[t],-10.f,10.f);
             }
         }
     }
@@ -150,18 +103,18 @@ void stripe(const Bank& b, int lo, int hi, const Job& job, MoE p, int base = 0) 
 
 template<int B, bool Down>
 void dispatch(const Bank& b, int lo, int hi, const Job& job, MoE p) {
-    using Kernel = void(*)(const Bank&,int,int,const Job&,MoE,int);
+    using Kernel = void(*)(const Bank&,int,int,const Job&,MoE);
     static constexpr Kernel kernels[] = {
         stripe<B,1,Down>, stripe<B,2,Down>, stripe<B,3,Down>, stripe<B,4,Down>,
         stripe<B,5,Down>, stripe<B,6,Down>, stripe<B,7,Down>, stripe<B,8,Down>
     };
-    kernels[job.count-1](b,lo,hi,job,p,0);
+    kernels[job.count-1](b,lo,hi,job,p);
 }
 
 template<bool Down>
 void project(const std::vector<Job>& jobs, const View* views, MoE p) {
     constexpr int tile = 64;
-    #pragma omp for schedule(static, 4)
+    #pragma omp for schedule(static, 2)
     for (int n = 0; n < int(jobs.size())*(dim/tile); ++n) {
         const auto& j = jobs[n/(dim/tile)];
         const auto* b = views[j.expert].banks + (Down ? 3 : 0);
@@ -305,11 +258,19 @@ void Layer::run(int batch, const int* ids, MoE p) const {
     moe(plan,views_.data(),p);
 }
 
-static void run(const std::vector<Job>& jobs, int batch, bool partial, const View* views, MoE p) {
-    if (partial) {
-        std::fill_n(p.part,batch*routes*dim,0.f);
-        if (p.rounded) std::fill_n(p.mid,batch*routes*dim,0.f);
-    }
+static void run(const std::vector<Job>& jobs, int batch, const View* views, MoE p) {
+    // Jobs are grouped by expert, but combine in rank order. As in cpu_moe,
+    // never touch peer scratch (up to 768 KiB per buffer at decode width 8).
+    static_assert(routes == 16);
+    uint16_t small[max_batch]{};
+    std::vector<uint16_t> bulk;
+    if (batch > max_batch) bulk.resize(batch);
+    auto* active = batch > max_batch ? bulk.data() : small;
+    for (const auto& job : jobs)
+        for (int i = 0; i < job.count; ++i) {
+            int r = job.route[i];
+            active[r/routes] |= 1u << (r%routes);
+        }
     const float* input = p.x;
     if (p.rounded) p.x = p.rounded;
     #pragma omp parallel
@@ -317,31 +278,34 @@ static void run(const std::vector<Job>& jobs, int batch, bool partial, const Vie
         if (p.rounded) {
             #pragma omp for
             for (int i = 0; i < batch; ++i)
-                round_token(input+i*dim,p.rounded+i*dim);
+                if (active[i]) round_token(input+i*dim,p.rounded+i*dim);
         }
         project<false>(jobs,views,p);
         if (p.rounded) {
             #pragma omp for
             for (int i = 0; i < batch*routes; ++i)
-                round_token(p.mid+i*dim,p.mid+i*dim);
+                if (active[i/routes] & (1u << (i%routes)))
+                    round_token(p.mid+i*dim,p.mid+i*dim);
         }
         project<true>(jobs,views,p);
         #pragma omp for collapse(2)
         for (int t = 0; t < batch; ++t)
             for (int d = 0; d < dim; d += 64) {
                 float acc[64]{};
-                for (int r = t*routes; r < (t+1)*routes; ++r)
+                for (unsigned bits = active[t]; bits; bits &= bits-1) {
+                    int r = t*routes + __builtin_ctz(bits);
                     for (int i = 0; i < 64; ++i)
                         acc[i] += p.gains[r]*p.part[r*dim+d+i];
+                }
                 std::copy_n(acc,64,p.out+t*dim+d);
             }
     }
 }
 void moe(const Plan& plan, const View* views, MoE p) {
-    run(plan.jobs,plan.batch,plan.partial,views,p);
+    run(plan.jobs,plan.batch,views,p);
 }
 
 void grouped(const std::vector<Job>& jobs, int batch, const View* views, MoE p) {
-    run(jobs,batch,true,views,p);
+    run(jobs,batch,views,p);
 }
 } // namespace hy4::cold

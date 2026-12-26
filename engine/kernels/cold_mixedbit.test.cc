@@ -178,7 +178,12 @@ void parity(const Expert& raw, c::View mixed, c::View identity) {
                        y.out.data(),rounded ? y.rounded.data() : nullptr};
         };
         Scratch ref(m), y(m);
+        auto poison = [](Scratch& s) {
+            std::fill(s.part.begin(),s.part.end(),123.f);
+            std::fill(s.mid.begin(),s.mid.end(),-45.f);
+        };
         for (bool qdq : {false,true}) {
+            poison(ref);
             auto input = x;
             if (qdq) for (int t = 0; t < m; ++t) round_row(input.data()+t*dim);
             reference(mixed,false,m,input.data(),ref.mid.data());
@@ -187,10 +192,11 @@ void parity(const Expert& raw, c::View mixed, c::View identity) {
             for (int t = 0; t < m; ++t)
                 for (int i = 0; i < dim; ++i)
                     ref.out[t*dim+i] = 0.f+gains[t*routes]*ref.part[t*routes*dim+i];
-            std::fill(y.part.begin(),y.part.end(),123.f);
+            poison(y);
             c::moe(plan,&mixed,args(y,qdq));
             ref.compare(y);
             Scratch w(m);
+            poison(w);
             cpu_moe(plan,args(w,qdq));
             c::moe(plan,&identity,args(y,qdq));
             w.compare(y);
