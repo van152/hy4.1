@@ -6,7 +6,7 @@ constexpr int hidden = 3072;
 constexpr int chunks = 32;
 
 // Split 12288-wide projections to expose enough parallelism for a single token.
-// The ninth row computes the sum of squares of all four streams together.
+// The last row computes the sum of squares (row 4 for the head, else 8).
 __global__ void partial(HC p) {
     int token = blockIdx.y, row = blockIdx.x / chunks, part = blockIdx.x % chunks;
     auto x = p.x+token*4*hidden;
@@ -24,13 +24,14 @@ __global__ void partial(HC p) {
 __global__ void mix(HC p) {
     __shared__ float coeff[9];
     int t = threadIdx.x, b = blockIdx.x, row = t/32;
-    if (t < 9*32) {
+    int rows = p.post ? 8 : 4;
+    if (t < (rows+1)*32) {
         float s = sum<32>(p.scratch[b*9*chunks+t]);
         if (!(t%32)) coeff[row] = s;
     }
     __syncthreads();
-    if (t < (p.post ? 8 : 4)) {
-        float z = coeff[t]*rsqrtf(coeff[8]/(4*hidden)+1.e-5f);
+    if (t < rows) {
+        float z = coeff[t]*rsqrtf(coeff[rows]/(4*hidden)+1.e-5f);
         float v = sigmoid(fmaf(z,p.scale[t/4],p.base[t]));
         if (t < 4) coeff[t] = v+1.e-6f;
         else p.post[b*4+t-4] = 2.f*v+1.e-6f;
@@ -56,7 +57,7 @@ __global__ void residual(HC p, const float* branch, float* y) {
 } // namespace
 
 void hc_pre(HC p, int batch, hipStream_t stream) {
-    partial<<<dim3(9*chunks,batch),32,0,stream>>>(p);
+    partial<<<dim3((p.post ? 9 : 5)*chunks,batch),32,0,stream>>>(p);
     mix<<<batch,384,0,stream>>>(p);
 }
 
