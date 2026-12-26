@@ -12,7 +12,7 @@ OBJECTS := build/main.o
 all: build/prefill
 
 deps:
-	$(MAKE) -C ../target build/libtarget.a deps
+	$(MAKE) -C ../target build/safe build/libtarget.a deps
 
 build:
 	mkdir -p $@

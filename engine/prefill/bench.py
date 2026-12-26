@@ -1,4 +1,8 @@
-"""Run in the L9 worktree with L0's .small Python. GPU calls always go via run.sh.
+"""Run with NumPy and Hugging Face tokenizers. GPU calls always go via run.sh.
+Use --segment to fit each load + computation inside the 60 s GPU lease.
+HY4_PREFILL_OVERLAP=1 tests shared FFN overlap; the default is original order.
+
+HY4_KV=q8_0 HY4_CHUNK=512 HY4_COLD=split python bench.py needle --length 32768 --segment 2
 
 python bench.py trace  # offline; compile check.cpp first with make check
 python bench.py parity --exact  # require bitwise equality, not just L4 tolerances
@@ -9,6 +13,7 @@ python bench.py needle --length 4096 --batch 511 --segment 4 --audit --word blue
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import random
 import subprocess
@@ -105,10 +110,24 @@ def compare(work, fixture, exact=False):
 def launch(args, work, mode, batch, lo, hi):
     command = ["bash", "run.sh", str(args.model.resolve()), mode, str(work), str(batch),
                str(lo), str(hi), args.policy, str(int(args.audit))]
-    p = subprocess.run(command, cwd=HERE, stdout=subprocess.PIPE, text=True)
-    print(p.stdout, end="", flush=True)
-    p.check_returncode()
-    data = [json.loads(s) for s in p.stdout.splitlines() if s.startswith("{")]
+    # A busy admission gate (75) has not entered the model. Never repeat a
+    # failed or timed-out model run, or advance an incomplete checkpoint.
+    for attempt in range(31):
+        data = []
+        with subprocess.Popen(command, cwd=HERE, stdout=subprocess.PIPE, text=True) as p:
+            for line in p.stdout:
+                stamp = time.perf_counter()
+                print(line, end="", flush=True)
+                if line.startswith("{"):
+                    row = json.loads(line)
+                    if row.get("first_token", -1) >= 0:
+                        row["token_at"] = stamp
+                    data.append(row)
+        if p.returncode == 0:
+            break
+        if p.returncode != 75 or data or attempt == 30:
+            raise subprocess.CalledProcessError(p.returncode, command)
+        time.sleep(2)
     if not any("vram_peak_bytes" in x for x in data):
         raise ValueError("missing telemetry")
     return data
@@ -135,7 +154,9 @@ def execute(args, work, ids, answer, tok, fixture):
         emit(vii_wins_mean=[x["B"] for x in grid if sum(x["vii_us"]) < sum(x["avx2_us"])])
         return
 
-    runs, peaks = [], []
+    runs, peaks, loads = [], [], []
+    requested_kv = os.getenv("HY4_KV")
+    overlap = int(os.getenv("HY4_PREFILL_OVERLAP", "0"))
     started = time.perf_counter()
     for lo in range(0, 42, args.segment):
         hi = min(lo+args.segment, 42)
@@ -144,8 +165,20 @@ def execute(args, work, ids, answer, tok, fixture):
         peak, = [x for x in data if "vram_peak_bytes" in x]
         if (run["first"], run["end"], run["n"]) != (lo, hi, n):
             raise ValueError("wrong interval")
+        load, = [x for x in data if "load_s" in x]
+        if requested_kv is None:
+            requested_kv = load["kv"]
+        if load["kv"] != requested_kv or run["shared_overlap"] != overlap:
+            raise ValueError("unexpected KV format or overlap setting")
+        if run["blocks"] != (n+batch-1)//batch or sum(run["hits"]) != n*16*(hi-max(lo, 1)):
+            raise ValueError("incomplete blocks or expert routes")
+        if args.policy == "cpu" and run["streamed"]:
+            raise ValueError("streamed experts under CPU policy")
+        if peak["maxrss_KiB"] > 57*1024*1024:
+            raise ValueError("RSS exceeds 57 GiB")
         runs.append(run)
         peaks.append(peak)
+        loads.append(load)
         if hi < 42:
             path = work / "out.bin"
             if path.stat().st_size != n*4*3072*4:
@@ -162,7 +195,11 @@ def execute(args, work, ids, answer, tok, fixture):
         raise ValueError("inconsistent final prediction")
     sec = total("wall_us")/1e6
     result = dict(mode=args.mode, policy=args.policy, tokens=n, batch=batch, audit=args.audit,
-                  segments=len(runs), process_wall_s=process_s, active_s=sec,
+                  segments=len(runs), kv=requested_kv, shared_overlap=overlap,
+                  process_wall_s=process_s, active_s=sec, io_wait_us=total("io_wait_us"),
+                  load_s=sum(x["load_s"] for x in loads), init_ms=total("init_ms"),
+                  router_ready_us=total("router_ready_us"), moe_path_us=total("moe_path_us"),
+                  cpu_us=total("cpu_us"), peer_wait_us=total("peer_wait_us"),
                   vram_peak_bytes=np.max([x["vram_peak_bytes"] for x in peaks], axis=0).tolist(),
                   maxrss_KiB=max(x["maxrss_KiB"] for x in peaks),
                   min_available_bytes=min(x["min_available_bytes"] for x in peaks),
@@ -175,7 +212,10 @@ def execute(args, work, ids, answer, tok, fixture):
     elif len(runs) == 1:
         result.update(warm_ttft_s=sec, prefill_tok_s=n/sec)
     else:
-        result.update(segmented_active_tok_s=n/sec, segmented_process_tok_s=n/process_s)
+        # Includes GPU admission, each model load, iHC files and final logits
+        # emission. Not the warm TTFT of a resident, single-process model.
+        result.update(segmented_ttft_s=runs[-1]["token_at"]-started,
+                      segmented_active_tok_s=n/sec, segmented_process_tok_s=n/process_s)
     if answer is not None:
         result.update(expected=answer, word=args.word, predicted=tok.decode([int(y.argmax())]),
                       recall_at_1=int(answer == int(y.argmax())))
@@ -190,15 +230,20 @@ def main():
     parser.add_argument("--gold", type=Path, default=GOLD)
     parser.add_argument("--ids", type=Path, help="whitespace-separated unpadded text IDs")
     parser.add_argument("--length", type=int, help="generate a deterministic tokenized prompt")
-    parser.add_argument("--batch", type=int, default=1024)
+    parser.add_argument("--batch", type=int, default=os.getenv("HY4_CHUNK", "1024"))
     parser.add_argument("--segment", type=int, help="layers per independently locked interval")
-    parser.add_argument("--policy", choices=["split", "cpu", "stream"], default="split")
+    parser.add_argument("--policy", choices=["split", "cpu", "stream"],
+                        default=os.getenv("HY4_COLD", "split"))
     parser.add_argument("--audit", action="store_true")
     parser.add_argument("--exact", action="store_true", help="fail parity on any L0 byte mismatch")
     parser.add_argument("--word", default="blue")
     parser.add_argument("--control-word", help="repeat with only the answer token changed")
     parser.add_argument("--depth", type=float, default=.2)
     args = parser.parse_args()
+    if os.getenv("HY4_PREFILL_OVERLAP", "0") not in ("0", "1"):
+        parser.error("invalid HY4_PREFILL_OVERLAP")
+    if args.policy not in ("split", "cpu", "stream"):
+        parser.error("invalid HY4_COLD")
     if args.exact and args.mode != "parity":
         parser.error("--exact requires parity")
     if args.audit and args.mode not in ("prefill", "needle"):
