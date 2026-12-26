@@ -1,5 +1,18 @@
 #include "dfly.hpp"
 #include "draft_mla.hpp"
+// The LC definitions live in a shared header. Give this TU's instantiations
+// their actual launch limits: the default 1024-thread group forces gfx906
+// to cap each lane at 64 VGPR even for the five-parent beam.
+namespace hy4::runtime::ops {
+using H8 = _Float16 __attribute__((ext_vector_type(8)));
+template<int M>
+__global__ __launch_bounds__(128) void lc_gate(Linear, Linear, const H8*, const float*, BF*);
+template<int M>
+__global__ __launch_bounds__(128) void lc_down(Linear, const H8*, const float*, BF*, const BF*, int);
+template<int B> struct BeamScratch;
+template<int B>
+__global__ __launch_bounds__(1) void prune(BeamScratch<B>*, DraftResult*, int);
+}
 #include "draft_lc.hpp"
 #include <chrono>
 
