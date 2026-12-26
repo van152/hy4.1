@@ -9,6 +9,10 @@ using Half = _Float16 __attribute__((ext_vector_type(8)));
 using Acc = float __attribute__((ext_vector_type(8)));
 struct Parts { Frag hi, lo; };
 constexpr float scale = 4096.f;
+// Small BF16 weights can round to zero when narrowed to half. Shift them
+// up before conversion; undo the exact binary scaling before adding bias.
+// The checkpoint's largest transformer weight is < 2.
+constexpr float weight_scale = 256.f;
 
 template<Math P>
 __device__ inline Parts split(Acc x) {
@@ -44,18 +48,35 @@ __device__ inline Acc mma(Frag a, Frag b, Acc c) {
 #endif
 }
 
+// Only Wave32 dispatches WMMA. Higher minima spill on gfx1201; applying
+// these same limits to the unused Wave64 code would force scratch there.
+#if defined(__gfx1201__)
+constexpr int linear_waves = 10, attention_waves = 8;
+#else
+constexpr int linear_waves = 1, attention_waves = 1;
+#endif
+
 // One workgroup loads each activation/weight fragment once per K step.
-// Keep two independent sums in the compensated path and combine before bias.
+// Keep the high and residual dots independent within each K panel.
 template<Math P> constexpr int side = P == Math::fp16x2 ? 64 : 128;
 template<Math P, bool Add, bool Gelu>
-__global__ void linear(const float* x, Affine w, float* y, int m, int k, int n) {
+__global__ __launch_bounds__(256,linear_waves) void linear(const float* x, Affine w, float* y, int m, int k, int n) {
     constexpr int size = side<P>, cols = size/32;
     constexpr bool paired = P == Math::fp16x2;
     __shared__ Frag left[paired ? 4*size : 2*size], right[2*size];
     const int t = threadIdx.x, l = t%16, half = t/16%2, wave = t/32;
     const int row = blockIdx.y*size, col = blockIdx.x*size;
     const int mr = row+wave/2*32, nc = col+wave%2*(16*cols);
-    Acc acc[2][cols]{}, low[2][cols]{};
+    Acc acc[2][cols]{}, low[2][cols]{}, total[2][cols]{};
+    if constexpr (paired) {
+        #pragma unroll
+        for (int j = 0; j < cols; ++j) {
+            int dst = nc+16*j+l;
+            float bias = dst < n ? bf(w.bias[dst]) : 0.f;
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) total[i][j] = Acc{}+bias;
+        }
+    }
     for (int base = 0; base < k; base += 16) {
         const int off = (t/2)*k+base+(t%2)*8;
         Acc a{};
@@ -70,7 +91,8 @@ __global__ void linear(const float* x, Affine w, float* y, int m, int k, int n) 
         if constexpr (P != Math::bf16) {
             Acc z;
             #pragma unroll
-            for (int d = 0; d < 8; ++d) z[d] = bf(uint16_t(b[d]));
+            for (int d = 0; d < 8; ++d)
+                z[d] = bf(uint16_t(b[d]))*(paired ? weight_scale : 1.f);
             b = split<Math::fp16>(z).hi;
         }
         right[slot] = b;
@@ -81,8 +103,24 @@ __global__ void linear(const float* x, Affine w, float* y, int m, int k, int n) 
             #pragma unroll
             for (int j = 0; j < cols; ++j) {
                 Frag v = right[half*size+nc-col+j*16+l];
-                acc[i][j] = mma<P>(left[r],v,acc[i][j]);
-                if constexpr (paired) low[i][j] = mma<P>(left[r+2*size],v,low[i][j]);
+                if constexpr (paired) {
+                    // Round the 16-term high dot before adding to a potentially
+                    // much larger FP32 sum. Do not feed it back through WMMA.
+                    acc[i][j] += mma<P>(left[r],v,Acc{});
+                    low[i][j] = mma<P>(left[r+2*size],v,low[i][j]);
+                } else acc[i][j] = mma<P>(left[r],v,acc[i][j]);
+            }
+        }
+        if constexpr (paired) {
+            if ((base+16)%panel_k == 0 || base+16 == k) {
+                #pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    #pragma unroll
+                    for (int j = 0; j < cols; ++j) {
+                        total[i][j] += (acc[i][j]+low[i][j]*(1.f/scale))*(1.f/weight_scale);
+                        acc[i][j] = low[i][j] = Acc{};
+                    }
+                }
             }
         }
         __syncthreads();
@@ -91,17 +129,15 @@ __global__ void linear(const float* x, Affine w, float* y, int m, int k, int n) 
     for (int j = 0; j < cols; ++j) {
         int dst = nc+16*j+l;
         if (dst >= n) continue;
-        float bias = bf(w.bias[dst]);
         #pragma unroll
         for (int i = 0; i < 2; ++i) {
-            Acc sum = acc[i][j];
-            if constexpr (paired) sum += low[i][j]*(1.f/scale);
+            Acc sum = paired ? total[i][j] : acc[i][j]+bf(w.bias[dst]);
             #pragma unroll
             for (int d = 0; d < 8; ++d) {
                 int src = mr+16*i+8*half+d;
                 if (src >= m) continue;
-                float z = sum[d]+bias;
-                if constexpr (Gelu) z = 0.5f*z*(1.f+erff(z*0.7071067811865475f));
+                float z = sum[d];
+                if constexpr (Gelu) z = gelu_erf(z);
                 if constexpr (Add) z += y[src*n+dst];
                 y[src*n+dst] = z;
             }
@@ -155,7 +191,7 @@ __device__ inline void multiply(Parts a, Parts b, Acc& hi, Acc& lo) {
 // probabilities *already* have the B layout for V^T P. No score matrix,
 // inter-wave reductions or synchronization in the attention loop.
 template<Math P>
-__global__ void attention(const float* q, const Frag* k, const Frag* v,
+__global__ __launch_bounds__(32,attention_waves) void attention(const float* q, const Frag* k, const Frag* v,
                           float* y, int m, int n) {
     constexpr int slices = (depth+15)/16;
     constexpr int keys = P == Math::fp16x2 ? 2 : 4;
@@ -214,17 +250,24 @@ __global__ void attention(const float* q, const Frag* k, const Frag* v,
         mass = fmaf(mass,factor,sum);
         #pragma unroll
         for (int d = 0; d < slices; ++d) {
-            acc[d] *= factor;
-            Acc lo{};
+            // Accumulate a fresh value tile for the compensated path. Feeding
+            // the running sum back into WMMA loses low bits at every key
+            // tile (1024 tiles at full resolution).
+            Acc hi{}, lo{};
+            if constexpr (P != Math::fp16x2) hi = acc[d]*factor;
             #pragma unroll
             for (int j = 0; j < keys; ++j) {
                 int b = (h*tiles+base+j)*stride;
                 Parts val{};
                 if (base+j < tiles && d*16+l < depth)
                     val = load<P>(v,b+half*depth+16*d+l,plane);
-                multiply<P>(val,prob[j],acc[d],lo);
+                multiply<P>(val,prob[j],hi,lo);
             }
-            if constexpr (P == Math::fp16x2) acc[d] += lo*(1.f/scale);
+            if constexpr (P == Math::fp16x2) {
+                Acc delta = hi+lo*(1.f/scale);
+                #pragma unroll
+                for (int z = 0; z < 8; ++z) acc[d][z] = fmaf(acc[d][z],factor,delta[z]);
+            } else acc[d] = hi;
         }
     }
     #pragma unroll

@@ -31,10 +31,14 @@ build/gfx1201.co build/gfx906.co: build/%.co: build/vit.fatbin
 	    --targets=hip-amdgcn-amd-amdhsa--$*$(if $(filter gfx906,$*),:sramecc+:xnack-)
 
 check-ir: build/gfx1201.ll build/gfx906.ll build/gfx1201.co build/gfx906.co
-	$(LLVM_BIN)/llvm-readelf --notes build/gfx1201.co | awk '/\.wavefront_size:/ {n++; bad+=($$NF!=32)} END {exit (!n || bad)}'
+	@for arch in gfx1201 gfx906; do \
+	    $(LLVM_BIN)/llvm-readelf --notes build/$$arch.co | awk -v arch=$$arch \
+	        '/\.wavefront_size:/ {n++; bad+=($$NF!=(arch=="gfx1201"?32:64))} \
+	         /\.(vgpr_spill_count|sgpr_spill_count|private_segment_fixed_size):/ {fields++; bad+=($$NF!=0)} \
+	         END {exit (!n || fields!=3*n || bad)}' || { echo "$$arch: check wave size, scratch and spills"; exit 1; }; \
+	done
 	grep -q 'call .*llvm.amdgcn.wmma.*\.bf16' build/gfx1201.ll
 	grep -q 'call .*llvm.amdgcn.wmma.*\.f16' build/gfx1201.ll
-	$(LLVM_BIN)/llvm-readelf --notes build/gfx906.co | awk '/\.wavefront_size:/ {n++; bad+=($$NF!=64)} END {exit (!n || bad)}'
 	grep -q 'call .*llvm.amdgcn.fdot2' build/gfx906.ll
 	! grep -q 'llvm.amdgcn.wmma' build/gfx906.ll
 

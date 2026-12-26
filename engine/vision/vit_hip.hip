@@ -9,37 +9,107 @@ namespace hy4::vision {
 namespace {
 __device__ float bf(uint16_t v) { return __uint_as_float(unsigned(v) << 16); }
 
+// The AVX2 CPU oracle uses the Abramowitz-Stegun 7.1.26 approximation,
+// not libm erf. The small, systematic tail difference accumulates over
+// 27 residual blocks. Keep the polynomial and final affine fused.
+__device__ inline float gelu_erf(float x) {
+    float z = fabsf(x)*0.7071067811865475f;
+    float t = __fdiv_rn(1.f,fmaf(0.3275911f,z,1.f));
+    float p = fmaf(1.061405429f,t,-1.453152027f);
+    p = fmaf(p,t,1.421413741f);
+    p = fmaf(p,t,-0.284496736f);
+    p = fmaf(p,t,0.254829592f);
+    float e = fmaf(-p,t*expf(-z*z),1.f);
+    return fmaf(0.5f*x,copysignf(e,x),0.5f*x);
+}
+
+constexpr int panel_k = 192; // AVX2 oracle's projection reduction block
+
 #include "vit_wmma.hpp"
 
-// C[M,N] = A[M,K] W[N,K]^T. K is always a multiple of 16 (including
-// 4304). Coalesced, vectorized input; each thread owns an 8x8 register tile.
+// The CPU patch convolution visits each pixel's three channels together,
+// starting with bias. Keep its FP32 FMA order in both parity modes: rounding
+// this first residual is amplified through all 27 transformer blocks.
+__global__ __launch_bounds__(256) void embed(const float* x, Affine w, float* y, int m) {
+    __shared__ float a[48][68], b[48][68];
+    int t = threadIdx.x, r = t/16, c = t%16;
+    int row = blockIdx.y*64, col = blockIdx.x*64;
+    float acc[4][4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float bias = bf(w.bias[col+c+16*j]);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) acc[i][j] = bias;
+    }
+    // Read contiguous OIHW runs and transpose to HWC in LDS.
+    for (int pixel = 0; pixel < 256; pixel += 16) {
+        int i = t/4, j = t%4*4;
+        #pragma unroll
+        for (int ch = 0; ch < 3; ++ch) {
+            int off = ch*256+pixel+j;
+            float4 u{};
+            if (row+i < m) u = *reinterpret_cast<const float4*>(x+(row+i)*patch+off);
+            ushort4 v = *reinterpret_cast<const ushort4*>(w.weight+(col+i)*patch+off);
+            int p = 3*j+ch;
+            a[p][i] = u.x; a[p+3][i] = u.y; a[p+6][i] = u.z; a[p+9][i] = u.w;
+            b[p][i] = bf(v.x); b[p+3][i] = bf(v.y); b[p+6][i] = bf(v.z); b[p+9][i] = bf(v.w);
+        }
+        __syncthreads();
+        #pragma unroll 6
+        for (int p = 0; p < 48; ++p) {
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                #pragma unroll
+                for (int v = 0; v < 4; ++v)
+                    acc[u][v] = fmaf(a[p][r+16*u],b[p][c+16*v],acc[u][v]);
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int src = row+r+16*i;
+        if (src >= m) continue;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) y[src*dim+col+c+16*j] = acc[i][j];
+    }
+}
+
+// C[M,N] = A[M,K] W[N,K]^T. K is always a multiple of 16. Use 64x128
+// blocks to fit a 4x8 partial and running sum without spilling on Wave64.
 // The optional Wave64 DOT2 path rounds operand pairs, not accumulators.
 template<bool Add, bool Gelu, bool Dot2>
-__global__ void product(const float* x, Affine w, float* y, int m, int k, int n) {
-    __shared__ float left[16][132], right[16][132];
+__global__ __launch_bounds__(256) void product(const float* x, Affine w, float* y, int m, int k, int n) {
+    __shared__ float left[16][68], right[16][132];
     int t = threadIdx.x, r = t/16, c = t%16;
-    int row = blockIdx.y*128, col = blockIdx.x*128;
-    float acc[8][8]{};
-    for (int base = 0; base < k; base += 16) {
+    int row = blockIdx.y*64, col = blockIdx.x*128;
+    float acc[4][8]{}, partial[4][8]{};
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        int dst = col+c+j*16;
+        float bias = dst < n ? bf(w.bias[dst]) : 0.f;
         #pragma unroll
-        for (int u = 0; u < 128; u += 64) {
-            int i = t/4+u, j = t%4*4;
-            float4 a{};
+        for (int i = 0; i < 4; ++i) acc[i][j] = bias;
+    }
+    for (int base = 0; base < k; base += 16) {
+        int i = t/4, j = t%4*4;
+        float4 a{};
+        if (row+i < m) a = *reinterpret_cast<const float4*>(x+(row+i)*k+base+j);
+        left[j][i] = a.x; left[j+1][i] = a.y;
+        left[j+2][i] = a.z; left[j+3][i] = a.w;
+        #pragma unroll
+        for (int part = 0; part < 128; part += 64) {
+            int u = i+part;
             ushort4 b{};
-            if (row+i < m)
-                a = *reinterpret_cast<const float4*>(x+(row+i)*k+base+j);
-            if (col+i < n)
-                b = *reinterpret_cast<const ushort4*>(w.weight+(col+i)*k+base+j);
-            left[j][i] = a.x; left[j+1][i] = a.y;
-            left[j+2][i] = a.z; left[j+3][i] = a.w;
-            right[j][i] = bf(b.x); right[j+1][i] = bf(b.y);
-            right[j+2][i] = bf(b.z); right[j+3][i] = bf(b.w);
+            if (col+u < n) b = *reinterpret_cast<const ushort4*>(w.weight+(col+u)*k+base+j);
+            right[j][u] = bf(b.x); right[j+1][u] = bf(b.y);
+            right[j+2][u] = bf(b.z); right[j+3][u] = bf(b.w);
         }
         __syncthreads();
         #pragma unroll
         for (int d = 0; d < 16; d += Dot2 ? 2 : 1) {
             #pragma unroll
-            for (int i = 0; i < 8; ++i) {
+            for (int i = 0; i < 4; ++i) {
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     int a = r+i*16, b = c+j*16;
@@ -48,9 +118,21 @@ __global__ void product(const float* x, Affine w, float* y, int m, int k, int n)
                         using Pair = _Float16 __attribute__((ext_vector_type(2)));
                         Pair u{_Float16(left[d][a]),_Float16(left[d+1][a])};
                         Pair v{_Float16(right[d][b]),_Float16(right[d+1][b])};
-                        acc[i][j] = __builtin_amdgcn_fdot2(u,v,acc[i][j],false);
+                        partial[i][j] = __builtin_amdgcn_fdot2(u,v,partial[i][j],false);
 #endif
-                    } else acc[i][j] = fmaf(left[d][a],right[d][b],acc[i][j]);
+                    } else partial[i][j] = fmaf(left[d][a],right[d][b],partial[i][j]);
+                }
+            }
+        }
+        // Match the AVX2 oracle's K panels: bias plus the first dot,
+        // followed by independently rounded panels and the final tail.
+        if ((base+16)%panel_k == 0 || base+16 == k) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    acc[i][j] += partial[i][j];
+                    partial[i][j] = 0;
                 }
             }
         }
@@ -60,13 +142,12 @@ __global__ void product(const float* x, Affine w, float* y, int m, int k, int n)
     for (int j = 0; j < 8; ++j) {
         int dst = col+c+j*16;
         if (dst >= n) continue;
-        float bias = bf(w.bias[dst]);
         #pragma unroll
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < 4; ++i) {
             int src = row+r+i*16;
             if (src >= m) continue;
-            float z = acc[i][j]+bias;
-            if constexpr (Gelu) z = 0.5f*z*(1.f+erff(z*0.7071067811865475f));
+            float z = acc[i][j];
+            if constexpr (Gelu) z = gelu_erf(z);
             if constexpr (Add) z += y[src*n+dst];
             y[src*n+dst] = z;
         }
@@ -102,14 +183,14 @@ __global__ void normalize(const float* x, Affine w, float* y) {
     }
     float inv = rsqrtf(reduce(ss)/dim+1.e-5f);
     for (int i = threadIdx.x; i < dim; i += 256)
-        y[i] = ((x[i]-mean)*inv)*bf(w.weight[i]) + (w.bias ? bf(w.bias[i]) : 0.f);
+        y[i] = fmaf((x[i]-mean)*inv,bf(w.weight[i]),w.bias ? bf(w.bias[i]) : 0.f);
 }
 
 __device__ float source(int i, int size) {
     // Torch's same-size fast path also applies to just one unchanged axis.
     if (size == 128) return float(i);
     float scale = float(128.0/(size+0.1));
-    return fmaxf(0.f,scale*(i+0.5f)-0.5f);
+    return fmaxf(0.f,__fmul_rn(scale,i+0.5f)-0.5f);
 }
 
 __global__ void add_position(float* x, BF table, Grid g) {
@@ -118,11 +199,15 @@ __global__ void add_position(float* x, BF table, Grid g) {
     int top = int(y), left = int(z);
     int bottom = min(127,top+1), right = min(127,left+1);
     float fy = y-top, fx = z-left;
+    // Channels-last bilinear interpolation rounds the four weights first.
+    float tl = (1-fy)*(1-fx), tr = (1-fy)*fx, bl = fy*(1-fx), br = fy*fx;
     for (int i = threadIdx.x; i < dim; i += 256) {
         BF p = table+dim+i; // drop class row
-        float u = (1-fx)*bf(p[(top*128+left)*dim])+fx*bf(p[(top*128+right)*dim]);
-        float v = (1-fx)*bf(p[(bottom*128+left)*dim])+fx*bf(p[(bottom*128+right)*dim]);
-        x[row*dim+i] += (1-fy)*u+fy*v;
+        float pos = bl*bf(p[(bottom*128+left)*dim]);
+        pos = fmaf(br,bf(p[(bottom*128+right)*dim]),pos);
+        pos = fmaf(tr,bf(p[(top*128+right)*dim]),pos);
+        pos = fmaf(tl,bf(p[(top*128+left)*dim]),pos);
+        x[row*dim+i] += pos;
     }
 }
 
@@ -139,8 +224,12 @@ __global__ void interleave(const float* x, float* y, int width) {
 // 64 queries x 32 keys per workgroup, 4x4 logits and 4x9 output values
 // per thread. All lanes, including the tails, participate in every barrier.
 // Groups of 8 lanes reduce within either a Wave32 or a Wave64.
-__global__ void sdpa(const float* q, const float* k, const float* v, float* y, int m, int n) {
-    __shared__ float query[depth][65], key[depth][33], value[32][depth], prob[64][33];
+__global__ __launch_bounds__(128) void sdpa(const float* q, const float* k, const float* v, float* y, int m, int n) {
+    // Keys die before the value reduction. Reusing their LDS and keeping
+    // probabilities in the producing subwave fits two blocks in 64 KiB.
+    __shared__ float query[depth][65];
+    union Tile { float key[depth][33], value[32][depth]; };
+    __shared__ Tile kv;
     int t = threadIdx.x, lane = t%8, group = t/8;
     int start = blockIdx.x*64, h = blockIdx.y*depth;
     for (int z = t; z < 64*depth; z += 128) {
@@ -153,8 +242,7 @@ __global__ void sdpa(const float* q, const float* k, const float* v, float* y, i
     for (int base = 0; base < n; base += 32) {
         for (int z = t; z < 32*depth; z += 128) {
             int j = z/depth, d = z%depth, off = (base+j)*dim+h+d;
-            key[d][j] = base+j < n ? k[off] : 0;
-            value[j][d] = base+j < n ? v[off] : 0;
+            kv.key[d][j] = base+j < n ? k[off] : 0;
         }
         __syncthreads();
         float s[4][4]{};
@@ -164,8 +252,13 @@ __global__ void sdpa(const float* q, const float* k, const float* v, float* y, i
             for (int i = 0; i < 4; ++i) {
                 #pragma unroll
                 for (int j = 0; j < 4; ++j)
-                    s[i][j] = fmaf(query[d][group+16*i],key[d][lane+8*j],s[i][j]);
+                    s[i][j] = fmaf(query[d][group+16*i],kv.key[d][lane+8*j],s[i][j]);
             }
+        }
+        __syncthreads();
+        for (int z = t; z < 32*depth; z += 128) {
+            int j = z/depth, d = z%depth;
+            kv.value[j][d] = base+j < n ? v[(base+j)*dim+h+d] : 0;
         }
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -181,7 +274,7 @@ __global__ void sdpa(const float* q, const float* k, const float* v, float* y, i
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 float p = expf(s[i][j]-next);
-                prob[group+16*i][lane+8*j] = p;
+                s[i][j] = p;
                 sum += p;
             }
             #pragma unroll
@@ -192,13 +285,17 @@ __global__ void sdpa(const float* q, const float* k, const float* v, float* y, i
             for (int d = 0; d < 9; ++d) acc[i][d] *= scale;
         }
         __syncthreads();
-        #pragma unroll 4
-        for (int j = 0; j < 32; ++j) {
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            #pragma unroll 4
+            for (int src = 0; src < 8; ++src) {
                 #pragma unroll
-                for (int d = 0; d < 9; ++d)
-                    acc[i][d] = fmaf(prob[group+16*i][j],value[j][lane+8*d],acc[i][d]);
+                for (int i = 0; i < 4; ++i) {
+                    float p = __shfl(s[i][j],src,8);
+                    #pragma unroll
+                    for (int d = 0; d < 9; ++d)
+                        acc[i][d] = fmaf(p,kv.value[j*8+src][lane+8*d],acc[i][d]);
+                }
             }
         }
         __syncthreads();
@@ -271,7 +368,7 @@ struct Device {
     template<bool Add, bool Gelu>
     void project(const float* x, Affine w, float* y, int m, int k, int n) {
         if constexpr (P == Math::fp32) {
-            dim3 blocks((n+127)/128,(m+127)/128);
+            dim3 blocks((n+127)/128,(m+63)/64);
             product<Add,Gelu,Dot2><<<blocks,256,0,compute>>>(x,w,y,m,k,n);
         } else {
             constexpr int side = matrix::side<P>;
@@ -282,7 +379,11 @@ struct Device {
     }
     void linear(const float* x, Affine w, float* y, int m, int k, int n,
                 bool add = false, bool gelu = false) {
-        if (add) project<true,false>(x,w,y,m,k,n);
+        if (k == patch && (P == Math::fp32 || P == Math::fp16x2) && !Dot2) {
+            static_assert(dim%64 == 0);
+            embed<<<dim3(dim/64,(m+63)/64),256,0,compute>>>(x,w,y,m);
+            HY4_HIP(hipGetLastError());
+        } else if (add) project<true,false>(x,w,y,m,k,n);
         else if (gelu) project<false,true>(x,w,y,m,k,n);
         else project<false,false>(x,w,y,m,k,n);
     }
