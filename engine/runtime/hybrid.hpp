@@ -6,8 +6,12 @@
 #include <array>
 #include <cmath>
 #include <stdexcept>
+#include <vector>
 
 namespace hy4::runtime {
+
+enum class Piece : unsigned char { other, word, han, attached, snake, name };
+inline bool prose(Piece p) { return p == Piece::word || p == Piece::han; }
 
 struct SuffixMatch {
     int order = 0, count = 0;  // longest key and number of matching sources
@@ -15,68 +19,61 @@ struct SuffixMatch {
     int ids[block-1]{};
 };
 
-// One per request. Index only the 3-gram seed, then extend exact matches
-// backwards to 8. Bucket eviction can lose a hit, never invent one.
+// Link occurrences by their final token. A lookup can include a tentative
+// draft prefix in the key, never in the source. Bound work on common tokens
+// without evicting a rare identifier near the beginning of a long prompt.
 class SuffixIndex {
-    static constexpr int bits = 13;
+    struct Entry { int id, prev; };
+    std::vector<Entry> tokens_;
+    std::array<int,16384> head_{};
+    static unsigned bucket(int id) { return unsigned(id)%16384; }
 public:
-    static constexpr int capacity = 1 << bits;
-    // Conservative text-only boundary: exclude all added IDs, including
-    // pad, media, draft mask and EOS. Stops are always emitted by target.
     static bool text(int id) { return unsigned(id) < 120000; }
-    int size() const { return size_; }  // committed count, like Cache::size()
+    int size() const { return int(tokens_.size()); }
 
     void reset(const int* prompt, int n) {
-        recent_.fill({});
-        size_ = 0;
+        head_.fill(0);
+        tokens_.clear();
         append(prompt,n);
     }
 
     void append(const int* ids, int n) {
-        if (n < 0 || n > 1048576-size_ || (n && !ids))
+        if (n < 0 || n > 1048576-size() || (n && !ids))
             throw std::invalid_argument("suffix history");
-        int first = std::max(0,size_+n-capacity);
-        int skip = std::max(0,n-capacity);  // large prefill: only index the tail
-        size_ += skip;
-        for (int i = skip; i < n; ++i, ++size_) {
-            // Publish a key only when its first continuation token commits.
-            if (size_ >= first+3 && text(ids[i])) {
-                auto& ends = recent_[bucket(at(size_-3),at(size_-2),at(size_-1))];
-                for (int k = 3; k > 0; --k) ends[k] = ends[k-1];
-                ends[0] = size_;
-            }
-            ring_[size_%capacity] = ids[i];
+        for (int i = 0; i < n; ++i) {
+            int& end = head_[bucket(ids[i])];
+            tokens_.push_back({ids[i],end});
+            end = size();  // 1-based: zero ends the list
         }
     }
 
-    // The already-emitted anchor participates in the key, NOT the source.
-    // No mutation on lookup, rejected tails, retries or cache.commit(0).
-    SuffixMatch lookup(int anchor) const {
+    SuffixMatch span(const int* key, int n) const {
         SuffixMatch m;
-        if (size_ < 4 || !text(anchor)) return m;
-        int first = std::max(0,size_-capacity);
-        for (int end : recent_[bucket(at(size_-2),at(size_-1),anchor)]) {
-            if (end < first+3) break;  // expired or empty, newest first
+        const int last = key[n-1];
+        if (!text(last)) return m;
+        int probes = 32;
+        for (int end = head_[bucket(last)]; end && probes--; end = tokens_[end-1].prev) {
+            if (end == size() || !text(tokens_[end].id)) continue;
             int k = 0;
-            while (k < 8 && end-k > first) {
-                int id = at(end-1-k);
-                if (!text(id) || id != (k ? at(size_-k) : anchor)) break;
+            while (k < 24 && end > k) {
+                int id = tokens_[end-1-k].id;
+                if (!text(id) || id != (k < n ? key[n-1-k] : tokens_[size()+n-1-k].id)) break;
                 ++k;
             }
-            if (k < 3 || k < m.order) continue;
+            if (!k || k < m.order) continue;
             if (k > m.order) {
                 m.order = k;
                 m.count = 1;
                 m.n = 0;
-                while (m.n < block-1 && end+m.n < size_ && text(at(end+m.n))) {
-                    m.ids[m.n] = at(end+m.n);
+                while (m.n < queries && end+m.n < size() && text(tokens_[end+m.n].id)) {
+                    m.ids[m.n] = tokens_[end+m.n].id;
                     ++m.n;
                 }
                 m.shared = m.n;
             } else {
                 ++m.count;
                 int j = 0;
-                while (j < m.shared && end+j < size_ && at(end+j) == m.ids[j]) ++j;
+                while (j < m.shared && end+j < size() && tokens_[end+j].id == m.ids[j]) ++j;
                 m.shared = j;
             }
         }
@@ -84,14 +81,10 @@ public:
         return m;
     }
 
-private:
-    static unsigned bucket(unsigned a, unsigned b, unsigned c) {
-        return (((a*31+b)*31+c)*2654435761u) >> (32-bits);
+    SuffixMatch lookup(int anchor) const {
+        auto m = span(&anchor,1);
+        return m.order >= 3 ? m : SuffixMatch{};
     }
-    int at(int pos) const { return ring_[pos%capacity]; }
-    int size_ = 0;
-    int ring_[capacity]{};
-    std::array<std::array<int,4>,capacity> recent_{};
 };
 
 // Entry i forecasts ALL i+1 verifier rows (including rejects). Replace with
@@ -157,6 +150,7 @@ struct HybridPlan {
     int ids[block]{}, rows = 1;  // ids[0] is anchor; only [0,rows) is live
     int order = 0, shared = 0, agreement = 0;
     bool drafted = false;        // true even for DFly then rows=1
+    int injected = 0;            // verifier rows supplied by a history span
 
     // Rerank AFTER selecting V using the unpruned greedy control. Do not
     // truncate the deepest winner, or splice it onto a different LC prefix.
@@ -210,6 +204,102 @@ struct HybridPlan {
         return a;
     }
 };
+
+// Stop at the end of the identifier, not the end of the source line.
+// One ambiguous token such as "_in" needs corroboration before copying.
+inline int identifier(const Piece* pieces, int last, const SuffixMatch& s) {
+    if (!pieces || !s.n || pieces[last] == Piece::other || pieces[last] == Piece::han)
+        return 0;
+    int n = 0, limit = s.count > 1 ? s.shared : s.n;
+    bool snake = pieces[last] == Piece::snake;
+    while (n < limit) {
+        auto p = pieces[s.ids[n]];
+        if (p != Piece::attached && p != Piece::snake) break;
+        snake |= p == Piece::snake;
+        ++n;
+    }
+    return snake || s.order >= 2 || s.shared ? n : 0;
+}
+
+// Score the best LC path at *each* depth, not a truncation of the
+// depth-seven winner. Beam prefixes may differ. Prefix survival is a
+// tempered joint probability, not a product of unrelated beam winners.
+template<class Draft, class Prior>
+HybridPlan span_plan(const SuffixIndex& history, int anchor, const VerifyCost& cost,
+                     Draft&& draft, int limit, bool bypass, const Piece* pieces,
+                     const Prior& prior) {
+    HybridPlan out;
+    out.ids[0] = anchor;
+    if (limit == 1 || !SuffixIndex::text(anchor)) return out;
+    auto m = history.span(out.ids,1);
+    out.order = m.order;
+    out.shared = m.shared;
+    int copy = m.count == 1 && m.order >= 6 ? m.n : m.order >= 3 ? m.shared : 0;
+    if (copy < 3) copy = identifier(pieces,anchor,m);
+    if (bypass && copy >= 3) {
+        out.injected = std::min(copy,limit-1);
+        std::copy_n(m.ids,out.injected,out.ids+1);
+        out.rows += out.injected;
+        return out;
+    }
+
+    auto d = draft(anchor);
+    out.drafted = true;
+    auto rate = [&](int q, double reward) {
+        return reward/(cost.draft_ms+cost.other_ms[q]+cost.cold_bytes[q]/cost.bytes_per_ms);
+    };
+    double best = rate(0,1), reward = 1;
+    for (int q = 1; q < limit; ++q) {
+        const auto& path = d.winner[q-1];
+        if (!SuffixIndex::text(path.ids[q-1]) || !std::isfinite(path.logp)) break;
+        // Discount saturated LC peaks after actual misses in the same
+        // confidence band, including the label at a clipped boundary.
+        double survival = std::exp(1.2*path.logp);
+        bool agrees = m.order >= 2;
+        for (int j = 0; j < q; ++j) {
+            agrees = agrees && j < m.n && path.ids[j] == m.ids[j];
+            survival *= std::sqrt(prior(j,path.confidence[j],agrees));
+        }
+        reward += survival;
+        double score = rate(q,reward);
+        if (score > best) {
+            best = score;
+            out.rows = q+1;
+            std::copy_n(path.ids,q,out.ids+1);
+        }
+    }
+
+    // Look up continuations even *inside* an LC proposal. Two matching
+    // pieces can recover a split identifier. On disagreement discard the
+    // entire dependent LC tail; no sibling ever enters a linear KV cache.
+    for (int i = 0; i < out.rows && i+1 < limit; ++i) {
+        auto s = i ? history.span(out.ids,i+1) : m;
+        if (!s.n) continue;
+        if (i+1 < out.rows && out.ids[i+1] == s.ids[0]) {
+            ++out.agreement;
+            continue;
+        }
+        int n = s.count > 1 ? s.shared : s.n;
+        int name = identifier(pieces,out.ids[i],s);
+        if (!n || (!name && s.order < 2)) continue;
+        bool consensus = s.count > 1 && s.order >= 3;
+        bool strong = s.order >= 5 || consensus || name;
+        if (name && s.order < 5 && !consensus) n = name;
+        bool extend = i+1 == out.rows;
+        if (!strong && !(extend && i && (s.order >= 3 || s.shared))) continue;
+        if (!extend) {
+            float prev = i ? d.winner[i-1].logp : 0;
+            if (d.winner[i].logp-prev > (consensus || name ? -.35f : -1.2f)) continue;
+        }
+        out.order = s.order;
+        out.shared = s.shared;
+        out.injected = std::min({n,limit-1-i,strong ? queries : 1});
+        std::copy_n(s.ids,out.injected,out.ids+i+1);
+        out.rows = i+1+out.injected;
+        break;
+    }
+    return out;
+}
 
 // Greedy only. Seed history with the same committed prompt as cache.
 // auto p = hybrid(history, anchor, cost, [&](int a){ return d.propose(a,h,cache); }, limit);

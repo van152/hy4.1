@@ -262,4 +262,39 @@ __global__ void best_id(const unsigned* winners, DraftResult* result, int slot) 
     if (!threadIdx.x) result->proposals.ids[slot] = int(-neg);
 }
 
+// The learned confidence often saturates even when several LC tokens
+// are tied. Normalize all seven corrected rows together, off the serial
+// LC dependency chain. The peak is known from best_id.
+constexpr int mass_tiles = 64;
+__global__ void lc_mass(const BF* logits, const DraftResult* result, float* partial) {
+    int slot = blockIdx.y;
+    const auto* row = logits+slot*vocab;
+    float peak = fp(row[result->proposals.ids[slot]]);
+    float sum = 0;
+    for (int i = blockIdx.x*256+threadIdx.x; i < vocab; i += mass_tiles*256)
+        sum += __expf(fp(row[i])-peak);
+    sum = reduce(sum);
+    if (!threadIdx.x) partial[slot*mass_tiles+blockIdx.x] = sum;
+}
+
+// B=1 also has a winner at each depth: the greedy prefix itself. Use
+// the same joint log probability convention as the shared-tile search.
+__global__ void lc_prefix(const float* partial, DraftResult* result) {
+    int slot = blockIdx.x;
+    float joint = 0;
+    for (int i = 0; i <= slot; ++i)
+        joint -= logf(reduce(partial[i*mass_tiles+threadIdx.x]));
+    if (!threadIdx.x) {
+        auto& d = result->proposals;
+        auto& path = d.winner[slot];
+        for (int i = 0; i <= slot; ++i) {
+            path.ids[i] = d.ids[i];
+            path.confidence[i] = d.confidence[i];
+        }
+        path.sibling[0] = path.sibling[1] = -1;
+        path.logp = joint;
+        if (!slot) d.beam = 1;
+    }
+}
+
 } // namespace hy4::runtime::ops
