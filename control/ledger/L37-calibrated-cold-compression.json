@@ -1,0 +1,310 @@
+{
+  "lane": "L37-calibrated-cold-compression",
+  "branch": "exp/L37-calibrated-cold-compression",
+  "base": "f11c0376850abee994f7832c1cc09156ed53dd0a",
+  "source_sha": "b048e7a909b5610f124869370bf7b0bb67be3d4f",
+  "date_local": "2026-12-26 +08:00",
+  "status": "HOLD: no verified final cache or paired live candidate evidence. Keep default W4.",
+  "machine": {
+    "host": "oak-direct",
+    "cpus": "0-8,12-20",
+    "workers": 9,
+    "omp_places": "{0},{1},{2},{3},{4},{5},{6},{7},{8}",
+    "swap_bytes": 0,
+    "host_limit_bytes": 61203283968,
+    "worktree": "/mnt/z/aiproject/hy4-infra/wt/L37-calibrated-cold-compression",
+    "model": "/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4",
+    "lock": "/home/oak/aiproj_linux/qwen4-infra2-cache/gpu.lock",
+    "gpu_admission": "Exclusive flock, both GPUs <3072 MiB used and <=30% busy under lock, timeout 60s per run; native RAM and VRAM checks."
+  },
+  "cache": {
+    "target": "/mnt/z/aiproject/hy4-infra/cache/cold_cal.hycb",
+    "sidecar_suffix": ".hyr",
+    "original": "/mnt/z/aiproject/hy4-infra/cache/cold.hycb",
+    "format": "cal: resident lossy HYCB v1. hyr: same calibrated base plus on-demand lossless enhancement, bench only, not a resident quality pass. Hot slots use source W4.",
+    "expected_records": 20992,
+    "disk_stride": 2379776,
+    "expected_bytes": 49956257792,
+    "panel_bytes": 2379008,
+    "source_expert_bytes": 3649536,
+    "refine_host_charge": 2835349504,
+    "refine_policy": "672 x 4 MiB LRU plus 16 MiB; O_DIRECT, validate base and directory, CRC and shape on each miss.",
+    "probe": {
+      "records": 164,
+      "exposure_ranks": [0,128,256,511],
+      "seconds": 3.12664,
+      "peak_KiB": 900008,
+      "in_blocks": 2084368,
+      "out_blocks": 0,
+      "checkpair_build_probe_s": 10.1032,
+      "scope": "Native fit only; not a disk publication or paired check."
+    },
+    "publication": null,
+    "verified_records": null,
+    "source_exact_experts": null
+  },
+  "calibration": {
+    "file": "build-l37/moments",
+    "sha256": "54465c8b54c6457348ad1dc30e30392d2a0bfbcb2afff11041534b16ec34d4fd",
+    "bytes": 516067352,
+    "format": "HY4CAL01 little-endian float32 [41,512,6146] after 24 B header",
+    "source": "tracks/hotset/requests.json train only",
+    "corpus_sha256": "5b6fa5ee39b565f35d0bac11b926540202ac8f2e80c3ea2eb7f6c155a86f3394",
+    "train_docs": 40,
+    "domains": [
+      "chat",
+      "code",
+      "en",
+      "math",
+      "zh"
+    ],
+    "tokens": 2133,
+    "visits": 1399248,
+    "visits_per_layer": 34128,
+    "expert_visit_range": [0,1820],
+    "cold_visits_at_w4_screen": 557601,
+    "cold_lt_1_4_8": [115,686,1640],
+    "last_layer_elapsed_s_incl_lock": 1593.07,
+    "eval_prefix_max_tokens_in_train": {
+      "code": 1,
+      "zh": 0,
+      "math": 1,
+      "en": 1
+    },
+    "route_difference": "CPU oracle topk, not production stable ordering. Sum absolute per-expert visit differences vs historical L5 train = 678.",
+    "method": "Squared-gain-weighted x, clipped SwiGLU h and gate/up derivative second moments, shrunk toward expert means. GU uses down column squared norms. Refit per g128 on a cached RN-even BF16 grid, minimize diagonal error over ten aligned quotas with exact fixed-count row assignment. GU paired. Sensitive rows can retain original W4.",
+    "limits": "Fixed-size v1, not variable-length Wave 2 C0. No cross-layer byte trading or domain-wise hard locks. Zero exposure uses uniform prior, not whole-expert identity. Down W2 allowed in some quotas."
+  },
+  "zh_diagnostic": {
+    "method": "L30 CPU oracle, real AVX2 expert matmuls with simulated global W4 hot slots [1312,4305], zh 48 observed labels. Independent rerouting for each arm. Not HIP. No fitting on these prefixes.",
+    "regions_inclusive": {
+      "early": [1,6],
+      "middle": [7,35],
+      "late": [36,41]
+    },
+    "rerouted_columns": [
+      "top1_equal_of_48",
+      "ordered_equal_of_48",
+      "delta_nll_nats",
+      "logit_rmse",
+      "logit_max_abs"
+    ],
+    "rerouted": {
+      "w4": [48,48,0,0,0],
+      "joint": [37,4,-0.19772866,0.66412,6.098723],
+      "gu_early": [45,14,-0.04422696,0.316445,3.549082],
+      "gu_middle": [38,6,-0.02821452,0.515202,5.519454],
+      "gu_late": [44,23,0.00307527,0.266093,3.281305],
+      "gu_all": [39,5,-0.11087505,0.552271,5.4278],
+      "down_early": [44,10,-0.06856847,0.368209,4.357858],
+      "down_middle": [43,7,-0.1313506,0.437378,4.885118],
+      "down_late": [48,24,0.02879877,0.199102,2.223134],
+      "down_all": [42,7,-0.0381478,0.486541,4.757903]
+    },
+    "local_columns": "L1..41 in order, [GU-only, down-only, joint], relative norm after routed_expert_up_proj with frozen W4 inputs, routes and gains. W4 wrapper matched teacher at all layers. Not additive.",
+    "local_gu_down_joint": [
+      [0.060162,0.077649,0.101992],
+      [0.04063,0.040475,0.057624],
+      [0.044939,0.063671,0.07994],
+      [0.045442,0.051122,0.068777],
+      [0.056969,0.077355,0.099961],
+      [0.062749,0.065355,0.090108],
+      [0.092899,0.084171,0.124737],
+      [0.113918,0.096708,0.149548],
+      [0.110483,0.092446,0.144644],
+      [0.089638,0.086851,0.12812],
+      [0.065248,0.066535,0.093807],
+      [0.072949,0.081297,0.109939],
+      [0.055874,0.058006,0.081156],
+      [0.058192,0.055602,0.080764],
+      [0.075985,0.079362,0.110487],
+      [0.063866,0.054406,0.08342],
+      [0.102841,0.091349,0.137032],
+      [0.088289,0.074925,0.116189],
+      [0.155499,0.1181,0.194506],
+      [0.136604,0.116466,0.17882],
+      [0.148481,0.116453,0.195574],
+      [0.155402,0.117229,0.191941],
+      [0.131789,0.108127,0.169087],
+      [0.125681,0.098051,0.157649],
+      [0.148902,0.119878,0.188447],
+      [0.165881,0.131609,0.209403],
+      [0.101151,0.081254,0.12861],
+      [0.107889,0.078044,0.129977],
+      [0.133843,0.093527,0.159246],
+      [0.15351,0.110638,0.185496],
+      [0.200333,0.146832,0.243441],
+      [0.126947,0.098485,0.158563],
+      [0.17354,0.137875,0.219112],
+      [0.142149,0.091724,0.164236],
+      [0.193892,0.138191,0.232742],
+      [0.169797,0.120919,0.201899],
+      [0.206373,0.148967,0.249376],
+      [0.203,0.149787,0.246951],
+      [0.192546,0.137457,0.232353],
+      [0.151197,0.109505,0.183127],
+      [0.118595,0.087798,0.14312]
+    ],
+    "finding": "Middle GU alone flipped 10/48 vs 5/48 for middle down. Peak local joint errors L37, L38, L31. Late down alone retained Top-1 but lost half the ordered Top-5 matches. Region lengths differ; not a causal ranking per layer."
+  },
+  "protocol": {
+    "topology": "A0",
+    "kv": "q8_0",
+    "profile": "global",
+    "overlap": false,
+    "draft": "DFly2.1 dynamic_fp8, beam=1, post-norm",
+    "domains": [
+      "code",
+      "zh",
+      "math",
+      "en"
+    ],
+    "ids_sha256": "c6ec90d06f702bb6dd4b3d02e4a0e1f37153b009fd3ba1154f4feddfbd702ade",
+    "profiles_sha256": "4eb4add59bef7303907ca12d4bb6d2466223c35555ff751fe54a7060e981478f",
+    "quality": "L30 fixed raw prompts, 48 teacher-forced labels per domain, 120832 logits per row, FP64 scores. Unpruned first round at 24 and 48, rewind before continuing. Reject-only screen; not ab_runner blind documents, needles or CI.",
+    "strict_each": {
+      "min_top1": 0.99,
+      "min_ordered_top5": 0.93,
+      "max_abs": 0.5,
+      "max_row_relative_l2": 0.02,
+      "max_ppl_ratio": 1.01
+    },
+    "user_each": {
+      "min_top1": 0.98,
+      "max_relative_delta_nll": 0.01,
+      "first_al_no_drop": true
+    },
+    "speed": "First 24 input IDs; 17 outputs incl. prefill tip, 16 timed per domain. K1 decoded tok/s, K8 verified positions/s replaying serial IDs, full and online committed tok/s. Sum tokens / sum wall; rollout AL = timed tokens / rounds, distinct from matched first AL. Short descriptive runs only.",
+    "long": "Q8_0 session allocated at 32768 or 131072, chunk 128, 24 zh prefill IDs and 5 outputs. Capacity RSS only, not full-context fill or recall.",
+    "memory": "Compare matched owner maps. Separate payload from native host charge incl. reserve and metadata and measured maxrss_KiB. net_floor_gib = (same-slot W4 payload + common reserve - total candidate charge)/2^30. Target >=15 GiB."
+  },
+  "initial_live_w4": {
+    "path": "build-l37/w4s/screen.jsonl",
+    "speed_path": "build-l37/w4/speed.jsonl",
+    "cap": 512,
+    "kv_bytes": 26050560,
+    "slots": [1190,4120,15682],
+    "host_charge": 59863598272,
+    "payload": 57232023552,
+    "owner_sha256": "f59022c8db812a005419c985bd478aaf6a3cc767061046c3efb9368bfebd26cb",
+    "screen_sha256": "01ec1457d1d4825d5b484ca29c05adf7165bfb4cdcda62f28236caecf0e422cd",
+    "speed_sha256": "675af6222ce61e431361f53cfcbde8a6f79387e2aba28c368f5367bc8d36b8b2",
+    "logits_sha256": {
+      "code": "2f5c575af314da52169917e1cbdbc5441d0e5649a9d0421baa958a7f335e4840",
+      "zh": "33f5b0fe82be9b112ede0a76b68a7ec9e1c2b9a1eab71b209b107d6bce1002cb",
+      "math": "64fa91e96b9380c108e2ac8f50fa1cefe1139aa1fa85b79c266d26fc31872e42",
+      "en": "770ca3ea5d07f16f808c02aad969ecaa162f0dc0fd5b84685b75f74cce777f6b"
+    },
+    "first_24_48": {
+      "code": [8,7],
+      "zh": [1,1],
+      "math": [2,2],
+      "en": [2,3]
+    },
+    "first_al": 3.25,
+    "screen": {
+      "load_s": 23.192021815,
+      "jobs": [9627,6794,8791,7662],
+      "vram_peak_bytes": [15928668160,16061341696],
+      "samples": 1462,
+      "maxrss_KiB": 56154244,
+      "min_available_bytes": 3855622144,
+      "plain_forward_cmp": "All four .f32 arrays identical with/without first-round probes."
+    },
+    "speed": {
+      "load_s": 26.437387693,
+      "vram_peak_bytes": [15928651776,16059252736],
+      "samples": 2364,
+      "maxrss_KiB": 56154728,
+      "min_available_bytes": 3422343168,
+      "columns": [
+        "k1_us",
+        "k8_us",
+        "full_us",
+        "online_us",
+        "full_rounds",
+        "online_rounds"
+      ],
+      "timed_tokens": 64,
+      "by_domain": {
+        "code": [1034765.182,417094.699,427814.922,476391.059,2,3],
+        "zh": [1035037.704,353099.333,1399073.422,766296.302,8,8],
+        "math": [1047135.817,412939.987,678391.323,568119.519,4,4],
+        "en": [1006110,359108.77,1535363.877,946852.68,10,10]
+      },
+      "note": "Pre-instrumentation W4 speed run has slot counts but no separate owner dump. Do not impute the screen owner hash to this speed leg.",
+      "rates": {
+        "k1": 15.52249430219743,
+        "k8": 41.498005668418784,
+        "full": 15.839061105757366,
+        "online": 23.20808591761051
+      },
+      "al_full_online": [2.6666666666666665,2.56]
+    }
+  },
+  "live": {
+    "cal": {
+      "quality": null,
+      "speed": null,
+      "rss_32768": null,
+      "rss_131072": null
+    },
+    "hyr": {
+      "quality": null,
+      "speed": null,
+      "rss_32768": null,
+      "rss_131072": null
+    },
+    "w4": {
+      "rss_32768": null,
+      "rss_131072": null
+    }
+  },
+  "tests": {
+    "native": "oak: HY4_CHECK_GRID + HY4_REFINEMENT, scalar grid/map parity, m=1..8 F32/QDQ, identity and refined vs W4, damaged width/CRC, short and long residuals, frozen routing PASS. Truncated 40-layer moments rejected.",
+    "report": "Windows python -B -m unittest engine.kernels.test_a70r_pack bench.test_ab_runner bench.mixedbit_report_test: 26 passed. Also 10 aligned quota header fixtures and 3 malformed cases, Git Bash -n, W4 profile bank/owner SHA reconstruction and ledger arithmetic. Not a live candidate result.",
+    "build": "HIP benchmark linked and W4 measured before final log schema additions; updated native binary not yet built."
+  },
+  "interruption": {
+    "first_attempt": "PID 174384 interrupted, only partial files were observed; never evaluated.",
+    "second_attempt": "--progressive then --check-cal, build-l37/full-pack.log. Last observation 13:26:33 CST: logged 10240 completed; .part.175636 25930039296 bytes and .part.175636.hyr 28209336320 bytes. Neither length proves record count or publication.",
+    "w432": "First W4 attempt stopped by idle guard (exit 75); retry last observed waiting for lock. No result recovered.",
+    "last_error": "SSH to oak-direct:22 timed out before authentication, including Git origin. Final publication and verification unknown. No inference made from lost client status."
+  },
+  "offline_budget": {
+    "scope": "Arithmetic only; no paired peak RSS, live allocation, or net savings claimed. W4 screen owner reproduced byte-for-byte from train_orders / owner_a0. 32K and 128K slots are requested caps only. HYR column subtracts its full 2704 MiB reservation but not HYCB metadata and loader differences.",
+    "columns": [
+      "cap",
+      "gpu0",
+      "gpu1",
+      "cold",
+      "w4_payload",
+      "cal_payload",
+      "payload_delta_gib",
+      "delta_less_hyr_reservation_gib"
+    ],
+    "rows": [
+      [512,1190,4120,15682,57232023552,37307603456,18.5560622215271,15.9154372215271],
+      [32768,1140,4110,15742,57450995712,37450343936,18.627058506011963,15.986433506011963],
+      [131072,900,4120,15972,58290388992,37997515776,18.899210929870605,16.258585929870605]
+    ]
+  },
+  "reproduction": {
+    "cwd": "Dedicated oak worktree with b048e7a or later and ROCm 10.2 on PATH/LD_LIBRARY_PATH. Run from repo root under HY4_SAFE_CORES=9 taskset -c 0-8,12-20. PY = L0-oracle-and-spec/.small/bin/python; MODEL and CACHE as above. Confirm no old writer, no swap, and match moments SHA before packing. Do not replace any published file.",
+    "build": [
+      "make -j4 -C engine/target build/safe",
+      "make -j3 -C engine/core build/pack_mixedbit",
+      "make -j4 -f bench/mixedbit_live.mk"
+    ],
+    "pack_if_both_files_absent": "engine/target/build/safe engine/core/build/pack_mixedbit \"$MODEL\" \"$CACHE\" --progressive build-l37/moments",
+    "verify": "engine/target/build/safe engine/core/build/pack_mixedbit \"$MODEL\" \"$CACHE\" --check-pair build-l37/moments",
+    "live": "bash bench/mixedbit_oak.sh FORMAT MODE OUT [DOMAIN] (fresh OUT for every run; FORMAT=w4/cal/hyr, MODE=screen/speed/32768/131072. Use one domain per HYR run if needed; never increase GPU timeout.)",
+    "score": [
+      "$PY -B bench/mixedbit_report.py screen W4/ids CAL --w4 W4",
+      "$PY -B bench/mixedbit_report.py speed W4/ids CAL --w4 W4",
+      "$PY -B bench/mixedbit_report.py long W4/ids CAL --cap 32768 --w4 W4",
+      "$PY -B -m engine.kernels.a70r_pack banks \"$CACHE\" --owner CAL/screen.i8 --topology A0"
+    ],
+    "note": "Use matching MODE directories, repeat at 131072, and supply all four per-domain directories instead of CAL for a split candidate. Only compare runs with identical owner, inputs and cap. For 128K W4 admission failure, omit --w4 on long and report charge floor, not a measured RSS delta."
+  }
+}
