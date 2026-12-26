@@ -1,5 +1,6 @@
 #include "../prefill/engine.hpp"
 #include "readback.hpp"
+#include "decode.hpp"
 #include "../core/expert_morph.hpp"
 #include "../kernels/cold_mixedbit.hpp"
 #include <cmath>
@@ -10,6 +11,27 @@ constexpr int batch = max_batch, wide = 64*256, dense_width = 13824;
 
 string prefix(int i) { return "model.layers."+to_string(i)+"."; }
 string tag(int i) { return "L"+to_string(i)+"."; }
+
+enum class Veto { off, all, uncertain };
+
+Veto l10_veto() {
+    const char* arg = std::getenv("HY4_L10_VETO");
+    if (!arg || !std::strcmp(arg,"0")) return Veto::off;
+    if (!std::strcmp(arg,"1")) return Veto::all;
+    if (!std::strcmp(arg,"auto")) return Veto::uncertain;
+    throw std::invalid_argument("HY4_L10_VETO: 0 | 1 | auto");
+}
+
+// L10 is an untuned logit lens. In auto mode only challenge uncertain
+// draft slots; history injections have no corresponding confidence.
+unsigned candidates(Veto veto, const Round& block, int k) {
+    if (veto == Veto::all) return (1u<<(k-1))-1;
+    if (!block.drafted || block.injected) return 0;
+    unsigned mask = 0;
+    for (int j = 0; j < k-1; ++j)
+        if (block.draft.confidence[j] < block.veto_confidence) mask |= 1u<<j;
+    return mask;
+}
 
 // Bounded to one executable per SWA layer. The first invocation for each
 // split count warms the exact kernel path; the next captures and launches.
@@ -253,6 +275,18 @@ struct Stage {
         if (r.trace && i < 3) r.dump(tag(i)+"streams",a.streams.p,width*4);
     }
 
+    // The head consumes streams read-only; its scratch is dead before the
+    // next layer. A false veto only forgoes lookahead: even the last live
+    // row still traverses all layers and emits its real final argmax.
+    int screen(const Run& probe, Tokens tokens, unsigned candidates) {
+        head(probe);
+        screen_mask(a.logits.p,tokens,a.rejected.p,probe.k,probe.s);
+        unsigned mask;
+        probe.copy(&mask,a.rejected.p,sizeof(mask),hipMemcpyDeviceToHost,probe.s);
+        probe.wait(probe.s);
+        return screen_width(mask & (candidates | screen_invalid),probe.k+1);
+    }
+
     void head(const Run& r) {
         r.timed(Profile::ihc,[&] {
             hyper(r,"model.hc_head.hc_head_",true);
@@ -303,6 +337,7 @@ struct Target::Impl {
     std::shared_ptr<uint64_t> epoch = std::make_shared<uint64_t>(1);
     std::unique_ptr<HeadReadback> readback;
     bool overlap;
+    const Veto veto = l10_veto();
     int last = 0, chunk;
     Stage& tail() { return back ? *back : front; }
 
@@ -324,7 +359,7 @@ struct Target::Impl {
         routing.drain(front.queue.s,back ? back->queue.s : nullptr);
     }
 
-    vector<float> forward(Run r, Tokens ids, bool output, vector<int>* predictions = nullptr) {
+    vector<float> forward(Run& r, Tokens ids, bool output, vector<int>* predictions = nullptr) {
         r.overlap = overlap && !r.profile;
         front.cache.bind(r);
         auto& t = tail();
@@ -341,7 +376,23 @@ struct Target::Impl {
             front.cache.embed_rows(table,ids,front.a.streams.p,r.k,r.s,r.pos,
                                    front.a.branch.p,front.a.position.p,bool(back));
         });
-        for (int i = 0; i < front.end; ++i) front.layer(r,i,&history);
+        // Only A0 has a local head at L10. Do not truncate API logits,
+        // prompt tiles, the relaxed margin path or an independent screen.
+        auto* block = veto != Veto::off && predictions && !back && r.k >= 4
+                    ? VerifyBlock::active(r.stats) : nullptr;
+        unsigned mask = block && !block->screen_us ? candidates(veto,*block,r.k) : 0;
+        for (int i = 0; i < front.end; ++i) {
+            front.layer(r,i,&history);
+            if (i == 10 && mask) {
+                auto start = Clock::now();
+                Run probe = r;
+                --probe.k; // row j scores draft j+1
+                int live = front.screen(probe,ids,mask);
+                block->screen_us = elapsed(start);
+                block->pruned_rows = r.k-live;
+                r.k = live;
+            }
+        }
         if (back) {
             bridge(r,*bounce,front.a.streams.p,t,a.streams.p,r.k*4*width*sizeof(float));
             for (int i = t.first; i < t.end; ++i) t.layer(r,i,&history);
@@ -507,7 +558,10 @@ vector<float> Target::append_impl(const vector<int>& ids, Profile* prof, Trace t
     impl_->last = 0;
     try {
         auto result = impl_->forward(r,batch_ids,true,predictions);
+        // L0..10 wrote the full tile into the guarded rings. Only the
+        // surviving prefix has complete KV and a matching final capture.
         cache.high_water = std::max(cache.high_water,length());
+        impl_->history.resize(r.pos+r.k);
         impl_->last = r.k;
         return result;
     } catch (...) {
@@ -537,18 +591,14 @@ int Target::screen(const int* ids, int rows) {
         auto& a = t.a;
         embed(t.w.bf("model.embed_tokens.weight",vocab*width),tokens,a.streams.p,r.k,r.s);
         for (int i = t.first; i < t.end; ++i) t.layer(r,i,nullptr);
-        t.head(r);
-        screen_mask(a.logits.p,tokens,a.rejected.p,r.k,r.s);
-        unsigned mask;
-        r.copy(&mask,a.rejected.p,sizeof(mask),hipMemcpyDeviceToHost,r.s);
-        r.wait(r.s);
-        if (stats.cold_jobs || stats.copies != 1 || stats.bytes != sizeof(mask))
+        int live = t.screen(r,tokens,~0u);
+        if (stats.cold_jobs || stats.copies != 1 || stats.bytes != sizeof(unsigned))
             throw std::logic_error("unexpected host traffic during VRAM screen");
         // Logical rollback: only guard rows and unsealed/new groups were
         // touched. Exact append rewrites them before they become visible.
         auto& high = impl_->front.cache.high_water;
         high = std::max(high,r.pos+r.k);
-        return screen_width(mask,rows);
+        return live;
     } catch (...) {
         rewind(0);
         throw;

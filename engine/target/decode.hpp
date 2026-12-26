@@ -4,6 +4,8 @@
 #include "../kernels/moe.hpp"
 #include "../runtime/hybrid.hpp"
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 
 namespace hy4::target {
@@ -23,7 +25,8 @@ struct Round {
     int position, anchor, committed;
     runtime::Chain draft{}, pre_norm{}, greedy{};
     int beam = 1, budget = 1, leaf_slot = -1, sibling = -1;
-    bool leaf_hit = false;
+    bool leaf_hit = false, clipped_hit = false;
+    float veto_confidence = 0;
     bool drafted = false, audited = false, bypassed = false;
     int suffix_order = 0, shared = 0, agreement = 0;
     int proposed_rows = 1, pruned_rows = 0, injected = 0, relaxed = 0;
@@ -33,6 +36,21 @@ struct Round {
     std::vector<AppendTrace> appends;
     StepStats stats;
     double forecast_bytes = 0, price = 0, draft_us = 0, readback_us = 0, verify_us, wall_us;
+};
+
+// greedy() is also used for prompt tiles. Mark only a speculative main
+// append, never prefill, serial decode, a sibling or a standalone API call.
+// The pointer is borrowed only by the synchronous target/routing thread.
+struct VerifyBlock {
+    inline static thread_local Round* current = nullptr;
+    Round* previous = current;
+    explicit VerifyBlock(Round& r) { current = &r; }
+    VerifyBlock(const VerifyBlock&) = delete;
+    VerifyBlock& operator=(const VerifyBlock&) = delete;
+    ~VerifyBlock() { current = previous; }
+    static Round* active(const StepStats* stats) {
+        return current && stats == &current->stats ? current : nullptr;
+    }
 };
 
 struct Generation {
@@ -134,13 +152,13 @@ struct DraftGate {
 // Estimate opportunity cost from committed throughput, excluding prefill.
 struct Forecast {
     double one = 300, extra = 200, price = .017, draft_ms = 4;
-    void panels(size_t jobs, int rows) {
+    void panels(size_t jobs, double rows) {
         if (rows == 1) one = .75*one + .25*jobs;
         else extra = .75*extra + .25*std::clamp((jobs-one)/(rows-1),0.,double(routes*41));
     }
     OnlinePrior prior;
     double panel_ms = .14, fixed_ms = 40;
-    void timing(const StepStats& s, int rows, double us) {
+    void timing(const StepStats& s, double rows, double us) {
         if (s.cold_jobs && s.cpu_us > 0)
             panel_ms = .75*panel_ms + .25*s.cpu_us/(1000*s.cold_jobs);
         if (us > s.cpu_us)
@@ -158,11 +176,14 @@ struct Forecast {
         return c;
     }
     void observe(const Round& r, bool online) {
-        panels(r.stats.cold_jobs,int(r.predictions.size()));
+        // A vetoed row still paid for 10 of 41 MoEs. Do not charge its
+        // panels to the K1 anchor when an entire suffix was cut.
+        double rows = r.predictions.size()+r.pruned_rows*(10./41);
+        panels(r.stats.cold_jobs,rows);
         if (online) {
             prior.observe(r);
             // A sibling is a separate append, not another packed row.
-            if (!r.leaf_hit) timing(r.stats,int(r.predictions.size()),r.verify_us);
+            if (!r.leaf_hit) timing(r.stats,rows,r.verify_us);
         }
         if (r.drafted) draft_ms = .75*draft_ms + .25*r.draft_us/1000;
         if (r.wall_us > 0)
@@ -187,10 +208,10 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
     auto& output = result.tokens;
     output.reserve(count);
     result.rounds.reserve(count-1);
-    // Every backend must classify all exact rows before commit, even
-    // rejected suffixes. Never let a short packet reach plan.accepted().
+    // Require one final prediction per live row, including rejected rows.
+    // Only an explicitly screened suffix may be absent.
     int append_id = 0;
-    auto greedy = [&](const std::vector<int>& ids, StepStats& stats, Round* round = nullptr,
+    auto greedy = [&](std::vector<int> ids, StepStats& stats, Round* round = nullptr,
                       bool sibling = false) {
         std::vector<int> top;
         if (round && !sibling && opt.margin > 0 && round->drafted && ids.size() > 1 &&
@@ -210,6 +231,12 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
                     round->relaxed = 1;
             }
         } else top = target.greedy(ids,&stats);
+        if (round && !sibling && round->pruned_rows) {
+            int live = round->proposed_rows-round->pruned_rows;
+            if (live < 1 || live > int(ids.size()) || target.length() != round->position+live)
+                throw std::logic_error("invalid screened prefix");
+            ids.resize(live);
+        }
         if (top.size() != ids.size() || std::any_of(top.begin(),top.end(),
                 [](int id){ return unsigned(id) >= runtime::vocab; }))
             throw std::runtime_error("invalid target predictions");
@@ -232,6 +259,7 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
     };
     Forecast forecast;
     DraftGate gate;
+    float veto_confidence = .90f;
     auto started = Clock::now();
     // One producer for every physical row. A full bulk tip includes its own
     // post-norm capture and recall; never rewind a ring to replay that row.
@@ -332,6 +360,7 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         r.agreement = plan.agreement;
         r.price = cost.tokens_per_ms;
         r.proposed_rows = plan.rows;
+        r.veto_confidence = veto_confidence;
         if (opt.cascade && plan.rows > 1) {
             // The screen sees a read-only proposal. It may only shorten the
             // exact append, never write history or supply a committed token.
@@ -345,7 +374,11 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         }
         r.forecast_bytes = cost.cold_bytes[plan.rows-1];
         auto verify = Clock::now();
-        r.predictions = greedy({plan.ids,plan.ids+plan.rows},r.stats,&r);
+        {
+            VerifyBlock block(r);
+            r.predictions = greedy({plan.ids,plan.ids+plan.rows},r.stats,&r);
+        }
+        plan.rows = int(r.predictions.size());
 
         // Proposals exclude EOS. The last emitted argmax (correction or
         // bonus) is the next pending anchor, not a cached input this round.
@@ -355,6 +388,11 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
             while (r.committed < plan.rows && plan.ids[r.committed] == r.predictions[r.committed-1])
                 ++r.committed;
         }
+        r.clipped_hit = r.pruned_rows && r.committed == plan.rows &&
+                        r.predictions.back() == plan.ids[plan.rows];
+        // Only a full match up to and including the challenged token
+        // proves a false veto. Back off within this request, not globally.
+        if (r.clipped_hit) veto_confidence *= .75f;
         if (r.committed < plan.rows) target.rewind(r.position+r.committed);
         // Lazy, ancestor-only verification: never present a sibling to
         // linear SWA, DSA or Engram as a descendant of the rejected branch.
@@ -379,6 +417,22 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         if (!publish(r.committed)) break;
     }
     result.decode_us = us(started);
+    if (const char* flag = std::getenv("HY4_BLOCK_STATS"); flag && std::string(flag) == "1") {
+        size_t panels = 0, screened = 0, cut = 0, hits = 0;
+        double screen = 0, cpu = 0, waits = 0;
+        for (const auto& r : result.rounds) {
+            panels += r.stats.cold_jobs;
+            cpu += r.stats.cpu_us;
+            waits += r.stats.wait_us;
+            screened += r.screen_us > 0;
+            screen += r.screen_us;
+            cut += r.pruned_rows;
+            hits += r.clipped_hit;
+        }
+        std::fprintf(stderr,"hy4 block: panels=%zu cpu_ms=%.1f wait_ms=%.1f screens=%zu "
+                     "screen_ms=%.1f cut_rows=%zu clipped_hits=%zu\n",
+                     panels,cpu/1000,waits/1000,screened,screen/1000,cut,hits);
+    }
     return result;
 } catch (...) {
     // A failed draft, ACK callback, or output validation is not a reusable
