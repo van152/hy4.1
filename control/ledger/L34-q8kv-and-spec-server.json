@@ -1,0 +1,270 @@
+{
+  "lane": "L34-q8kv-and-spec-server",
+  "branch": "exp/L34-q8kv-and-spec-server",
+  "base": "9130599c882bc682ed7f3c268f3e709ff6d5baf5",
+  "code_commit": "fdf6e885f76cfa8a73c3e26971d1ff968046980b",
+  "status": "partial_cpu_verified_gpu_blocked",
+  "decision": "Q8_0 is the serving configuration default, not yet a qualified long-context recommendation. Cross-format logits differ. Losslessness must compare speculative and K1 tokens under the same KV, weights and placement.",
+  "scope": {
+    "host": "oak-direct",
+    "date_local": "2026-12-26",
+    "root": "/mnt/z/aiproject/hy4-infra/wt/L34-q8kv-and-spec-server",
+    "checkpoint": "/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4",
+    "HY4_SAFE_CORES": 9,
+    "cpus": "0-8,12-20",
+    "target_sha256": "815cdba96a9f3a7ca5deeb95779b4fceb5320d89494b89f956c8b02fa0446c01",
+    "profiles_sha256": "4eb4add59bef7303907ca12d4bb6d2466223c35555ff751fe54a7060e981478f"
+  },
+  "live_gpu": {
+    "runs": 0,
+    "blocker": "Shared gpu.lock.meta.json stat: EINVAL. Required gpu_lock.py opens it for writing before exec; direct flock alone cannot meet the launcher requirement. No helper bypass or metadata repair.",
+    "idle_sample": {"local":"12:16:33+08:00","source":"engine/core/gpu_idle.sh","card1_MiB_busy_pct":[57,4],"card2_MiB_busy_pct":[729,0]},
+    "quality_4096": null,
+    "quality_32768": null,
+    "needle_recall_32768": null,
+    "hot_slot_delta": null,
+    "reinvest_tok_s_delta": null,
+    "sse_tok_s": {"openai":{"code":null,"math":null,"zh":null,"structured":null},"anthropic":{"code":null,"math":null,"zh":null,"structured":null}},
+    "speculative_vs_same_target_k1_exact": null,
+    "zh_tok_s": {"off":null,"always":null,"auto":null},
+    "speed_targets_verified": false
+  },
+  "changes": {
+    "entry": "bin/hy4-server --text-only --profile code",
+    "defaults": "serve, serve-text, check-bypass: HY4_KV=q8_0 HY4_REINVEST=1 HY4_GREEDY=device HY4_VEFF=online HY4_DRAFT=auto. Explicit overrides win. No profile forced.",
+    "worker": "Resident post-RMSNorm DFly; require post/vision handshake. W4 text-only excludes ViT and rejects images. HY4_SERVER_STATS=1 emits per-turn counters to stderr.",
+    "bypass": "Per request EWMA of extra committed tokens (initial 1, alpha .5); <=.25 backs off 4/8/16 eligible calls then probes. Preserve strong suffixes; no domain lookup.",
+    "controls": "HY4_DRAFT=off keeps DFly resident for K1; always disables gate; check runs fresh K1 before serve-text and compares whole blocks before publishing, no prefix reuse. check-bypass compares both policies on one CLI load."
+  },
+  "cpu_reference": {
+    "kind": "Real checkpoint, CPU FP32 oracle math; KV rounding via engine/kv.hpp pack_block and KVView::load. Not HIP inference. 42 layers: 12 DSA Q8 latent + BF16 rotary tail, 30 SWA BF16 for q8_0.",
+    "metric": "engine.target.compare.metrics(actual,reference,True). Top1, top5_ordered and top5_set count matching positions, top5_hits counts shared IDs out of 5 per position. max_abs over all reported logits. SHA256 over raw float32.",
+    "short_note": "5 positions, vocabulary 120832, 4 intra-op threads within safe mask; FP32 logits hash equals oracle/golden.json full.",
+    "needle_method": "engine.prefill.bench.make_prompt, seed 917, depth 0.2. Paired little-endian int32 IDs differ only at answer_offset (zero-based): blue 9629 vs green 8826. Only 4096 blue ran; no green or 32K model result.",
+    "blue4096_method": "9 intra-op threads, 128-query tiles, oracle DSA selection and SWA mask, all layers. Last 8 positions only (4088..4095 x 120832); strict next-token hit requires argmax 9629. No paired recall claim.",
+    "needle_harness": "Ignored engine/target/build/cpu_needle.py 4096 blue q8_0 bf16 fp32; SHA256 7a750a72faeb1130ad3886d269c380e3294e6af54d91aa6b9eecf4c7bf590235. Raw arrays 4096_blue_{format}.npy on oak only.",
+    "short": {
+      "ids": [802,8778,299,12749,341],
+      "rows": 5,
+      "logits_sha256": {
+        "fp32": "9c5a3dc606f71f2842796ae6b97c75b3854f3698d05061dd275f2e0f936d9e89",
+        "bf16": "cbdb0c77cd65b6a6d5a2d0a5d384c705c6731ecaec7f0538b001dd6351889247",
+        "q8_0": "4524f59caf743cd782aee5cbe0742162e9b9846662dc0777eec6fd4ac6434ec7"
+      },
+      "comparisons": {
+        "bf16_vs_fp32": {
+          "max_abs": 1.3788535594940186,
+          "mean_abs": 0.12502794280597268,
+          "rel_l2": 0.056887272630104846,
+          "top1": 5,
+          "top5_ordered": 4,
+          "top5_set": 4,
+          "top5_hits": 24
+        },
+        "q8_0_vs_fp32": {
+          "max_abs": 1.1289701461791992,
+          "mean_abs": 0.08329793371076227,
+          "rel_l2": 0.041058735874486704,
+          "top1": 5,
+          "top5_ordered": 4,
+          "top5_set": 4,
+          "top5_hits": 24
+        },
+        "q8_0_vs_bf16": {
+          "max_abs": 1.1779873967170715,
+          "mean_abs": 0.11381538820656104,
+          "rel_l2": 0.051597841455284586,
+          "top1": 5,
+          "top5_ordered": 4,
+          "top5_set": 5,
+          "top5_hits": 25
+        }
+      }
+    },
+    "inputs": {
+      "4096": {
+        "answer_offset": 832,
+        "blue_green_sha256": ["d94d9c327139c51bbdb0f64693b28140dd078c55eb41dc3219b880be56dadcfb","d878390808ef546cdd68ab18499cfde69d509f630d876d65761abe9836494072"]
+      },
+      "32768": {
+        "answer_offset": 6566,
+        "blue_green_sha256": ["4d9fac92b0b2085e84c8fddc441d818dd8cfee601405dbc22225aeb1839e3db6","f888caa2fd899484329a829d4aa6dd5d7f6dbbfd947742e933f132472ea5a29c"]
+      }
+    },
+    "blue_4096": {
+      "rows": 8,
+      "strict_next_token": "0/1 each: newline (198), blue ranked second.",
+      "argmax_all_formats": [4962,373,269,15819,321,94715,341,198],
+      "formats": {
+        "q8_0": {
+          "logits_sha256": "a52eaaef3583ea37f810d4c69e92dbf688511f6bf25565eefb1c32329f1af101",
+          "cpu_wall_s": 603.722,
+          "last_top5": [198,9629,775,30558,220],
+          "last_logits_top1_blue_green": [20.643753051757812,20.255884170532227,10.993806838989258]
+        },
+        "bf16": {
+          "logits_sha256": "ce3e568825ae5595e8fa53a4379aba9877eca7eade157276487af8cb0e751cfd",
+          "cpu_wall_s": 728.62,
+          "last_top5": [198,9629,220,775,30558],
+          "last_logits_top1_blue_green": [20.667482376098633,20.381933212280273,11.430013656616211]
+        },
+        "fp32": {
+          "logits_sha256": "d9049f3ec73150054f8fed3f6cbef7df49bec11af3e679dfa99a8b929b218072",
+          "cpu_wall_s": 672.06,
+          "last_top5": [198,9629,220,775,30558],
+          "last_logits_top1_blue_green": [20.719219207763672,19.70236587524414,10.94063663482666]
+        }
+      },
+      "comparisons": {
+        "q8_0_vs_bf16": {
+          "max_abs": 2.621257781982422,
+          "mean_abs": 0.2059648237735125,
+          "rel_l2": 0.08446932487482516,
+          "top1": 8,
+          "top5_ordered": 2,
+          "top5_set": 5,
+          "top5_hits": 37
+        },
+        "q8_0_vs_fp32": {
+          "max_abs": 4.4683637619018555,
+          "mean_abs": 0.2109889895775901,
+          "rel_l2": 0.08740152805232727,
+          "top1": 8,
+          "top5_ordered": 1,
+          "top5_set": 5,
+          "top5_hits": 37
+        },
+        "bf16_vs_fp32": {
+          "max_abs": 2.340949535369873,
+          "mean_abs": 0.21334441740337118,
+          "rel_l2": 0.08345053419728315,
+          "top1": 8,
+          "top5_ordered": 4,
+          "top5_set": 6,
+          "top5_hits": 37
+        }
+      }
+    },
+    "blue_green_32768": null
+  },
+  "cpu_placement": {
+    "kind": "CPU plan_placement + mock HIP, real 132-shard/2213-tensor manifest. Not residency, READY or throughput. A0 W4, 20992 experts x 3649536 B, resident draft, no ViT. RAM cap 57 GiB.",
+    "mock_free_bytes": [17036009472,16398204928],
+    "mla_columns": ["fp32_B","bf16_B","q8_0_B","saved_vs_bf16_B"],
+    "mla_4096": [396361728,198180864,174587904,23592960],
+    "mla_32768": [941912064,470956032,282212352,188743680],
+    "columns": ["gpu0_slots","VII_slots","host_charge_B"],
+    "delta": "BF16 and frozen Q8 match where feasible. GPU0 +6 at 4K, +52 CLI at 32K including residual room (credit alone buys 51). 32K text only reinvested Q8 fits this snapshot; 166530112 B host slack. No fitted text baseline at 32K.",
+    "route_replay": {
+      "kind": "L5 held-out owner hits, not speed. Order: code, math, zh.",
+      "routes": [156128,159408,102992],
+      "frozen_4096": [109910,114845,79165],
+      "reinvest_4096": [109954,114877,79208],
+      "frozen_32768": [108771,113672,78386],
+      "reinvest_32768": [109225,114034,78695],
+      "trace_sha256": "62acbc94b0a63584ca53ae8fb01f2b3dc49a900fd187d72b72afc80456fb40d9"
+    },
+    "planner_cases": 80,
+    "profiles": ["code","math","zh","global","prefix"],
+    "code": {
+      "cli_4096": {
+        "fp32": [1096,4125,60289946304],
+        "ring": 32,
+        "bf16": [1151,4125,60088849600],
+        "q8_frozen": [1151,4125,60088849600],
+        "q8_reinvest": [1157,4125,60066912960]
+      },
+      "text_4096": {
+        "fp32": [1096,4125,60826817216],
+        "ring": 32,
+        "bf16": [1151,4125,60625720512],
+        "q8_frozen": [1151,4125,60625720512],
+        "q8_reinvest": [1157,4125,60603783872]
+      },
+      "cli_32768": {"fp32":"RAM cap","ring":32,"bf16":[1006,4125,60795178688],"q8_frozen":[1006,4125,60795178688],"q8_reinvest":[1058,4125,60605047744]},
+      "text_32768": {"fp32":"RAM cap","ring":7,"bf16":"RAM cap","q8_frozen":"RAM cap","q8_reinvest":[1058,4125,61036753856]}
+    }
+  },
+  "bypass_evidence": {
+    "fixed_trace": "Replay only: L29 online width_commit qc/qm/qs/wd1/wm1/ws1 no skips; qz and wz1 each skip rounds 6-9 (1-based), all width 2 commit 1. Repeated traces, not independent speed samples.",
+    "q8_cpu": {
+      "kind": "CPU audit on L29 raw prompts (not chat templates). FP32 target math with Q8_0 KV. Full 42-layer causal forward on prompt + 16 candidate IDs. Score only until the first mismatch, never use labels past it as valid continuations.",
+      "draft": "Post-RMSNorm hidden + DSA taps 25/29/33/37/41 truncated at each prefix. oracle.extensions.draft with a8=True, autoregressive 7-step logit correction. Cross-check cached vs standard draft at offset 0. first_hits_mask is the 1st proposal vs next Q8 target at each valid anchor.",
+      "replay": "Native runtime::hybrid / OnlinePrior / DraftGate with initial Forecast costs, not live timings. always means gate disabled. These are proposal/target label replays, not a K1 vs packed-verify execution or a speed test.",
+      "columns": ["rounds","verify_rows","draft_calls","skips","skipped_first_hits"],
+      "artifacts": "Ignored engine/target/build/cpu_zh.py (substitute domain and output filename), q8_{domain}.json and zh34 on oak; L29 prompts from control/ledger/L29-a0-dfly-live-sprint.json.",
+      "domains": {
+        "zh": {
+          "l29_matching_prefix": 4,
+          "q8_next_if_diverged": 795,
+          "anchors": 4,
+          "first_hits": 2,
+          "first_hits_mask": "1010",
+          "data_sha256": "8319f85314319a33f7ae162951e4989e6c93f49c0bea97349d851a3bcb6bd641",
+          "always": [2,5,2,0,0],
+          "auto": [2,5,2,0,0]
+        },
+        "code": {
+          "l29_matching_prefix": 17,
+          "anchors": 16,
+          "first_hits": 15,
+          "first_hits_mask": "1111101111111111",
+          "data_sha256": "dc125909283d96f24bf825142569a6a2546b077008917c908a07bd1235597b99",
+          "always": [5,17,4,0,0],
+          "auto": [5,17,4,0,0]
+        },
+        "math": {
+          "l29_matching_prefix": 17,
+          "anchors": 16,
+          "first_hits": 16,
+          "first_hits_mask": "1111111111111111",
+          "data_sha256": "96fd6eb6f47c0fef09e36c25f6fc093fd56d709ec649e496ec5c52cd93f2f622",
+          "always": [3,16,3,0,0],
+          "auto": [3,16,3,0,0]
+        },
+        "structured": {
+          "l29_matching_prefix": 17,
+          "anchors": 16,
+          "first_hits": 16,
+          "first_hits_mask": "1111111111111111",
+          "data_sha256": "7df07ed8e9ca062e7ca7383d508f4e859eb409c94ef273e79c76a58b5feef906",
+          "always": [3,17,3,0,0],
+          "auto": [3,17,3,0,0]
+        }
+      },
+      "zh_correction_method": "L29 zh diverged at zero-based output 4 (historical ID 478, Q8 CPU 795). Re-fed each 17-way target argmax vector as candidates for the next causal forward until a longer prefix matched. Each count is a verified input prefix; q8_target_ids includes the following prediction. Not independent K1. Memory guard interrupted after six passes, no completed follow-up DFly audit. Only completed proposal rows count.",
+      "zh_corrected": {
+        "corrected_anchor_counts": [5,6,7,8,9,11],
+        "q8_target_ids": [478,11110,1426,73280,795,50874,57934,4427,49484,790,478,2983],
+        "final_logits_sha256": "960e6af4358c3b30f732fdad0d5fdb7dece59720fa9b5068efa67810e3ff25f6",
+        "replay": null
+      }
+    }
+  },
+  "cpu_regression": {
+    "native": "ROCm 10.2 build + make -C engine/target cpu-check + engine/server/test_spec.cpp PASS: rollback, K1 mismatch rejection, cancellation, gate recovery, suffix, Q8 budgeting.",
+    "python": {"passed":54,"skipped":1,"skip":"optional SDK","suites":["engine/server","control.test_recovery","bench.test_wire"]},
+    "loopback": {
+      "kind": "python -m engine.server with real tokenizer, synthetic fixture34 target using native drive and worker. Not bin/hy4-server GPU results.",
+      "address": "127.0.0.1:58829",
+      "apis": ["/v1/chat/completions","/v1/messages"],
+      "requests": 8,
+      "paired_input_tokens": {"code":45,"math":45,"zh":38,"structured":51},
+      "each": {"checked_ids":17,"bypasses":4,"multi_token_blocks":4},
+      "paired_text_and_usage_equal": true,
+      "pre_norm_rejected": true,
+      "sigint_and_port_closed": true
+    }
+  },
+  "next": [
+    "Resolve shared lock metadata and launch policy; recheck idle on both cards and use guarded 30s leases. Keep 9-core affinity and loopback only.",
+    "Separate true 4096/32768 prompts and paired needle runs from HY4_CAPACITY-only placement A/B. Compare Q8 frozen vs reinvested with equal prompts and profile; log actual slots and decode tok/s.",
+    "Use separate HY4_DRAFT=check and timed auto/always/off runs; python -m engine.server.sse_probe --port 8080 --domain zh --tokens 17 (also code/math/structured). Record both APIs, TTFT, E2E, (output-1)/(wall-first text), worker rounds and skips. No fixture or historical speeds substituted."
+  ],
+  "cleanup": {
+    "closed_loopback_ports": [60911,58829],
+    "lane_server_processes": 0,
+    "verified_local": "12:41:51+08:00",
+    "cpu_followup": "Stopped owned continuation at wrap-up; retained six completed correction passes only."
+  }
+}
