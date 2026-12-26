@@ -2,7 +2,7 @@
   "lane": "L38-hugepages-prefill-and-hip-vit-server",
   "branch": "exp/L38-hugepages-prefill-and-hip-vit-server",
   "base": "56e285ad5f5e734320af88f72f5866e2728868dc",
-  "code_commit": "57e76d6454800cf830349087d95314a7f339df28",
+  "code_commit": "d78f821011cc287c03ef36cd91f6783b08168b7c",
   "status": "PARTIAL: live HIP loopback passed on both APIs. Real W4 THP samples failed replay parity; no verified peak RSS for these runs. Incomplete 32K; no TTFT or recall claim.",
   "host": {
     "name": "oak-direct",
@@ -15,6 +15,11 @@
     "cpu": "HY4_SAFE_CORES=9 taskset -c 0-8,12-20; native safe verified 1ff1ff and singleton OpenMP places 0..8. No delegated user cpuset; process affinity, not a cpuset-isolation claim.",
     "gpu": "engine/core/gpu_idle.sh before + inside flock -x /home/oak/aiproj_linux/qwen4-infra2-cache/gpu.lock timeout 60s. Each card <3072 MiB and <=30% busy. No system THP changes.",
     "memory": "systemd-run --user --scope MemoryHigh=56G MemoryMax=57G MemorySwapMax=0. Read back 60129542144/61203283968/0 bytes. This ceiling and admission charge are not measured process peak RSS."
+  },
+  "capture": {
+    "file": "L38-oak-telemetry.json",
+    "sha256": "b196fc48e288a30f4f15d1dc4181a4520ea5186ff7bd4d5106abf004ab00e95a",
+    "scope": "Separate evidence attachment, eight stdout/stderr captures ordered within each operation, excluding blank lines and local task wrappers. Lost output is not a zero measurement. The speed8 shell completed, but every child failed parity."
   },
   "artifacts_sha256": {
     "target_base": "100abb409a31d7dbae70b4e99ac4ce66f952ed18d3bdd418b09d02bb9013ce3f",
@@ -31,7 +36,7 @@
       "off": "c406b76 2 MiB aligned, HY4_THP=0 MADV_NOHUGEPAGE",
       "on": "c406b76 2 MiB aligned, HY4_THP=1 (default) MADV_HUGEPAGE"
     },
-    "protocol": "target MODEL speed 8; W4 global, A0, HY4_BASE_SLOTS=1500,4060, HY4_GREEDY=device HY4_GRAPH=0 HY4_OVERLAP=0 HY4_LOAD_TRACE=1. Five seed rows then 64 K1 positions and eight K8 blocks per load. CPU microseconds are totals, not per token.",
+    "protocol": "target MODEL speed 8; W4 global, A0, HY4_BASE_SLOTS=1500,4060, HY4_GREEDY=device HY4_GRAPH=0 HY4_OVERLAP=0 HY4_LOAD_TRACE=1. Reported chunk=0, reinvest=1, capacity=512. Five seed rows then 64 K1 positions and eight K8 blocks per load. CPU microseconds are totals, not per token.",
     "smaps": "Matched private writable arena in /proc/PID/smaps at load, plus /proc/self/smaps trace for c406b76. Size = Rss for the arena in each sample. Sample order as recorded; not randomized. The six aligned VMA counts matched the target's own smaps trace exactly.",
     "expert_slots": [1500,4060,15432],
     "arena_bytes": 56319639552,
@@ -91,7 +96,14 @@
     "speed3": {
       "positions": 24,
       "accepted": 0,
-      "status": "No completed paired telemetry recovered. First baseline and off loads hit 60 s amid high concurrent I/O; on attempt not confirmed."
+      "status": "No completed paired telemetry recovered. First baseline and off loads hit 60 s amid high concurrent I/O; on attempt not confirmed.",
+      "manual_replay": {
+        "attachment": "L38-w4-replay.sh",
+        "sha256": "e9f3b06c6a25662fba7c128fcc270dbb80204ee2fe07852717bd3d2d0fdc455c",
+        "use": "On oak-direct: bash L38-w4-replay.sh. Needs the existing SHA-checked target.base and target.thp in this lane, effective nine-core cpuset and bounded memory. Uses the arena-only artifact, not later hardening. Never changes global policy.",
+        "checks": "base/off/on/on/off/base, native top1 + same trajectory across loads, exact private VMA, Linux child ru_maxrss after wait (even for a normally exited failing child), separate scope high water and native peak. Reject missing, overflowing or failed samples. A timeout can still prevent a peak report.",
+        "validation": "Bash syntax + offline collector/aggregation fixtures only. No new hardware run."
+      }
     }
   },
   "prefill": {
@@ -113,7 +125,8 @@
         [32768,6566,"4d9fac92b0b2085e84c8fddc441d818dd8cfee601405dbc22225aeb1839e3db6"]
       ]
     },
-    "timing": "warm_ttft_s = one unaudited 42-layer run after load/init through final argmax. segmented_ttft_s = host start through first-token record including admission, loads and iHC checkpoints. Active sums include boundary I/O, not load/queue. router_ready includes queued owner work plus D2H; CPU residual and remaining peer wait are inside MoE.",
+    "timing": "warm_ttft_s = one unaudited 42-layer run after load/init through final argmax. segmented_ttft_s = host monotonic start before first launch through native CLOCK_MONOTONIC at argmax, including admissions, loads and iHC checkpoints; excludes final logits file and log delivery. Active sums include boundary I/O, not load/queue. router_ready includes queued owner work plus D2H; CPU residual and remaining peer wait are inside MoE.",
+    "matrix": {"requested_cells":18,"complete_42_layer_cells":0,"warm_ttft_cells":0,"segmented_ttft_cells":0,"recall_trials":0},
     "completed": [],
     "warm_ttft_s": null,
     "segmented_ttft_s": null,
@@ -133,7 +146,11 @@
       "router_ready_s": 138.595839,
       "moe_path_s": 128.283888,
       "io_wait_s": 1.497458,
-      "hits": [857300,8483971,2717353]
+      "hits": [857300,8483971,2717353],
+      "hit_order": ["GPU0","VII including streamed","CPU"],
+      "cold": 382919,
+      "streamed": 98295,
+      "profile_note": "Of 314.793005 s active, 44.03% was owner work through router/input D2H and 40.75% the MoE path. Not router kernel time. Already over a 60 s lease across these 12 intervals; no extrapolation to warm TTFT."
     },
     "profile_32k": {
       "layers": [0,2],
@@ -151,7 +168,9 @@
       "conclusion": "cmp of pilot and candidate matched. Candidate slower with higher I/O wait. No causal speed claim. HY4_PREFILL_OVERLAP=1 opt-in only, default original order. Candidate measured before final opt-in switch."
     },
     "interruptions": ["16K/256 split [0,4) and [0,3) timed out (124), no accepted interval.", "4K/512 split baseline [0,8) timed out (124). No final 4K CLI or grid output recovered.", "Lost SSH session during [24,26) after one exit 75. No final logits, no greedy prediction. Required 32K totals: 368640 ranked and 967680 evicted."],
-    "replay": "HY4_KV=q8_0 HY4_CHUNK=512 HY4_COLD_FORMAT=w4 HY4_COLD=split python engine/prefill/bench.py needle --length 32768 --segment 2 --control-word green. Select segment width for 60s leases; do not count timeouts or project partial layers. Final run.sh enforces control/oak_scope.sh scope_ok and therefore needs cpuset delegation not present during the earlier independent harness runs."
+    "replay": "HY4_SAFE_CORES=9 HY4_KV=q8_0 HY4_CHUNK=512 HY4_COLD_FORMAT=w4 HY4_COLD=split taskset -c 0-8,12-20 python engine/prefill/bench.py needle --length 32768 --segment 2 --checkpoint blue32",
+    "recovery": "Default W4 prefix placement only. Uses a private binary copy, checks its SHA-256 plus prompt, config, index, latest iHC digest, shard stat identity (not full weight hashes), placement and GPU PCI order. Repeat a failed run with its tag; a smaller segment is allowed. Success retains result.json and prefill.f32 in build/checkpoint-TAG. Use --word green with a different tag for a changed needle. Resumed runs do not report TTFT. An uninterrupted segmented TTFT with checkpointing includes digest/manifest work. The historical [0,24) pilot series predates this mechanism and was not converted to a checkpoint.",
+    "admission": "run.sh requires a verified nine-core cpuset and bounded memory scope per control/oak_scope.sh, either pre-existing or delegated. The original independent harness could verify process affinity and memory limits, not cpuset isolation."
   },
   "vision": {
     "status": "PASS for the two measured inline samples, not a latency guarantee for other sizes or full HTTP generation.",
@@ -206,9 +225,10 @@
     "fallback": "Real codec + red PNG with missing HIP library injected: auto CPU features exactly equal forced CPU. Strict HIP failed; cancelled HIP propagated without CPU retry."
   },
   "checks": {
-    "oak": "make -C engine/core cpu-check; make -C engine/prefill all check (pilot); 32 server tests with 1 optional skip. Final prefill option, cold-format readback, launcher and HIP device-name check not live revalidated after loss of SSH.",
-    "offline": "Windows: 32 server tests with native CPU test_decode (5 optional skips), 44 handoffs and 28 rollback cases; 6 vision routing and 4 benchmark accounting tests passed. Zig 0.14.1 host history=10x32768, 162 schedules, AVX2 max_abs=0, 24576 exact m=1..8, L5 2122816 routes. Linux x86_64 objects compiled with local test HIP/OpenMP declarations, not a final ROCm link.",
+    "oak": "make -C engine/core cpu-check; make -C engine/prefill all check (pilot); 32 server tests with 1 optional skip. Later arena cleanup, opt-in overlap, native clock, cold-format/PCI checks, checkpointing, launcher and HIP device-name check were not live revalidated after loss of SSH.",
+    "offline": "Windows: 32 server tests with native CPU test_decode (5 optional skips), 44 handoffs and 28 rollback cases; 6 vision routing and 17 benchmark accounting/recovery tests passed, including synthetic 32K scoring (not model recall). Bash gates checked with stubs, not a real cgroup. Zig 0.14.1 host history=10x32768, 162 schedules, AVX2 max_abs=0, 24576 exact m=1..8, L5 2122816 routes. Linux x86_64 objects compiled with local test HIP/OpenMP declarations, not a final ROCm link.",
+    "offline_pipe": "Separate Windows checks: six ctypes name-query cases in auto/strict mode. Native test_decode pipe and HTTP loopback, real PNG/JPEG parsing, mocked tokenizer/preprocess/towers: both APIs passed HIP selection, CPU fallback, forced CPU, strict 503, recovery and zero cache. Not evidence of GPU execution or model latency.",
     "arena_boundaries": "Local ad hoc extracted allocation body with simulated OS calls: 512 possible 4 KiB offsets x 3 sizes x 5 modes x 4 fault cases = 30720. Includes prefix/suffix unmap failure cleanup (aac3173, after the live A/B). Not a Linux THP measurement."
   },
-  "blocker": "SSH to oak-direct (192.168.137.63:22) timed out after local background tasks lost contact. Remote logs beyond last received outputs unknown; no restart or out-of-band intervention."
+  "blocker": "Local runtime restart lost five outstanding tasks. SSH to oak-direct (192.168.137.63:22) repeatedly timed out before authentication; Windows Ethernet IPv4 neighbor remained Incomplete. No claim about remote completion or cause. No reboot or out-of-band intervention."
 }
