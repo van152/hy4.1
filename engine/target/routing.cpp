@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <numeric>
+#include <immintrin.h>
 
 namespace hy4::target {
 void merge_shards(float*, const float*, const float*, bool, int, Stream);
@@ -130,35 +131,81 @@ struct Layer {
 
 } // namespace
 
+// Sixteen disjoint stripes give a cheap lower bound on the 16th
+// score. Keep ties, and use a second bound for resident-only backfill.
+// Both partial sorts therefore see every possible winner.
+static int candidates(const float* prob, const float* bias, const int* cold,
+                      float* score, int* order) {
+    static_assert(routes == 16 && experts % routes == 0);
+    const auto missing = _mm256_set1_ps(-INFINITY);
+    __m256 any[2]{missing,missing}, hot[2]{missing,missing};
+    auto invalid = _mm256_setzero_ps();
+    for (int i = 0; i < experts; i += 16) {
+        for (int j = 0; j < 2; ++j) {
+            int e = i+8*j;
+            auto s = _mm256_add_ps(_mm256_loadu_ps(prob+e),_mm256_loadu_ps(bias+e));
+            auto mask = _mm256_castsi256_ps(_mm256_loadu_si256(
+                reinterpret_cast<const __m256i*>(cold+e)));
+            any[j] = _mm256_max_ps(any[j],s);
+            hot[j] = _mm256_max_ps(hot[j],_mm256_blendv_ps(missing,s,mask));
+            auto abs = _mm256_andnot_ps(_mm256_set1_ps(-0.f),s);
+            invalid = _mm256_or_ps(invalid,_mm256_cmp_ps(abs,_mm256_set1_ps(INFINITY),_CMP_NLT_UQ));
+            _mm256_storeu_ps(score+e,s);
+        }
+    }
+    if (_mm256_movemask_ps(invalid)) throw std::runtime_error("nonfinite router score");
+    auto floor = [](__m256 a, __m256 b) {
+        float lane[8];
+        _mm256_storeu_ps(lane,_mm256_min_ps(a,b));
+        return _mm256_set1_ps(*std::min_element(lane,lane+8));
+    };
+    auto high = floor(any[0],any[1]), low = floor(hot[0],hot[1]);
+    int count = 0;
+    for (int e = 0; e < experts; e += 8) {
+        auto mask = _mm256_castsi256_ps(_mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(cold+e)));
+        auto cut = _mm256_blendv_ps(high,low,mask);
+        unsigned bits = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(score+e),cut,_CMP_GE_OQ));
+        for (; bits; bits &= bits-1) order[count++] = e+__builtin_ctz(bits);
+    }
+    return count;
+}
+
 static void select_routes(const float* logits, const float* bias, int* ids, float* gains,
                           const int* cold, bool probabilities = false, int keep = 12) {
     float prob[experts], score[experts];
     int order[experts];
-    std::iota(order,order+experts,0);
-    for (int i = 0; i < experts; ++i) {
-        if (!std::isfinite(logits[i])) throw std::runtime_error("nonfinite router logit");
-        prob[i] = probabilities ? logits[i] : 1.f/(1.f+std::exp(-logits[i]));
-        score[i] = prob[i]+bias[i];
-        if (!std::isfinite(score[i])) throw std::runtime_error("nonfinite router score");
+    int count = experts;
+    if (cold && probabilities) {
+        count = candidates(logits,bias,cold,score,order);
+    } else {
+        std::iota(order,order+experts,0);
+        for (int i = 0; i < experts; ++i) {
+            if (!std::isfinite(logits[i])) throw std::runtime_error("nonfinite router logit");
+            prob[i] = probabilities ? logits[i] : 1.f/(1.f+std::exp(-logits[i]));
+            score[i] = prob[i]+bias[i];
+            if (!std::isfinite(score[i])) throw std::runtime_error("nonfinite router score");
+        }
     }
+    const float* p = probabilities ? logits : prob;
     auto better = [&](int a,int b) {
         return score[a] == score[b] ? a < b : score[a] > score[b];
     };
     if (cold) {
         // Keep the strongest routes regardless of location. Fill the rest
         // from resident panels before charging the missing-mass budgets.
-        std::partial_sort(order,order+keep,order+experts,better);
-        std::partial_sort(order+keep,order+routes,order+experts,[&](int a,int b) {
+        std::partial_sort(order,order+keep,order+count,better);
+        std::partial_sort(order+keep,order+routes,order+count,[&](int a,int b) {
             if ((cold[a] < 0) != (cold[b] < 0)) return cold[a] < 0;
             return better(a,b);
         });
     } else std::partial_sort(order,order+routes,order+experts,better);
     std::sort(order,order+routes);
     float total = 0;
-    for (int j = 0; j < routes; ++j) total += prob[order[j]];
+    for (int j = 0; j < routes; ++j) total += p[order[j]];
     for (int j = 0; j < routes; ++j) {
         ids[j] = order[j];
-        gains[j] = (prob[ids[j]]/(total+1.e-20f))*3.998f;
+        gains[j] = (p[ids[j]]/(total+1.e-20f))*3.998f;
     }
 }
 

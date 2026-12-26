@@ -1,4 +1,7 @@
 #include "dispatch.hpp"
+#ifdef HY4_TURBO_HIP
+#include "turbo.hpp"
+#endif
 #include "../target/cold.hpp"
 #include <future>
 #include <iostream>
@@ -64,6 +67,41 @@ struct Gpu {
     }
 };
 
+// Gains come back in expert ID order, not score order. Spend the first
+// part of the mass budget on DDR misses, the remainder on the global tail.
+void trim(const Schedule::Owners& owner, const int* ids, float* gains, float cold, float total) {
+    int order[routes];
+    std::iota(order,order+routes,0);
+    std::sort(order,order+routes,[&](int a,int b) {
+        return gains[a] == gains[b] ? a < b : gains[a] < gains[b];
+    });
+    float mass = std::accumulate(gains,gains+routes,0.f), drop = 0;
+    if (!(mass > 0)) return;
+    for (int j : order) {
+        if (drop+gains[j] > mass*cold || gains[j] >= .10f*mass) break;
+        if (owner[ids[j]] == host) {
+            drop += gains[j];
+            gains[j] = 0.f;
+        }
+    }
+    for (int j : order) {
+        if (drop+gains[j] > mass*total || gains[j] >= .10f*mass) break;
+        drop += gains[j];
+        gains[j] = 0.f;
+    }
+    for (int j = 0; j < routes; ++j) gains[j] *= mass/(mass-drop);
+}
+
+float budget(const char* key, float fallback) {
+    auto arg = std::getenv(key);
+    if (!arg) return fallback;
+    char* end;
+    float value = std::strtof(arg,&end);
+    if (end == arg || *end || !(value >= 0.f && value < 1.f))
+        throw std::invalid_argument(string(key)+": expected fraction in [0,1)");
+    return value;
+}
+
 void bind_feeder() {
     int place = omp_get_num_places()-1;
     if (place < 0 || place < omp_get_max_threads()) return;
@@ -77,6 +115,11 @@ void bind_feeder() {
 } // namespace
 
 struct Dispatch::Impl {
+    bool enabled;
+    cold::GatePolicy gate = cold::prefill_policy();
+    float cold_cap = budget("HY4_PP_COLD",.30f), tail_cap = budget("HY4_PP_TAIL",.40f);
+    bool trace = std::getenv("HY4_PP_TRACE");
+    double cpu_us = 0, peer_us = 0, schedule_us = 0, rest_us = 0;
     Policy policy;
     Stats& stats;
     const Placement& placement;
@@ -91,8 +134,8 @@ struct Dispatch::Impl {
     Queue dma{1};
     Slot slots[2];
 
-    Impl(Weights w, int k, int first, int end, Policy mode, Stats& counters)
-        : policy(mode), stats(counters), placement(w.m.placement()), table(layers*experts), mid(k*routes*dim),
+    Impl(Weights w, int k, int first, int end, Policy mode, Stats& counters, bool turbo)
+        : enabled(turbo), policy(mode), stats(counters), placement(w.m.placement()), table(layers*experts), mid(k*routes*dim),
           part(mid.size()), out(k*dim), ids(k*routes),
           host_data(k*(experts+2*dim+routes)*sizeof(float)),
           local(0,k), vii(1,k) {
@@ -126,12 +169,16 @@ struct Dispatch::Impl {
     }
     ~Impl() { (void)hipSetDevice(1); }
 
-    void stream(const Schedule& a, int l, int k) {
+    void stream(const Schedule& a, int l, int k, bool async = false) {
         auto m = vii.begin(l,k,a.peer,vii.x.p,gains,vii.out.p);
         auto s = vii.queue.s;
         size_t bytes = k*dim*sizeof(float);
         HY4_HIP(hipMemcpyAsync(vii.x.p,input,bytes,hipMemcpyHostToDevice,s));
-        gpu_tiles(m,a.hot_tiles,s);
+#ifdef HY4_TURBO_HIP
+        if (async) peer_tiles(m,vii.x.p,k,a.hot_tiles,s);
+        else
+#endif
+            gpu_tiles(m,a.hot_tiles,s);
         for (size_t i = 0; i < a.packets.size(); ++i) {
             auto& slot = slots[i%2];
             const auto& packet = a.packets[i];
@@ -145,13 +192,15 @@ struct Dispatch::Impl {
         }
         gpu_reduce(m,k,s);
         HY4_HIP(hipMemcpyAsync(peer,vii.out.p,bytes,hipMemcpyDeviceToHost,s));
-        sync(s);
+        if (!async) sync(s);
     }
 
-    void residual(const Schedule& a, int l, int k) {
+    void residual(const Schedule& a, int l, int k, bool turbo = false) {
         MoE m{nullptr,a.cpu.jobs.data(),input,gains,mid.data(),part.data(),out.data(),
               nullptr,table.data()+l*experts};
-        cold[l].grouped(a.cpu.jobs,k,m,a.offsets,a.mask.data());
+        if (turbo && gate.up_rows)
+            cold::gate_grouped(m,a.offsets,a.mask.data(),k,gate);
+        else cold[l].grouped(a.cpu.jobs,k,m,a.offsets,a.mask.data());
     }
 
     void crossover(int l) {
@@ -195,8 +244,20 @@ struct Dispatch::Impl {
         sync(r.s);
         stats.ready_us += elapsed(start); // prior queued owner work plus D2H
         start = Clock::now();
-        for (int t = 0; t < k; ++t)
-            choose(router+t*experts,bias[l],ids.data()+t*routes,gains+t*routes);
+        bool turbo = enabled && k >= 128 && !sweep;
+        const auto& owners = placement.owner[l-1];
+        std::exception_ptr failure;
+        #pragma omp parallel for if(turbo)
+        for (int t = 0; t < k; ++t) {
+            try {
+                choose(router+t*experts,bias[l],ids.data()+t*routes,gains+t*routes);
+                if (turbo) trim(owners,ids.data()+t*routes,gains+t*routes,cold_cap,tail_cap);
+            } catch (...) {
+                #pragma omp critical
+                failure = std::current_exception();
+            }
+        }
+        if (failure) std::rethrow_exception(failure);
         if (sweep) {
             if (placement.cold_format == ColdFormat::mixedbit)
                 throw std::invalid_argument("stream crossover requires W4");
@@ -204,7 +265,9 @@ struct Dispatch::Impl {
             crossover(l);
             start = Clock::now();
         }
-        Schedule a(k,ids.data(),placement.owner[l-1],policy);
+        Schedule a(k,ids.data(),owners,turbo && policy == Policy::split ? Policy::cpu : policy,
+                   false,turbo ? gains : nullptr);
+        if (trace) schedule_us += elapsed(start);
         stats.cold += a.cold;
         stats.streamed += a.streamed;
         stats.hits[0] += a.local.hits;
@@ -213,23 +276,47 @@ struct Dispatch::Impl {
         auto m = local.begin(l,k,a.local,x,gains,merged);
         gpu_tiles(m,int(a.local.jobs.size()),local.queue.s);
         gpu_reduce(m,k,local.queue.s);
-        auto feeder = std::async(std::launch::async,[&] {
+        // With no panel DMA to feed, queue the entire VII pass including
+        // readback before entering OpenMP. No extra thread on core zero.
+        std::future<void> feeder;
+        if (turbo && !a.streamed) stream(a,l,k,true);
+        else feeder = std::async(std::launch::async,[&] {
             bind_feeder();
             stream(a,l,k);
         });
-        residual(a,l,k);
-        feeder.get();
+        auto begin = Clock::now();
+        residual(a,l,k,turbo);
+        auto cold_us = elapsed(begin);
+        if (feeder.valid()) feeder.get();
+        else {
+            sync(vii.queue.s);
+            HY4_HIP(hipSetDevice(0));
+        }
+        if (trace) {
+            cpu_us += cold_us;
+            peer_us += elapsed(begin)-cold_us;
+        }
+        begin = Clock::now();
         for (int i = 0; i < k*dim; ++i) peer[i] += out[i];
         HY4_HIP(hipMemcpyAsync(local.x.p,peer,bytes,hipMemcpyHostToDevice,r.s));
         sync(local.queue.s);
         add_shard(local.x.p,merged,k,r.s);
         sync(r.s);
         stats.moe_us += elapsed(start);
+        if (trace) {
+            rest_us += elapsed(begin);
+            if (l == layers-1) {
+                std::cerr << "pp @" << r.pos << " k=" << k << " sched=" << schedule_us/k
+                          << " cpu=" << cpu_us/k << " wait7=" << peer_us/k << " merge=" << rest_us/k
+                          << " us/tok ";
+                cpu_us = peer_us = schedule_us = rest_us = 0;
+            }
+        }
     }
 };
 
-Dispatch::Dispatch(Weights w, int k, int first, int end, Policy m, Stats& stats)
-    : p(std::make_unique<Impl>(w,k,first,end,m,stats)) {}
+Dispatch::Dispatch(Weights w, int k, int first, int end, Policy m, Stats& stats, bool turbo)
+    : p(std::make_unique<Impl>(w,k,first,end,m,stats,turbo)) {}
 Dispatch::~Dispatch() = default;
 void Dispatch::rebind(const Model& model) { p->bind(model,1,layers); }
 void Dispatch::run(const Run& r, int l, const float* logits, const float* x, float* y, bool sweep) {
