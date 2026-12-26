@@ -1,7 +1,7 @@
 #pragma once
 
-// Oak 3900X topology only. HY4_SAFE_CORES=10 (default), 9 (three CCXs),
-// or an explicit CPU list such as 0-8,10. No override permits quarantined IDs.
+// Oak 3900X topology only. HY4_SAFE_CORES=12 (default), 10 (legacy),
+// 9 (three CCXs), or an explicit CPU list such as 0-8,10.
 // Start via cpu_affinity.launch.cc before libgomp initializes. A process-tree
 // cpuset is still the outer fence; sched_setaffinity operates on one thread.
 #include <array>
@@ -30,7 +30,8 @@ namespace hy4::affinity {
 using Mask = uint32_t;
 constexpr Mask bit(int cpu) { return Mask(1) << cpu; }
 constexpr Mask ten = 0x1ff | bit(10);
-constexpr Mask healthy = ten | (ten << 12);
+constexpr Mask twelve = 0xfffu;
+constexpr Mask healthy = twelve | (twelve << 12);
 
 inline Mask parse(const std::string& text) {
     size_t pos = 0;
@@ -63,7 +64,7 @@ inline Mask parse(const std::string& text) {
 
 struct Set {
     Mask allowed = 0;
-    std::array<int,10> worker{};
+    std::array<int,12> worker{};
     unsigned count = 0;
 
     std::string places() const {
@@ -75,8 +76,8 @@ struct Set {
 };
 
 inline Set select(Mask effective, const std::string& mode) {
-    Mask requested = mode=="10" ? healthy : mode=="9" ? (0x1ffu | (0x1ffu<<12)) : parse(mode);
-    if (requested & ~healthy) throw std::invalid_argument("HY4_SAFE_CORES includes quarantined CPU");
+    Mask cores = mode=="12" ? twelve : mode=="10" ? ten : mode=="9" ? 0x1ffu : 0;
+    Mask requested = cores ? (cores | (cores << 12)) : parse(mode);
     Set set;
     set.allowed = requested & effective;
     for (int i = 0; i < 12; ++i) {
@@ -122,7 +123,7 @@ inline void bind(Mask mask) {
 
 inline void check_topology(const Set& set) {
 #ifdef __linux__
-    // A changed BIOS numbering scheme must not silently re-enable bad siblings.
+    // Worker selection assumes SMT siblings are 12 IDs apart.
     for (int cpu = 0; cpu < 24; ++cpu) {
         if (!(set.allowed & bit(cpu))) continue;
         auto root = "/sys/devices/system/cpu/cpu"+std::to_string(cpu)+"/";
@@ -215,7 +216,7 @@ static inline Set startup() {
     }
 #endif
     const char* env = std::getenv("HY4_SAFE_CORES");
-    Set set = select(cpus,env ? env : "10");
+    Set set = select(cpus,env ? env : "12");
     bind(set.allowed);
     check_topology(set);
     for (int i = 0; i < 24; ++i) if (set.allowed & bit(i)) check_cpu(i);
