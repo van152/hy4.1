@@ -10,7 +10,19 @@ __device__ inline float2 pair(const uint16_t* p, int i) {
     return make_float2(bf(w & 65535), __uint_as_float(w & 0xffff0000u));
 }
 
+enum class Access { indirect, contiguous_bf16, contiguous_q8 };
+
+template<Access A>
 __device__ inline float2 cached(MLA p, int id, int i) {
+    if constexpr (A == Access::contiguous_bf16)
+        return pair(static_cast<const uint16_t*>(p.cache.data)+id*576,i);
+    if constexpr (A == Access::contiguous_q8) {
+        auto& row = static_cast<const Q8Row*>(p.cache.data)[id];
+        if (i >= 256) return pair(row.rope,i-256);
+        auto& b = row.block[i/16];
+        int j = 2*(i%16);
+        return make_float2(float(b.d)*b.q[j],float(b.d)*b.q[j+1]);
+    }
     const auto& c = p.cache;
     if (c.format == KVFormat::fp32)
         return static_cast<const float2*>(c.data)[id*288+i];
@@ -107,7 +119,7 @@ __global__ void expand_strip(MLA p, int queries) {
     }
 }
 
-template<bool Sparse, bool Single = false>
+template<bool Sparse, bool Single = false, Access A = Access::indirect>
 __global__ void splits(MLA p) {
     __shared__ float factor;
     __shared__ int slot[tile];
@@ -118,26 +130,30 @@ __global__ void splits(MLA p) {
     if constexpr (!Sparse) {
         if (p.position) length = *p.position+1;
     }
-    if (t < tile) {
-        int i = rank*tile+t;
-        if constexpr (Sparse) {
-            int id = p.ids[blockIdx.z*2048+i];
-            slot[t] = id >= 0 && id < length ? id : -1;
-        } else {
-            slot[t] = causal_slot(length,p.window,p.cache.capacity,i);
+    constexpr bool dense = A != Access::indirect;
+    int valid = min(tile,max(0,length-rank*tile));
+    if constexpr (!dense) {
+        if (t < tile) {
+            int i = rank*tile+t;
+            if constexpr (Sparse) {
+                int id = p.ids[blockIdx.z*2048+i];
+                slot[t] = id >= 0 && id < length ? id : -1;
+            } else {
+                slot[t] = causal_slot(length,p.window,p.cache.capacity,i);
+            }
         }
+        __syncthreads();
     }
-    __syncthreads();
     auto q = reinterpret_cast<const float2*>(p.absorbed+h*576);
     for (int i = t/32; i < tile; i += 8) {
-        int id = slot[i];
+        int id = dense ? (i < valid ? rank*tile+i : -1) : slot[i];
         float s = 0;
         if (id >= 0) {
             // Three-way unrolling spills on gfx906 in the bundled build.
             #pragma unroll 2
             for (int d = 0; d < 288; d += 32) {
                 int j = lane+d;
-                auto k = cached(p,id,j);
+                auto k = cached<A>(p,id,j);
                 s = fmaf(k.x,q[j].x,fmaf(k.y,q[j].y,s));
             }
         }
@@ -167,10 +183,11 @@ __global__ void splits(MLA p) {
     }
     __syncthreads();
     float a = 0, b = 0;
-    int count = Single ? min(tile,min(length,p.window)) : tile;
+    int count = dense ? valid : Single ? min(tile,min(length,p.window)) : tile;
+    #pragma clang loop unroll_count(dense ? 4 : 1)
     for (int i = 0; i < count; ++i) {
-        if (Single || slot[i] >= 0) {
-            auto v = cached(p,slot[i],t);
+        if (dense || Single || slot[i] >= 0) {
+            auto v = cached<A>(p,dense ? rank*tile+i : slot[i],t);
             a = fmaf(prob[i],v.x,a);
             b = fmaf(prob[i],v.y,b);
         }
@@ -233,14 +250,19 @@ __global__ void expand_value(MLA p) {
 
 void attend(MLA p, int n, int queries, hipStream_t stream) {
     dim3 grid(n,p.heads,queries);
-    if (n == 1) {
-        // Sparse selection always occupies 32 tiles.
-        splits<false,true><<<grid,256,0,stream>>>(p);
-        return;
-    }
-    if (p.ids) splits<true><<<grid,256,0,stream>>>(p);
+    // Before eviction, every valid logical index is its physical slot.
+    // Keep the indirect path for sparse lists, graph positions and rings.
+    bool dense = !p.ids && !p.position && p.length <= p.window;
+    if (dense && p.cache.format == KVFormat::bf16) {
+        if (n == 1) splits<false,true,Access::contiguous_bf16><<<grid,256,0,stream>>>(p);
+        else splits<false,false,Access::contiguous_bf16><<<grid,256,0,stream>>>(p);
+    } else if (dense && p.cache.format == KVFormat::q8_0_v1) {
+        if (n == 1) splits<false,true,Access::contiguous_q8><<<grid,256,0,stream>>>(p);
+        else splits<false,false,Access::contiguous_q8><<<grid,256,0,stream>>>(p);
+    } else if (n == 1) splits<false,true><<<grid,256,0,stream>>>(p);
+    else if (p.ids) splits<true><<<grid,256,0,stream>>>(p);
     else splits<false><<<grid,256,0,stream>>>(p);
-    merge<<<dim3(p.heads,queries),256,0,stream>>>(p,n);
+    if (n > 1) merge<<<dim3(p.heads,queries),256,0,stream>>>(p,n);
 }
 
 template<int B>

@@ -56,13 +56,22 @@ __global__ void pack_lc(const BF* h, const BF* embedding, const BF* gamma,
     int id = !slot ? anchor : blockIdx.x+1 == gridDim.x ? result->proposals.ids[slot-1]
                                                         : parents[blockIdx.x].ids[slot-1];
     const auto* e = embedding+id*width;
-    float inv = inv_rms(e,width,1.e-5f);
+    // With reclaimed VRAM, e lives across PCIe. Retain the first read
+    // through RMS reduction instead of issuing a second dependent fetch.
+    float values[width/256], sum = 0;
+    #pragma unroll
+    for (int j = 0; j < width/256; ++j) {
+        float v = fp(e[256*j+threadIdx.x]);
+        values[j] = v;
+        sum += v*v;
+    }
+    float inv = __fdiv_rn(1.f,__fsqrt_rn(reduce(sum)/width+1.e-5f));
     __shared__ BF input[2*width];
     #pragma unroll
-    for (int j = 0; j < width; j += 256) {
-        int d = j+threadIdx.x;
+    for (int j = 0; j < width/256; ++j) {
+        int d = 256*j+threadIdx.x;
         input[d] = h[d];
-        input[width+d] = bf(fp(e[d])*inv*fp(gamma[d]));
+        input[width+d] = bf(values[j]*inv*fp(gamma[d]));
     }
     // pack_token reads the same stride and lane that wrote each entry.
     pack_token<2*width,256>(input,q,scale,&result->invalid);

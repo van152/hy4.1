@@ -43,10 +43,23 @@ __global__ void roundtrip(const float* x, float* y) {
 
 // Adjacent rows share both the 128-row scale block and every float4
 // activation. Keep single-token GEMV fully parallel for small projections.
-template<int B> constexpr int panel = B >= 4 ? 2 : 1;
+template<int B> constexpr int panel = B >= 2 ? 2 : 1;
+
+__device__ inline float sum_lane0(float x) {
+    // DPP row shifts replace the four intra-row shuffles. Only lane 0
+    // consumes the result, with the same add order on wave32 and wave64.
+    x += __shfl_xor(x,16,32);
+#if defined(__HIP_DEVICE_COMPILE__)
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x),0x108,15,15,true));
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x),0x104,15,15,true));
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x),0x102,15,15,true));
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x),0x101,15,15,true));
+#endif
+    return x;
+}
 
 template<int B>
-__global__ void linear(Linear w, const float* __restrict__ x, float* y) {
+__global__ __launch_bounds__(128) void linear(Linear w, const float* __restrict__ x, float* y) {
     constexpr int rows = panel<B>;
     int lane = threadIdx.x % 32;
     int r = (blockIdx.x*blockDim.x+threadIdx.x)/32*rows;
@@ -91,15 +104,15 @@ __global__ void linear(Linear w, const float* __restrict__ x, float* y) {
     for (int j = 0; j < rows; ++j) {
         #pragma unroll
         for (int t = 0; t < B; ++t) {
-            float v = sum<32>(acc[j][t]);
+            float v = sum_lane0(acc[j][t]);
             if (!lane) y[t*w.rows+r+j] = v;
         }
     }
 }
 template<int B>
 void launch(Linear w, const float* x, float* y, hipStream_t stream, int tiles = 1) {
-    dim3 grid(w.rows/(8*panel<B>),tiles);
-    linear<B><<<grid,256,0,stream>>>(w,x,y);
+    dim3 grid(w.rows/(4*panel<B>),tiles);
+    linear<B><<<grid,128,0,stream>>>(w,x,y);
 }
 } // namespace
 

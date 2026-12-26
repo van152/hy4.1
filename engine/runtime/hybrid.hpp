@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 #include <vector>
 
@@ -248,13 +249,19 @@ HybridPlan span_plan(const SuffixIndex& history, int anchor, const VerifyCost& c
     auto rate = [&](int q, double reward) {
         return reward/(cost.draft_ms+cost.other_ms[q]+cost.cold_bytes[q]/cost.bytes_per_ms);
     };
+    static const bool turbo = [] {
+        const char* v = std::getenv("HY4_SPAN_TURBO");
+        return v && v[0]=='1' && !v[1];
+    }();
     double best = rate(0,1), reward = 1;
     for (int q = 1; q < limit; ++q) {
         const auto& path = d.winner[q-1];
         if (!SuffixIndex::text(path.ids[q-1]) || !std::isfinite(path.logp)) break;
         // Discount saturated LC peaks after actual misses in the same
         // confidence band, including the label at a clipped boundary.
-        double survival = std::exp(1.2*path.logp);
+        // LC and the confidence head see the same hidden row. Temper the
+        // joint score instead of repeatedly charging for correlated misses.
+        double survival = std::exp((turbo ? .78 : 1.2)*path.logp);
         bool agrees = m.order >= 2;
         for (int j = 0; j < q; ++j) {
             agrees = agrees && j < m.n && path.ids[j] == m.ids[j];

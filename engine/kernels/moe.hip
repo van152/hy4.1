@@ -1,11 +1,38 @@
 #include "device.hpp"
+#include <cstdlib>
 
 namespace hy4 {
 namespace {
 constexpr int lanes = 16;
 constexpr int threads = 128;
 
-template<int B, bool Down>
+using Half2 = _Float16 __attribute__((ext_vector_type(2)));
+using Half8 = _Float16 __attribute__((ext_vector_type(8)));
+
+// Pair nibbles 0/4, 1/5, ... so each packed weight needs just one shift
+// and mask per dot2. Only the activation scratch is permuted, not the W4.
+__device__ inline int paired(int i) { return i/8*8+i%4*2+i%8/4; }
+
+__global__ void pack_latent(const float* x, _Float16* packed) {
+    int i = blockIdx.x*threads+threadIdx.x;
+    packed[paired(i)] = _Float16(x[i]);
+}
+
+__device__ inline float dot_w4(uint32_t w, Half8 x) {
+    float acc = 0;
+#if defined(__HIP_DEVICE_COMPILE__)
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        auto v = __builtin_bit_cast(Half2,0x64006400u|((w>>(4*i))&0xf000f));
+        acc = __builtin_amdgcn_fdot2(v-Half2{1032,1032},Half2{x[2*i],x[2*i+1]},acc,false);
+    }
+#else
+    (void)w; (void)x;
+#endif
+    return acc;
+}
+
+template<int B, bool Down, bool Packed = false>
 __global__ __launch_bounds__(threads) void project(MoE p, int first) {
     const Job& j = p.jobs[first + blockIdx.y];
     if (!j.count) return; // masked route in a fixed-grid VRAM screen
@@ -29,13 +56,20 @@ __global__ __launch_bounds__(threads) void project(MoE p, int first) {
 
         #pragma unroll
         for (int b = 0; b < B; ++b) {
-            auto x = (Down ? p.mid + route[b]*dim : p.x + route[b]/routes*dim) + i*8;
+            int offset = (Down ? route[b] : route[b]/routes)*dim + i*8;
             float t = 0, v = 0;
-            #pragma unroll
-            for (int n = 0; n < 8; ++n) {
-                t = fmaf(float(int((wa >> (4*n)) & 15)-8), x[n], t);
-                if constexpr (!Down)
-                    v = fmaf(float(int((wu >> (4*n)) & 15)-8), x[n], v);
+            if constexpr (Packed) {
+                auto x = reinterpret_cast<const Half8*>(Down ? p.mid : p.part)[offset/8];
+                t = dot_w4(wa,x);
+                if constexpr (!Down) v = dot_w4(wu,x);
+            } else {
+                auto x = (Down ? p.mid : p.x)+offset;
+                #pragma unroll
+                for (int n = 0; n < 8; ++n) {
+                    t = fmaf(float(int((wa >> (4*n)) & 15)-8), x[n], t);
+                    if constexpr (!Down)
+                        v = fmaf(float(int((wu >> (4*n)) & 15)-8), x[n], v);
+                }
             }
             a[b] = fmaf(t, sa, a[b]);
             if constexpr (!Down) u[b] = fmaf(v, su, u[b]);
@@ -49,7 +83,12 @@ __global__ __launch_bounds__(threads) void project(MoE p, int first) {
             y = fminf(y, 10.f);
             y *= sigmoid(y) * fmaxf(-10.f, fminf(10.f, up));
         }
-        if (!lane && b < j.count) (Down ? p.part : p.mid)[route[b]*dim + row] = y;
+        if (!lane && b < j.count) {
+            if constexpr (Packed && !Down)
+                reinterpret_cast<_Float16*>(p.mid)[route[b]*dim + paired(row)] = _Float16(y);
+            else
+                (Down ? p.part : p.mid)[route[b]*dim + row] = y;
+        }
     }
 }
 
@@ -97,17 +136,17 @@ __global__ void combine_local(MoE p, uint64_t lo, uint64_t hi) {
     reduce_routes(p,i,unsigned(bits >> (routes*(token%4))));
 }
 
-template<bool Down>
+template<bool Down, bool Packed = false>
 void pass(const Plan& host, MoE p, hipStream_t stream) {
     for (int b = 0; b < 4; ++b) {
         int start = host.offsets[b], count = host.offsets[b+1] - start;
         if (!count) continue;
         dim3 grid(dim*lanes/threads, count);
         switch (b) {
-            case 0: project<1,Down><<<grid,threads,0,stream>>>(p,start); break;
-            case 1: project<2,Down><<<grid,threads,0,stream>>>(p,start); break;
-            case 2: project<4,Down><<<grid,threads,0,stream>>>(p,start); break;
-            case 3: project<8,Down><<<grid,threads,0,stream>>>(p,start); break;
+            case 0: project<1,Down,Packed><<<grid,threads,0,stream>>>(p,start); break;
+            case 1: project<2,Down,Packed><<<grid,threads,0,stream>>>(p,start); break;
+            case 2: project<4,Down,Packed><<<grid,threads,0,stream>>>(p,start); break;
+            case 3: project<8,Down,Packed><<<grid,threads,0,stream>>>(p,start); break;
         }
     }
 }
@@ -158,9 +197,20 @@ void gpu_moe(const Plan& host, MoE p, hipStream_t stream) {
         fp8_tokens(p.x, p.rounded, host.batch, stream);
         p.x = p.rounded;
     }
-    pass<false>(host, p, stream);
-    if (p.rounded) fp8_tokens(p.mid, p.mid, host.batch*routes, stream);
-    pass<true>(host, p, stream);
+    static const bool a16 = [] {
+        const char* v = std::getenv("HY4_W4A16");
+        return v && v[0]=='1' && !v[1];
+    }();
+    if (a16 && p.views && !p.rounded && host.batch >= 3) {
+        // The gate consumes the packed latent before down reuses part.
+        pack_latent<<<host.batch*dim/threads,threads,0,stream>>>(p.x,reinterpret_cast<_Float16*>(p.part));
+        pass<false,true>(host,p,stream);
+        pass<true,true>(host,p,stream);
+    } else {
+        pass<false>(host,p,stream);
+        if (p.rounded) fp8_tokens(p.mid,p.mid,host.batch*routes,stream);
+        pass<true>(host,p,stream);
+    }
     if (host.partial) {
         uint64_t mask[2]{};
         for (const Job& job : host.jobs)
