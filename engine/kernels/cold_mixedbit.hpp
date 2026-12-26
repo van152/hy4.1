@@ -39,6 +39,10 @@ struct GatePolicy {
 GatePolicy gate_policy();
 void gate_first(const Plan& plan, MoE p, GatePolicy policy);
 
+GatePolicy prefill_policy();
+void gate_grouped(MoE p, const std::vector<int>& offsets, const uint16_t* mask,
+                  int batch, GatePolicy policy);
+
 // Bulk prefill jobs are already grouped into <=8-row tiles. Route indices
 // remain relative to the entire chunk, with holes for both GPU owners.
 void grouped(const std::vector<Job>& jobs, int batch, const View* views, MoE p);

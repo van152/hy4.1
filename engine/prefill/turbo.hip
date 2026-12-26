@@ -1,0 +1,404 @@
+#include "turbo.hpp"
+#include "../kernels/device.hpp"
+
+namespace hy4::prefill {
+namespace {
+using H = _Float16 __attribute__((ext_vector_type(8)));
+using F = float __attribute__((ext_vector_type(8)));
+using B = short __attribute__((ext_vector_type(8)));
+using I = signed char __attribute__((ext_vector_type(8)));
+
+// gfx12 compact Wave32: lane%16 provides the A row / B column;
+// lane/16 owns the low or high eight K elements and result rows.
+__device__ inline F mm(H a, H b, F c) {
+#if defined(__gfx1201__)
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a,b,c);
+#else
+    (void)a; (void)b;
+    return c; // Only dispatched on the A0 owner (gfx1201).
+#endif
+}
+
+__device__ inline H half8(const float* x) {
+    return __builtin_convertvector(*reinterpret_cast<const F*>(x),H);
+}
+__device__ inline H bf8(const uint16_t* x) {
+    B v = *reinterpret_cast<const B*>(x);
+    H u;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) u[i] = bf(v[i]);
+    return u;
+}
+
+// Q W_K and context W_V^T share a 16-query tile. The rotated query
+// channels bypass W_K, and the output gate follows W_V, as in mla_tile.
+template<bool Value>
+__global__ void project(MLA p, int rows) {
+    int h = blockIdx.y, l = threadIdx.x%16, part = threadIdx.x/16%2;
+    int col = blockIdx.x*64+threadIdx.x/32*16+l;
+    int src = min(l,rows-1)*p.heads+h;
+    auto w = p.kv_b+h*448*512;
+    F acc{};
+    #pragma unroll 4
+    for (int k = 0; k < (Value ? 512 : 192); k += 16) {
+        int i = k+part*8;
+        H x, y;
+        if constexpr (Value) {
+            x = half8(p.absorbed+src*512+i);
+            y = bf8(w+(192+col)*512+i);
+        } else {
+            x = half8(p.query+src*256+i);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) y[j] = bf(w[(i+j)*512+col]);
+        }
+        acc = mm(x,y,acc);
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        int t = part*8+j;
+        if (t >= rows) break;
+        int head = t*p.heads+h;
+        if constexpr (Value) {
+            int dst = head*256+col;
+            p.output[dst] = acc[j]*sigmoid(p.gate[dst]);
+        } else {
+            auto dst = reinterpret_cast<_Float16*>(p.absorbed)+t*p.heads*576;
+            dst[(col/8*p.heads+h)*8+col%8] = acc[j];
+            if (col < 64) dst[((512+col)/8*p.heads+h)*8+col%8] = p.query[head*256+192+col];
+        }
+    }
+}
+
+__device__ inline int slot(MLA p, int t, int k) {
+    if (p.ids) return p.ids[t*2048+k];
+    return causal_slot(p.length+t,p.window,p.cache.capacity,k);
+}
+
+// Pack a causal slice once for all heads. K is [d/8,slot,8], V is
+// [slot/8,d,8]. The permanent ring/DSA cache is never expanded in place.
+template<bool Q8>
+__global__ void gather(MLA p, int keys, H* v) {
+    __shared__ _Float16 sm[16][520];
+    int t = threadIdx.x, q = blockIdx.y, key = blockIdx.x*16+t/16;
+    int id = slot(p,q,key);
+    auto k = reinterpret_cast<H*>(p.parts)+q*keys*72;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int g = i*16+t%16;
+        H x{};
+        if (id >= 0) {
+            if constexpr (Q8) {
+                auto& block = static_cast<const Q8Row*>(p.cache.data)[id].block[g/4];
+                I bytes;
+                __builtin_memcpy(&bytes,block.q+(g%4)*8,8);
+                x = __builtin_convertvector(bytes,H)*block.d;
+            } else x = bf8(static_cast<const uint16_t*>(p.cache.data)+id*576+g*8);
+        }
+        k[g*keys+key] = x;
+        *reinterpret_cast<H*>(&sm[t/16][g*8]) = x;
+    }
+    if (t%16 < 8) {
+        H x{};
+        if (id >= 0) {
+            auto rope = Q8 ? static_cast<const Q8Row*>(p.cache.data)[id].rope
+                           : static_cast<const uint16_t*>(p.cache.data)+id*576+512;
+            x = bf8(rope+t%16*8);
+        }
+        k[(64+t%16)*keys+key] = x;
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int col = i*256+t;
+        H x;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) x[j] = sm[col/512*8+j][col%512];
+        v[(q*keys/16+blockIdx.x)*1024+col] = x;
+    }
+}
+
+__global__ void scores(MLA p, int keys) {
+    int t = threadIdx.x, lane = t%16, part = t/16%2;
+    int q = blockIdx.z, head = blockIdx.y*16;
+    int key = blockIdx.x*64+t/32*16+lane;
+    auto a = reinterpret_cast<const H*>(p.absorbed)+q*p.heads*72+head+lane;
+    auto b = reinterpret_cast<const H*>(p.parts)+q*keys*72+key;
+    F s{};
+    #pragma unroll 6
+    for (int i = 0; i < 72; i += 2)
+        s = mm(a[(i+part)*p.heads],b[(i+part)*keys],s);
+    bool valid = slot(p,q,key) >= 0;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i)
+        p.context[(q*p.heads+head+8*part+i)*keys+key] = valid ? s[i]*(1.f/16.f) : -INFINITY;
+}
+
+__global__ void softmax(MLA p, int keys) {
+    __shared__ float tmp[8];
+    int t = threadIdx.x, row = blockIdx.x;
+    float* score = p.context+row*keys;
+    float sink = p.sink[row%p.heads];
+    float hi = sink;
+    for (int i = t; i < keys; i += 256) hi = fmaxf(hi,score[i]);
+    hi = max32(hi);
+    if (t%32 == 0) tmp[t/32] = hi;
+    __syncthreads();
+    hi = max32(tmp[t%8]);
+    __syncthreads();
+    float mass = 0;
+    for (int i = t; i < keys; i += 256) {
+        float z = expf(score[i]-hi);
+        score[i] = z;
+        mass += z;
+    }
+    mass = sum<32>(mass);
+    if (t%32 == 0) tmp[t/32] = mass;
+    __syncthreads();
+    mass = __shfl(sum<8>(tmp[t%8]),0,32)+expf(sink-hi);
+    for (int i = t; i < keys; i += 256) score[i] /= mass;
+}
+
+// V^T P^T. Reuse probabilities for 64 channels in registers.
+__global__ void weighted(MLA p, int keys, const H* v) {
+    int l = threadIdx.x%16, part = threadIdx.x/16%2;
+    int q = blockIdx.z, h = blockIdx.y*16+l;
+    int d = blockIdx.x*256+threadIdx.x/32*64;
+    auto prob = p.context+(q*p.heads+h)*keys;
+    v += q*keys*64+d+l;
+    F acc[4]{};
+    #pragma unroll 4
+    for (int i = 0; i < keys; i += 16) {
+        H a = half8(prob+i+part*8);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            acc[j] = mm(v[(i/8+part)*512+j*16],a,acc[j]);
+    }
+    #pragma unroll
+    for (int j = 0; j < 4; ++j)
+        *reinterpret_cast<F*>(p.absorbed+(q*p.heads+h)*512+d+j*16+part*8) = acc[j];
+}
+// Wave64 VII: quantize one 128-channel group per logical subwave.
+// Keep each Q8 block in its original FP32 footprint so no new buffer is
+// needed. The max reduction consumes every source lane before any store.
+struct Quant {
+    int2 code[16];
+    float scale;
+    float unused[95];
+};
+static_assert(sizeof(Quant) == 128*sizeof(float));
+
+template<bool Mid>
+__global__ void quantize(MoE p, float* x) {
+    int row = blockIdx.x;
+    if constexpr (Mid) {
+        auto& j = p.jobs[row/8];
+        if (row%8 >= j.count) return;
+        row = j.route[row%8];
+    }
+    int g = threadIdx.x/16, l = threadIdx.x%16;
+    x += row*dim+128*g;
+    auto a = *reinterpret_cast<const F*>(x+l*8);
+    float peak = 0;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) peak = fmaxf(peak,fabsf(a[i]));
+    #pragma unroll
+    for (int d = 8; d; d /= 2) peak = fmaxf(peak,__shfl_xor(peak,d,16));
+    float inv = peak > 0.f ? 127.f/peak : 0.f;
+    I bytes;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) bytes[(i%2)*4+i/2] = int(nearbyintf(a[i]*inv));
+    auto dst = reinterpret_cast<Quant*>(x);
+    dst->code[l] = __builtin_bit_cast(int2,bytes);
+    if (!l) dst->scale = peak*(1.f/127.f);
+}
+
+__device__ inline int2 unpack(unsigned w) {
+    // Byte-wise subtract 8, using the high bit to prevent borrows.
+    auto cvt = [](unsigned x) { return int(((x&0x0f0f0f0f)+0x78787878)^0x80808080); };
+    return make_int2(cvt(w),cvt(w>>4));
+}
+
+__device__ inline int dp8(int2 a, int2 b) {
+#if defined(__gfx906__)
+    int lo = __builtin_amdgcn_sdot4(a.x,b.x,0,false);
+    return __builtin_amdgcn_sdot4(a.y,b.y,lo,false);
+#else
+    (void)a; (void)b;
+    return 0; // only dispatched on VII
+#endif
+}
+
+// Eight independent vectors reuse a packed W4 line and both BF16 scales.
+// Each lane contributes eight products; reduce across 16 lanes at the end.
+template<bool Down>
+__global__ void experts8(MoE p) {
+    auto& job = p.jobs[blockIdx.y];
+    auto e = p.expert(job.expert);
+    int row = blockIdx.x*8+threadIdx.x/16, l = threadIdx.x%16;
+    int ids[8];
+    float a[8]{}, b[8]{};
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) ids[i] = job.route[i < job.count ? i : 0];
+    #pragma clang loop unroll_count(1)
+    for (int g = 0; g < dim/128; ++g) {
+        int col = 16*g+l;
+        int2 gate = unpack(Down ? e.down[row][col] : e.gu[row][col]);
+        int2 up = Down ? int2{} : unpack(e.gu[dim+row][col]);
+        float sa = bf(Down ? e.down_scale[row][g] : e.gu_scale[row][g]);
+        float sb = Down ? 0.f : bf(e.gu_scale[dim+row][g]);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const auto* x = Down ? p.mid+ids[i]*dim : p.x+(ids[i]/routes)*dim;
+            auto& v = reinterpret_cast<const Quant*>(x)[g];
+            int2 q = v.code[l];
+            a[i] = fmaf(float(dp8(gate,q)),sa*v.scale,a[i]);
+            if constexpr (!Down) b[i] = fmaf(float(dp8(up,q)),sb*v.scale,b[i]);
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        float y = sum<16>(a[i]);
+        if constexpr (!Down) {
+            float u = sum<16>(b[i]);
+            y = fminf(y,10.f);
+            y *= sigmoid(y)*fminf(10.f,fmaxf(-10.f,u));
+        }
+        if (!l && i < job.count) (Down ? p.part : p.mid)[ids[i]*dim+row] = y;
+    }
+}
+using Pair = int __attribute__((ext_vector_type(2)));
+
+// Pack the activation once per input row and 128-column scale group.
+// Transposed 8-byte fragments are contiguous across a Wave32 half.
+__global__ void pack_fp8(const float* x, Pair* a, float* scales, int rows) {
+#if defined(__gfx1201__)
+    int t = threadIdx.x, r = blockIdx.y*16+t/16, g = blockIdx.x, l = t%16;
+    F u = *reinterpret_cast<const F*>(x+(r*gridDim.x+g)*128+l*8);
+    float peak = 1.e-12f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) peak = fmaxf(peak,fabsf(u[i]));
+    #pragma unroll
+    for (int d = 8; d; d /= 2) peak = fmaxf(peak,__shfl_xor(peak,d,16));
+    float scale = peak/448.f;
+    if (!l) scales[g*rows+r] = scale;
+    u *= 1.f/scale;
+    Pair p;
+    #pragma unroll
+    for (int i = 0; i < 8; i += 4) {
+        int ab = __builtin_amdgcn_cvt_pk_fp8_f32(u[i],u[i+1],0,false);
+        p[i/4] = __builtin_amdgcn_cvt_pk_fp8_f32(u[i+2],u[i+3],ab,true);
+    }
+    a[(g*16+l)*rows+r] = p;
+#else
+    (void)x; (void)a; (void)scales; (void)rows;
+#endif
+}
+
+// Each wave computes 32 activations x 32 outputs. An FP8 weight scale
+// applies to the entire tile, while the activation scale varies by row.
+__global__ void linear8(Linear w, const Pair* a, const float* scales, float* y, int rows) {
+#if defined(__gfx1201__)
+    int t = threadIdx.x, lane = t%16, part = t/16%2;
+    int m = blockIdx.y*32, n = blockIdx.x*128+t/32*32+lane;
+    int groups = w.cols/128;
+    auto weights = reinterpret_cast<const Pair*>(w.weight)+n*(w.cols/8);
+    F result[2][2]{};
+    for (int g = 0; g < groups; ++g) {
+        F dot[2][2]{};
+        #pragma unroll
+        for (int k = 0; k < 16; k += 2) {
+            int off = g*16+k+part;
+            Pair b[2] = {weights[off],weights[off+16*(w.cols/8)]};
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                Pair u = a[off*rows+m+i*16+lane];
+                #pragma unroll
+                for (int j = 0; j < 2; ++j)
+                    dot[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(u,b[j],dot[i][j]);
+            }
+        }
+        float s = bf(w.scale[n/128*groups+g]);
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            F v = *reinterpret_cast<const F*>(scales+g*rows+m+i*16+part*8)*s;
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) result[i][j] += v*dot[i][j];
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 2; ++i)
+        #pragma unroll
+        for (int j = 0; j < 2; ++j)
+            #pragma unroll
+            for (int k = 0; k < 8; ++k)
+                y[(m+i*16+part*8+k)*w.rows+n+j*16] = result[i][j][k];
+#else
+    (void)w; (void)a; (void)scales; (void)y; (void)rows;
+#endif
+}
+
+__global__ void linear16(const uint16_t* w, const float* x, float* y, int n, int k) {
+    int t = threadIdx.x, l = t%16, part = t/16%2;
+    int m = blockIdx.y*32, col = blockIdx.x*128+t/32*32+l;
+    F acc[2][2]{};
+    #pragma unroll 4
+    for (int c = 0; c < k; c += 16) {
+        int d = c+part*8;
+        H right[2] = {bf8(w+col*k+d),bf8(w+(col+16)*k+d)};
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            auto u = half8(x+(m+16*i+l)*k+d);
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) acc[i][j] = mm(u,right[j],acc[i][j]);
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 2; ++i)
+        #pragma unroll
+        for (int j = 0; j < 2; ++j)
+            #pragma unroll
+            for (int z = 0; z < 8; ++z)
+                y[(m+i*16+part*8+z)*n+col+j*16] = acc[i][j][z];
+}
+} // namespace
+
+void matrix_linear(Linear w, const float* x, float* y, int rows, float* scratch, hipStream_t s) {
+    dim3 grid(w.rows/128,rows/32);
+    if (w.scale) {
+        auto packed = reinterpret_cast<Pair*>(scratch);
+        auto scales = scratch+rows*w.cols/4;
+        pack_fp8<<<dim3(w.cols/128,rows/16),256,0,s>>>(x,packed,scales,rows);
+        linear8<<<grid,128,0,s>>>(w,packed,scales,y,rows);
+    } else linear16<<<grid,128,0,s>>>(reinterpret_cast<const uint16_t*>(w.weight),x,y,w.rows,w.cols);
+}
+
+void peer_tiles(MoE p, float* x, int batch, int count, hipStream_t s) {
+    if (!count) return;
+    dim3 grid(dim/8,count);
+    quantize<false><<<batch,192,0,s>>>(p,x);
+    experts8<false><<<grid,128,0,s>>>(p);
+    quantize<true><<<count*8,192,0,s>>>(p,p.mid);
+    experts8<true><<<grid,128,0,s>>>(p);
+}
+
+void matrix_attention(MLA p, int queries, hipStream_t s) {
+    for (int start = 0; start < queries; start += 16) {
+        int n = std::min(16,queries-start);
+        int keys = p.ids ? 2048 : (std::min(p.window,p.length+n-1)+63)/64*64;
+        auto value = reinterpret_cast<H*>(p.parts)+n*keys*72;
+        project<false><<<dim3(8,p.heads),128,0,s>>>(p,n);
+        dim3 grid(keys/16,n);
+        if (p.cache.format == KVFormat::q8_0_v1) gather<true><<<grid,256,0,s>>>(p,keys,value);
+        else gather<false><<<grid,256,0,s>>>(p,keys,value);
+        scores<<<dim3(keys/64,p.heads/16,n),128,0,s>>>(p,keys);
+        softmax<<<n*p.heads,256,0,s>>>(p,keys);
+        weighted<<<dim3(2,p.heads/16,n),128,0,s>>>(p,keys,value);
+        project<true><<<dim3(4,p.heads),128,0,s>>>(p,n);
+        p.length += n;
+        p.query += n*p.heads*256;
+        p.gate += n*p.heads*256;
+        p.output += n*p.heads*256;
+        if (p.ids) p.ids += n*2048;
+    }
+}
+} // namespace hy4::prefill

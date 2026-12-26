@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <immintrin.h>
+#include <memory>
 
 namespace hy4::cold {
 namespace {
@@ -194,10 +195,13 @@ inline void quantize(const float* x, QBlock& q) {
     q.correction = _mm256_add_epi16(partial(eight,eight,q.x),partial(eight,eight,q.x+2));
 }
 
-template<int M, bool Sparse = false>
-inline void w4dot(const uint32_t* w, const uint16_t* scales, const QRow* const* x,
-                  float* out, unsigned mask = 0) {
-    __m256 acc[M]{};
+// Eight YMM accumulators at most. Full jobs fan one W4 cache line out
+// to eight tokens, narrow tails reuse the Q8 input on two output rows.
+template<int M, bool Sparse = false, int N = 1>
+inline void w4dot(const uint32_t (*w)[dim/8], const uint16_t (*scales)[groups],
+                  const QRow* const* x, float* out, unsigned mask = 0) {
+    static_assert(M*N <= 8);
+    __m256 acc[N*M]{};
     const auto nibble = _mm256_set1_epi8(15);
     for (int k = 0; Sparse ? mask != 0 : k < groups; ++k) {
         int g = k;
@@ -205,43 +209,50 @@ inline void w4dot(const uint32_t* w, const uint16_t* scales, const QRow* const* 
             g = __builtin_ctz(mask);
             mask &= mask-1;
         }
-        auto p = reinterpret_cast<const __m256i*>(w+16*g);
-        auto a = _mm256_loadu_si256(p), b = _mm256_loadu_si256(p+1);
-        auto al = _mm256_and_si256(a,nibble), ah = _mm256_and_si256(_mm256_srli_epi16(a,4),nibble);
-        auto bl = _mm256_and_si256(b,nibble), bh = _mm256_and_si256(_mm256_srli_epi16(b,4),nibble);
-        float scale = bf16(scales[g]);
-        for (int i = 0; i < M; ++i) {
-            const auto& q = x[i]->block[g];
-            auto sum = _mm256_add_epi16(partial(al,ah,q.x),partial(bl,bh,q.x+2));
-            auto z = _mm256_sub_epi16(sum,q.correction);
-            auto product = _mm256_madd_epi16(z,_mm256_set1_epi16(1));
-            acc[i] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(product),
-                                      _mm256_set1_ps(scale*q.scale),acc[i]);
+        #pragma GCC unroll 2
+        for (int n = 0; n < N; ++n) {
+            auto p = reinterpret_cast<const __m256i*>(w[n]+16*g);
+            auto a = _mm256_loadu_si256(p), b = _mm256_loadu_si256(p+1);
+            auto al = _mm256_and_si256(a,nibble), ah = _mm256_and_si256(_mm256_srli_epi16(a,4),nibble);
+            auto bl = _mm256_and_si256(b,nibble), bh = _mm256_and_si256(_mm256_srli_epi16(b,4),nibble);
+            float scale = bf16(scales[n][g]);
+            #pragma GCC unroll 8
+            for (int i = 0; i < M; ++i) {
+                const auto& q = x[i]->block[g];
+                auto sum = _mm256_add_epi16(partial(al,ah,q.x),partial(bl,bh,q.x+2));
+                auto z = _mm256_sub_epi16(sum,q.correction);
+                auto product = _mm256_madd_epi16(z,_mm256_set1_epi16(1));
+                acc[n*M+i] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(product),
+                                          _mm256_set1_ps(scale*q.scale),acc[n*M+i]);
+            }
         }
     }
-    for (int i = 0; i < M; ++i) out[i] = horizontal(acc[i]);
+    for (int i = 0; i < N*M; ++i) out[i] = horizontal(acc[i]);
 }
 
 struct Energy { float tile[groups]; };
 
 // Score the hardware-sized tiles first. The largest squared activation
 // across a job lets a strong neuron on any token rescue its block.
-template<int M>
+template<int M, int N = 1>
 void gate_tile(MoE p, const Job& job, int g, const QRow* input, Energy& energy) {
     auto e = p.expert(job.expert);
     const QRow* xs[M];
     for (int i = 0; i < M; ++i) xs[i] = input+job.route[i]/routes;
     float sum = 0;
-    for (int row = 128*g; row < 128*(g+1); ++row) {
-        float gate[M], peak = 0;
-        w4dot<M>(e.gu[row],e.gu_scale[row],xs,gate);
-        for (int i = 0; i < M; ++i) {
-            float a = std::min(10.f,gate[i]);
-            float v = a/(1.f+std::exp(-a));
-            p.mid[job.route[i]*dim+row] = v;
-            peak = std::max(peak,std::fabs(v));
+    for (int row = 128*g; row < 128*(g+1); row += N) {
+        float gate[N*M];
+        w4dot<M,false,N>(e.gu+row,e.gu_scale+row,xs,gate);
+        for (int n = 0; n < N; ++n) {
+            float peak = 0;
+            for (int i = 0; i < M; ++i) {
+                float a = std::min(10.f,gate[n*M+i]);
+                float v = a/(1.f+std::exp(-a));
+                p.mid[job.route[i]*dim+row+n] = v;
+                peak = std::max(peak,std::fabs(v));
+            }
+            sum += peak*peak;
         }
-        sum += peak*peak;
     }
     energy.tile[g] = sum;
 }
@@ -264,22 +275,23 @@ void up_tile(MoE p, const Job& job, int g, int keep, const QRow* input, QRow* mi
         if (score[j] < *cut || !score[j]) continue;
         int row = g*128+j;
         float up[M];
-        w4dot<M>(e.gu[dim+row],e.gu_scale[dim+row],xs,up);
+        w4dot<M>(e.gu+dim+row,e.gu_scale+dim+row,xs,up);
         for (int i = 0; i < M; ++i)
             values[i][j] = p.mid[job.route[i]*dim+row]*std::clamp(up[i],-10.f,10.f);
     }
     for (int i = 0; i < M; ++i) quantize(values[i],mid[job.route[i]].block[g]);
 }
 
-template<int M>
+template<int M, int N = 1>
 void down_tile(MoE p, const Job& job, int g, unsigned mask, const QRow* mid) {
     auto e = p.expert(job.expert);
     const QRow* xs[M];
     for (int i = 0; i < M; ++i) xs[i] = mid+job.route[i];
-    for (int row = g*128; row < (g+1)*128; ++row) {
-        float y[M];
-        w4dot<M,true>(e.down[row],e.down_scale[row],xs,y,mask);
-        for (int i = 0; i < M; ++i) p.part[job.route[i]*dim+row] = y[i];
+    for (int row = g*128; row < (g+1)*128; row += N) {
+        float y[N*M];
+        w4dot<M,true,N>(e.down+row,e.down_scale+row,xs,y,mask);
+        for (int n = 0; n < N; ++n)
+            for (int i = 0; i < M; ++i) p.part[job.route[i]*dim+row+n] = y[n*M+i];
     }
 }
 
@@ -310,9 +322,10 @@ void combine(int batch, const uint16_t* active, MoE p) {
 
 } // namespace
 
-GatePolicy gate_policy() {
-    const char* arg = std::getenv("HY4_GATE_KEEP");
-    if (!arg || !*arg || !std::strcmp(arg,"0")) return {};
+static GatePolicy parse_policy(const char* key, GatePolicy fallback) {
+    const char* arg = std::getenv(key);
+    if (!arg) return fallback;
+    if (!*arg || !std::strcmp(arg,"0")) return {};
     const char* end = arg+std::strlen(arg);
     int up = 0, down = 0;
     auto a = std::from_chars(arg,end,up);
@@ -321,7 +334,67 @@ GatePolicy gate_policy() {
         if (b.ec == std::errc{} && b.ptr == end && up >= 1 && up <= 100 &&
             down >= 1 && down <= groups) return {(up*128+50)/100,down};
     }
-    throw std::invalid_argument("HY4_GATE_KEEP: 0 or up_percent,down_groups (1..100,1..12)");
+    throw std::invalid_argument(std::string(key)+": 0 or up_percent,down_groups (1..100,1..12)");
+}
+
+GatePolicy gate_policy() { return parse_policy("HY4_GATE_KEEP",{}); }
+GatePolicy prefill_policy() { return parse_policy("HY4_PP_GATE",{64,12}); }
+
+// One worker owns all M subtiles of this W4 stripe. Quantize common inputs
+// once per token; retain only the Q8 mid blocks selected by the gate pass.
+void gate_grouped(MoE p, const std::vector<int>& offsets, const uint16_t* active,
+                  int batch, GatePolicy policy) {
+    static constexpr auto gate = std::array{gate_tile<1,2>,gate_tile<2,2>,gate_tile<3,2>,gate_tile<4,2>,
+                                             gate_tile<5>,gate_tile<6>,gate_tile<7>,gate_tile<8>};
+    static constexpr auto up = std::array{up_tile<1>,up_tile<2>,up_tile<3>,up_tile<4>,
+                                           up_tile<5>,up_tile<6>,up_tile<7>,up_tile<8>};
+    static constexpr auto down = std::array{down_tile<1,2>,down_tile<2,2>,down_tile<3,2>,down_tile<4,2>,
+                                             down_tile<5>,down_tile<6>,down_tile<7>,down_tile<8>};
+    int tasks = (int(offsets.size())-1)*groups, jobs = offsets.back();
+    std::unique_ptr<QRow[]> buffer(new QRow[batch*(1+routes)]);
+    QRow *input = buffer.get(), *mid = input+batch;
+    std::vector<Energy> energy(jobs);
+    std::vector<unsigned> masks(jobs,(1u<<groups)-1);
+    #pragma omp parallel
+    {
+        #pragma omp for
+        for (int t = 0; t < batch; ++t)
+            if (active[t])
+                for (int g = 0; g < groups; ++g)
+                    quantize(p.x+t*dim+128*g,input[t].block[g]);
+        #pragma omp for schedule(dynamic,1)
+        for (int i = 0; i < tasks; ++i) {
+            int e = i/groups, g = i%groups;
+            for (int n = offsets[e]; n < offsets[e+1]; ++n) {
+                const auto& j = p.jobs[n];
+                gate[j.count-1](p,j,g,input,energy[n]);
+                if (policy.down_groups == groups)
+                    up[j.count-1](p,j,g,policy.up_rows,input,mid);
+            }
+        }
+        if (policy.down_groups != groups) {
+            #pragma omp for
+            for (int n = 0; n < jobs; ++n)
+                masks[n] = select_down(energy[n],policy.down_groups);
+            #pragma omp for schedule(dynamic,1)
+            for (int i = 0; i < tasks; ++i) {
+                int e = i/groups, g = i%groups;
+                for (int n = offsets[e]; n < offsets[e+1]; ++n) {
+                    const auto& j = p.jobs[n];
+                    if (masks[n] & (1u<<g)) up[j.count-1](p,j,g,policy.up_rows,input,mid);
+                }
+            }
+        }
+        #pragma omp for schedule(dynamic,1)
+        for (int i = 0; i < tasks; ++i) {
+            int e = i/groups;
+            for (int n = offsets[e]; n < offsets[e+1]; ++n) {
+                const auto& j = p.jobs[n];
+                down[j.count-1](p,j,i%groups,masks[n],mid);
+            }
+        }
+        combine(batch,active,p);
+    }
 }
 
 void gate_first(const Plan& plan, MoE p, GatePolicy policy) {
