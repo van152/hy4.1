@@ -462,8 +462,8 @@ struct Target::Impl {
 };
 
 Target::Target(const Catalog& c, const Model& m, int cap, PlacementFn p, RouteFn f, Config cfg) {
-    if (cap < 1 || cap > max_context || cfg.chunk < 0 || cfg.chunk > 1024)
-        throw std::invalid_argument("expected context 1.."+to_string(max_context)+", chunk 0..1024");
+    if (cap < 1 || cap > max_context || cfg.chunk < 0 || cfg.chunk > 2*prefill::device_rows)
+        throw std::invalid_argument("expected context 1.."+to_string(max_context)+", chunk 0..2048");
     if (cfg.chunk && (p || f)) throw std::invalid_argument("custom hooks require decode-only mode");
     DeviceGuard guard;
     HY4_HIP(hipSetDevice(0));

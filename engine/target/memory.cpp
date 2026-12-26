@@ -76,10 +76,14 @@ void feature(const Row& raw, const float* norm, float* out) {
 }
 } // namespace
 
-Memory::Memory(Weights weights, int batch, int first, int end, std::shared_ptr<runtime::Engram> shared)
+Memory::Memory(Weights weights, int batch, int first, int end, std::shared_ptr<runtime::Engram> shared,
+               float* workspace)
     : w(weights), io(shared ? std::move(shared) : std::make_shared<runtime::Engram>(w.c)),
-      capacity(batch), features(batch*dim), key(batch*width),
-      value(batch*width), delta(batch*4*width), stage(batch == max_batch
+      capacity(batch), features(batch*dim,workspace),
+      key(batch*width,workspace ? features.p+batch*dim : nullptr),
+      value(batch*width,workspace ? key.p+batch*width : nullptr),
+      delta(batch*4*width,workspace ? value.p+batch*width : nullptr),
+      stage(batch == max_batch
           ? site_bytes+sizeof(FirstSite) : batch*dim*sizeof(float)) {
     if (batch == max_batch) new(stage.data()+site_bytes) FirstSite;
     for (const auto& [layer,table] : w.c.tables()) {

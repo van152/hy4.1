@@ -16,6 +16,8 @@ public:
     Dispatch(Weights, int batch, int first, int end, Policy, Stats&, bool turbo);
     ~Dispatch();
     void rebind(const Model&);
-    void run(const Run&, int layer, const float* router, const float* x, float* merged, bool sweep);
+    float* scratch(); // GPU0, 2*min(batch,device_rows)*routes*dim floats, idle outside run()
+    void run(const Run&, int layer, const float* router, const float* x, float* merged, bool sweep,
+             const std::function<void()>& shared);
 };
 } // namespace hy4::prefill
