@@ -19,11 +19,15 @@ using std::cout;
 void ready(const Budget& budget, const Placement& placement) {
     if (placement.host_charge > budget.host_limit || available_ram() < 2*GiB)
         throw std::runtime_error("target host budget exhausted");
+    std::array<size_t,2> free{};
     for (int d : {0,1}) {
         const auto g = gpu_info(d);
-        if (std::min(g.hip_free,g.total-g.used) < 768*MiB)
-            throw std::runtime_error("target runtime VRAM reserve exhausted on "+g.name);
+        free[d] = std::min(g.hip_free,g.total-g.used);
+        if (free[d] < 768*MiB)
+            throw std::runtime_error("target runtime VRAM reserve exhausted on "+g.name+
+                                     ": "+std::to_string(free[d]/MiB)+" MiB free");
     }
+    std::cerr << "target ready free bytes: " << free[0] << ',' << free[1] << '\n';
 }
 struct Measurement {
     bool profile, replay;
@@ -156,7 +160,8 @@ void exercise(Target& target, const vector<int>& prompt, int blocks, const Trace
 void report(const Generation& g, const string& mode) {
     size_t cold = 0, copies = 0, waits = 0, screened = 0, pruned = 0, legs = 0;
     double screen_us = 0;
-    double cpu = 0, sync = 0;
+    double cpu = 0, sync = 0, aio = 0, draft = 0, verify = 0;
+    size_t heads = 0, drafts = 0, rows = 0;
     for (const auto& r : g.rounds) {
         cold += r.stats.cold_jobs*g.panel_bytes;
         copies += r.stats.bytes;
@@ -167,6 +172,12 @@ void report(const Generation& g, const string& mode) {
         pruned += r.pruned_rows;
         cpu += r.stats.cpu_us;
         sync += r.stats.wait_us;
+        aio += r.stats.aio_wait_us;
+        draft += r.draft_us;
+        verify += r.verify_us;
+        drafts += r.drafted;
+        heads += r.stats.head_bytes;
+        rows += r.predictions.size();
         if (mode == "serial") continue;
         cout << R"({"pos":)" << r.position << R"(,"anchor":)" << r.anchor
              << R"(,"width":)" << r.predictions.size() << R"(,"commit":)" << r.committed
@@ -226,6 +237,10 @@ void report(const Generation& g, const string& mode) {
          << R"(,"bulk_rows":)" << g.bulk_rows << R"(,"bulk_chunks":)" << g.bulk_chunks
          << R"(,"wall_us":)" << g.decode_us << R"(,"cpu_us":)" << cpu
          << R"(,"sync_us":)" << sync << R"(,"waits":)" << waits
+         << R"(,"host_wait_us":)" << sync << R"(,"aio_wait_us":)" << aio
+         << R"(,"draft_us":)" << draft << R"(,"draft_calls":)" << drafts
+         << R"(,"verify_us":)" << verify << R"(,"verify_rows":)" << rows
+         << R"(,"head_bytes":)" << heads
          << R"(,"cold_bytes":)" << cold << R"(,"copy_bytes":)" << copies
          << R"(,"data_legs":)" << legs << R"(,"screen_rounds":)" << screened
          << R"(,"screen_us":)" << screen_us << R"(,"pruned_rows":)" << pruned
@@ -347,7 +362,7 @@ int main(int argc, char** argv) try {
                 if (!(file >> rank)) throw std::runtime_error("missing expert ranks");
         if (!(file >> std::ws).eof()) throw std::runtime_error("extra expert ranks");
     }
-    budget.ring_slots = target_ring(budget);
+    budget.ring_slots = !worker && topo == Topology::A0 ? 32 : target_ring(budget);
     Layout layout{cap,cfg.chunk,cfg.format};
     layout.reserve(budget,worker);
     Model model(catalog,budget);
@@ -377,7 +392,9 @@ int main(int argc, char** argv) try {
          << R"(,"load_jobs":)" << p.load.jobs << R"(,"load_spans":)" << p.load.spans
          << R"(,"cores":)" << cores.count << R"(,"lc_beam":)" << beam
          << R"(,"leaf_swap":)" << leaf << R"(,"capacity":)" << cap << R"(,"chunk":)" << cfg.chunk
-         << R"(,"full_prefill":true,"vision":true,"kv":")" << name(cfg.format)
+         << R"(,"full_prefill":true,"vision":)" << (worker ? "true" : "false")
+         << R"(,"resident_draft":)" << (budget.omit_draft ? "false" : "true")
+         << R"(,"kv":")" << name(cfg.format)
          << R"(","mla_bytes":)" << layout.mla() << R"(,"kv_credit":)" << budget.kv_credit << "}\n";
     Target target(catalog,model,cap,{},{},cfg);
     if (const char* graphs = std::getenv("HY4_GRAPH")) target.enable_graphs(string(graphs) == "1");

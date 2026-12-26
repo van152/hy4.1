@@ -94,11 +94,15 @@ struct Layout {
         const size_t bulk = chunk ? 112*MiB+chunk*768*KiB+staging : 0;
         // Keep the same safety and workspace above both formats. The credit
         // is a partition of GPU0's real free space, never added to free VRAM.
-        b.gpu_reserve[0] = 448*MiB+bulk+cache(b.first_layer,b.end_layer);
+        // The CLI has neither the HTTP/ViT process nor the FP32 image pipe.
+        // Keep the same 2 GiB live host floor as the worker. On A0 the
+        // target and resident draft share GPU0; leave room for HIP's lazy
+        // allocations in addition to the loader's planning overhead.
+        const bool text = !server && b.omit_vision;
+        b.gpu_reserve[0] = (text ? 896 : 448)*MiB+bulk+cache(b.first_layer,b.end_layer);
         b.gpu_reserve[1] = std::max(b.gpu_reserve[1],384*MiB+chunk*224*KiB);
-        // Split (do not enlarge or discount) the existing 4 GiB envelope.
-        // The loader charges both fields against its cap and live headroom.
-        b.host_reserve = std::max(b.host_reserve,(server ? 2 : 4)*GiB+(chunk ? 128*MiB+chunk*320*KiB : 0));
+        b.host_reserve = std::max(b.host_reserve,(server || text ? 2 : 4)*GiB+
+                                  (chunk ? 128*MiB+chunk*320*KiB : 0));
         b.kv_credit = 0;
         if (format == KVFormat::q8_0_v1) {
             // Available only to the marginal allocator; fixed maps cannot grow.
