@@ -69,18 +69,39 @@ __global__ void project(MLA p, int rows) {
     }
 }
 
-__device__ inline int slot(MLA p, int t, int k) {
-    if (p.ids) return p.ids[t*2048+k];
-    return causal_slot(p.length+t,p.window,p.cache.capacity,k);
+// One wave computes all 16 head scores for 16 pooled groups. Keep
+// queries batched even beyond 32K; the radix pass masks future groups.
+__global__ void index_scores(const float* q, const float* factors, const float* pooled,
+                             int stride, float* out) {
+    int t = threadIdx.x, lane = t%16, half = t/16%2;
+    int token = blockIdx.y, key = blockIdx.x*64+t/32*16+lane;
+    q += token*2048+lane*128;
+    pooled += min(key,stride-1)*128;
+    F dot{};
+    #pragma unroll
+    for (int d = half*8; d < 128; d += 16)
+        dot = mm(half8(q+d),half8(pooled+d),dot);
+    F weights = *reinterpret_cast<const F*>(factors+token*16+half*8);
+    float s = 0;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i)
+        s = fmaf(fmaxf(dot[i],0.f),weights[i],s);
+    s += __shfl_xor(s,16,32);
+    if (!half && key < stride) out[token*stride+key] = s*rsqrtf(16.f*128.f);
 }
+
+// Unpruned queries share a packed union of their windows. Keep a
+// per-query lower bound too: the window slides when the ring is full.
+__device__ inline int first_key(MLA p) { return max(0,p.length-p.window); }
 
 // Pack a causal slice once for all heads. K is [d/8,slot,8], V is
 // [slot/8,d,8]. The permanent ring/DSA cache is never expanded in place.
 template<bool Q8>
-__global__ void gather(MLA p, int keys, H* v) {
+__global__ void gather(MLA p, int keys, H* v, int valid) {
     __shared__ _Float16 sm[16][520];
     int t = threadIdx.x, q = blockIdx.y, key = blockIdx.x*16+t/16;
-    int id = slot(p,q,key);
+    int id = p.ids ? p.ids[q*2048+key] : (first_key(p)+key)%p.cache.capacity;
+    if (key >= valid) id = -1;
     auto k = reinterpret_cast<H*>(p.parts)+q*keys*72;
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -122,12 +143,14 @@ __global__ void scores(MLA p, int keys) {
     int q = blockIdx.z, head = blockIdx.y*16;
     int key = blockIdx.x*64+t/32*16+lane;
     auto a = reinterpret_cast<const H*>(p.absorbed)+q*p.heads*72+head+lane;
-    auto b = reinterpret_cast<const H*>(p.parts)+q*keys*72+key;
+    auto b = reinterpret_cast<const H*>(p.parts)+(p.ids ? q*keys*72 : 0)+key;
     F s{};
     #pragma unroll 6
     for (int i = 0; i < 72; i += 2)
         s = mm(a[(i+part)*p.heads],b[(i+part)*keys],s);
-    bool valid = slot(p,q,key) >= 0;
+    int pos = first_key(p)+key;
+    bool valid = p.ids ? p.ids[q*2048+key] >= 0
+                       : pos < p.length+q && pos >= p.length+q-p.window;
     #pragma unroll
     for (int i = 0; i < 8; ++i)
         p.context[(q*p.heads+head+8*part+i)*keys+key] = valid ? s[i]*(1.f/16.f) : -INFINITY;
@@ -164,7 +187,7 @@ __global__ void weighted(MLA p, int keys, const H* v) {
     int q = blockIdx.z, h = blockIdx.y*16+l;
     int d = blockIdx.x*256+threadIdx.x/32*64;
     auto prob = p.context+(q*p.heads+h)*keys;
-    v += q*keys*64+d+l;
+    v += (p.ids ? q*keys*64 : 0)+d+l;
     F acc[4]{};
     #pragma unroll 4
     for (int i = 0; i < keys; i += 16) {
@@ -177,6 +200,51 @@ __global__ void weighted(MLA p, int keys, const H* v) {
     for (int j = 0; j < 4; ++j)
         *reinterpret_cast<F*>(p.absorbed+(q*p.heads+h)*512+d+j*16+part*8) = acc[j];
 }
+// One wave owns 16 routed tokens by 16 output rows. Adjacent 8-row
+// jobs share an expert; only the last job of a pair can be empty.
+__device__ inline H nibble8(unsigned w) {
+    H x;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) x[i] = int((w>>(4*i))&15)-8;
+    return x;
+}
+
+template<bool Down>
+__global__ void experts16(MoE p) {
+    auto pair = p.jobs+2*blockIdx.y;
+    auto e = p.expert(pair->expert);
+    int t = threadIdx.x, l = t%16, part = t/16%2;
+    int row = blockIdx.x*64+t/32*16+l;
+    auto& job = pair[l/8];
+    int route = l%8 < job.count ? job.route[l%8] : pair->route[0];
+    auto input = Down ? p.mid+route*dim : p.x+(route/routes)*dim;
+    F gate{}, up{};
+    #pragma clang loop unroll_count(1)
+    for (int g = 0; g < dim/128; ++g) {
+        F a{}, b{};
+        #pragma unroll
+        for (int i = 0; i < 16; i += 2) {
+            int k = g*16+i+part;
+            auto x = half8(input+k*8);
+            a = mm(x,nibble8(Down ? e.down[row][k] : e.gu[row][k]),a);
+            if constexpr (!Down) b = mm(x,nibble8(e.gu[dim+row][k]),b);
+        }
+        gate += a*bf(Down ? e.down_scale[row][g] : e.gu_scale[row][g]);
+        if constexpr (!Down) up += b*bf(e.gu_scale[dim+row][g]);
+    }
+    auto& out = pair[part];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        if (i >= out.count) break;
+        float y = gate[i];
+        if constexpr (!Down) {
+            y = fminf(y,10.f);
+            y *= sigmoid(y)*fminf(10.f,fmaxf(-10.f,up[i]));
+        }
+        (Down ? p.part : p.mid)[out.route[i]*dim+row] = y;
+    }
+}
+
 // Wave64 VII: quantize one 128-channel group per logical subwave.
 // Keep each Q8 block in its original FP32 footprint so no new buffer is
 // needed. The max reduction consumes every source lane before any store.
@@ -372,6 +440,13 @@ void matrix_linear(Linear w, const float* x, float* y, int rows, float* scratch,
     } else linear16<<<grid,128,0,s>>>(reinterpret_cast<const uint16_t*>(w.weight),x,y,w.rows,w.cols);
 }
 
+void owner_tiles(MoE p, int pairs, hipStream_t s) {
+    if (!pairs) return;
+    dim3 grid(dim/64,pairs);
+    experts16<false><<<grid,128,0,s>>>(p);
+    experts16<true><<<grid,128,0,s>>>(p);
+}
+
 void peer_tiles(MoE p, float* x, int batch, int count, hipStream_t s) {
     if (!count) return;
     dim3 grid(dim/8,count);
@@ -381,15 +456,24 @@ void peer_tiles(MoE p, float* x, int batch, int count, hipStream_t s) {
     experts8<true><<<grid,128,0,s>>>(p);
 }
 
+void matrix_index(const float* q, const float* factors, const float* pooled, int tokens,
+                  int queries, float* scores, int* ids, int keep, hipStream_t s) {
+    int stride = (tokens+queries-2)/4;
+    index_scores<<<dim3((stride+63)/64,queries),128,0,s>>>(q,factors,pooled,stride,scores);
+    select_scored(scores,tokens,queries,ids,keep,s);
+}
+
 void matrix_attention(MLA p, int queries, hipStream_t s) {
     for (int start = 0; start < queries; start += 16) {
         int n = std::min(16,queries-start);
-        int keys = p.ids ? 2048 : (std::min(p.window,p.length+n-1)+63)/64*64;
-        auto value = reinterpret_cast<H*>(p.parts)+n*keys*72;
+        int valid = p.ids ? p.window : std::min(p.window,p.length)+n-1;
+        int keys = (valid+63)/64*64;
+        int slices = p.ids ? n : 1;
+        auto value = reinterpret_cast<H*>(p.parts)+slices*keys*72;
         project<false><<<dim3(8,p.heads),128,0,s>>>(p,n);
-        dim3 grid(keys/16,n);
-        if (p.cache.format == KVFormat::q8_0_v1) gather<true><<<grid,256,0,s>>>(p,keys,value);
-        else gather<false><<<grid,256,0,s>>>(p,keys,value);
+        dim3 grid(keys/16,slices);
+        if (p.cache.format == KVFormat::q8_0_v1) gather<true><<<grid,256,0,s>>>(p,keys,value,valid);
+        else gather<false><<<grid,256,0,s>>>(p,keys,value,valid);
         scores<<<dim3(keys/64,p.heads/16,n),128,0,s>>>(p,keys);
         softmax<<<n*p.heads,256,0,s>>>(p,keys);
         weighted<<<dim3(2,p.heads/16,n),128,0,s>>>(p,keys,value);

@@ -1,5 +1,6 @@
 #include "measure.hpp"
 #include "layout.hpp"
+#include "../kernels/cold_mixedbit.hpp"
 #include "spec.hpp"
 #include "../server/worker.hpp"
 #include <cmath>
@@ -561,7 +562,8 @@ int main(int argc, char** argv) try {
     const char* turbo = std::getenv("HY4_PP_TURBO");
     if (long_text && cap > 128*1024 && stack && !std::getenv("HY4_CHUNK") &&
         (!turbo || string(turbo) == "1"))
-        cfg.chunk = 512;
+        cfg.chunk = cfg.policy == prefill::Policy::stream || !cold::prefill_policy().up_rows
+            ? 512 : 2*prefill::device_rows;
     Layout layout{cap,cfg.chunk,cfg.format};
     if (auto_slots) {
         if (oak_text && cap == 4096) budget.base_slots = {1400,4150};
@@ -572,12 +574,12 @@ int main(int argc, char** argv) try {
             Layout base{32768,cfg.chunk,cfg.format};
             size_t extra = layout.cache()-base.cache();
             size_t panels = (extra+expert_bytes-1)/expert_bytes;
-            // Pay for the wider prefill workspace on GPU0. The VII has
-            // room for a few displaced panels even with the larger tile.
+            // Keep L55's decode placement for wide turbo batches; only
+            // the prefill scratch changes. Live memory limits still apply.
             if (cfg.chunk == 256) panels += 16;
-            if (cfg.chunk == 512) panels += 64;
+            if (cfg.chunk >= 512) panels += 64;
             budget.base_slots = {1280-std::min<size_t>(1280,panels),
-                                 cfg.chunk == 512 ? 4370u : 4355u};
+                                 cfg.chunk >= 512 ? 4370u : 4355u};
         }
     }
     layout.reserve(budget,worker,text_worker);

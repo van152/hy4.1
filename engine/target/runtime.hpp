@@ -45,12 +45,19 @@ struct Fence {
 template<class T> struct Buffer {
     int device;
     T* p;
-    explicit Buffer(size_t n) {
+    // A prefill Engram view can borrow the idle MoE arena. The owner
+    // outlives the view; ordinary buffers still own their HIP allocations.
+    explicit Buffer(size_t n, T* view = nullptr) {
+        if (view) { device = -1; p = view; return; }
         HY4_HIP(hipGetDevice(&device));
         HY4_HIP(hipMalloc(reinterpret_cast<void**>(&p),n*sizeof(T)));
     }
     Buffer(const Buffer&) = delete;
-    ~Buffer() { (void)hipSetDevice(device); (void)hipFree(p); }
+    ~Buffer() {
+        if (device < 0) return;
+        (void)hipSetDevice(device);
+        (void)hipFree(p);
+    }
 };
 using Floats = Buffer<float>;
 
@@ -180,8 +187,9 @@ class Memory {
 public:
     void prefetch(const Run&, const vector<int>& history, Memory* tail = nullptr);
     void drain() noexcept { if (producer.valid()) producer.wait(); }
+    static constexpr int row_floats = dim+6*width;
     explicit Memory(Weights, int batch = max_batch, int first = 0, int end = layers,
-                    std::shared_ptr<runtime::Engram> = {});
+                    std::shared_ptr<runtime::Engram> = {}, float* workspace = nullptr);
     // One outstanding producer per reader. apply() releases host staging
     // after H2D; subsequent projections only reference device features.
     size_t prepare(const Run&, int layer, const vector<int>& history);

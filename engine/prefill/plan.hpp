@@ -3,7 +3,7 @@
 #include <cmath>
 
 namespace hy4::prefill {
-constexpr int panel = 4;
+constexpr int panel = 4, device_rows = 1024;
 enum class Policy { cpu, stream, split };
 
 struct Packet {
@@ -14,7 +14,7 @@ struct Packet {
 struct Schedule {
     struct Station {
         std::vector<Job> jobs;
-        int hits = 0;
+        int hits = 0, first_jobs = 0;
         void add(int slot, const std::vector<int>& rows) {
             for (int i = 0; i < int(rows.size()); i += max_batch) {
                 Job j{slot,std::min(max_batch,int(rows.size())-i),{}};
@@ -41,28 +41,47 @@ struct Schedule {
     Schedule(int k, const int* ids, int n0, int n1, Policy policy, bool cold_only = false)
         : Schedule(k,ids,prefix(n0,n1),policy,cold_only) {}
     Schedule(int k, const int* ids, const Owners& owner, Policy policy, bool cold_only = false,
-             const float* gains = nullptr)
+             const float* gains = nullptr, bool pair_local = false)
         : mask(k) {
         int active = 0;
-        std::array<std::vector<int>,experts> groups;
+        std::array<std::vector<int>,experts> groups, tail;
         for (int r = 0; r < k*routes; ++r) {
             if (gains && !gains[r]) continue;
             ++active;
             int e = ids[r];
             if (e < 0 || e >= experts) throw std::invalid_argument("route ID");
-            auto& g = groups[e];
+            // Bound both GPU workspaces. Keep CPU routes global so all
+            // 2048 rows can still reuse one cold stripe.
+            bool second = r >= device_rows*routes && owner[e] != -1;
+            auto& g = second ? tail[e] : groups[e];
+            if (second) {
+                g.push_back(r-device_rows*routes);
+                continue;
+            }
             if (!g.empty() && g.back()/routes == r/routes) throw std::invalid_argument("duplicate route");
             g.push_back(r);
         }
+        auto resident = [&](int e, const std::vector<int>& rows) {
+            (owner[e] == 0 ? local : peer).add(e,rows);
+            // Keep the decode Job ABI; the WMMA path consumes pairs.
+            if (pair_local && owner[e] == 0 && local.jobs.size()%2)
+                local.jobs.push_back(Job{e,0,{}});
+        };
         std::vector<int> order;
         double cpu_us = 0;
         for (int e = 0; e < experts; ++e) if (!groups[e].empty()) {
             if (owner[e] == -1) {
                 order.push_back(e);
                 cpu_us += 70 + 13*groups[e].size();
-            } else if (!cold_only) {
-                (owner[e] == 0 ? local : peer).add(e,groups[e]);
-            }
+            } else if (!cold_only) resident(e,groups[e]);
+        }
+        local.first_jobs = int(local.jobs.size());
+        peer.first_jobs = int(peer.jobs.size());
+        if (k > device_rows) {
+            if (policy != Policy::cpu) throw std::invalid_argument("large chunks require CPU cold");
+            if (!cold_only)
+                for (int e = 0; e < experts; ++e)
+                    if (!tail[e].empty()) resident(e,tail[e]);
         }
         hot_tiles = int(peer.jobs.size());
         cold = int(order.size());
