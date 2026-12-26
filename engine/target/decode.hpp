@@ -50,6 +50,7 @@ struct Options {
     // checkpoint. Return false to drain without publishing this request's tip.
     std::function<bool(const int*,int)> progress;
     bool trace_appends = false;
+    bool online_width = false;
 };
 
 inline runtime::TargetPrefix prefix(const Capture& c, bool pre_norm = false) {
@@ -69,6 +70,32 @@ inline runtime::TargetPrefix prefix(const Capture& c, bool pre_norm = false) {
     return p;
 }
 
+// The confidence head is not a calibrated conditional acceptance rate.
+// Shrink a conservative prior toward recent outcomes within each band.
+// Train only on target predictions along the greedy proposal's own prefix.
+struct OnlinePrior {
+    double suffix = .95;
+    double hits[3]{}, seen[3]{};
+    static int band(float w) { return w < .65f ? 0 : w < .95f ? 1 : 2; }
+    double operator()(int, float w, bool agrees) const {
+        int b = band(w);
+        double p = (6.*w*w+hits[b])/(6.+seen[b]);
+        return agrees ? std::max(p,.9) : p;
+    }
+    void observe(const Round& r) {
+        if (!r.drafted) return;
+        // The final committed prediction is a valid label even when width
+        // was clipped. Never train on predictions after the first mismatch.
+        for (int i = 0; i < std::min(r.committed,runtime::queries); ++i) {
+            int b = band(r.greedy.confidence[i]);
+            bool hit = r.greedy.ids[i] == r.predictions[i];
+            hits[b] = .9*hits[b]+hit;
+            seen[b] = .9*seen[b]+1;
+            if (!hit) break;
+        }
+    }
+};
+
 // Seed from short HOT runs. These are forecasts, not a calibrated latency
 // model. Learn unique host panels per *attempted* extra row, including rejects.
 // Estimate opportunity cost from committed throughput, excluding prefill.
@@ -78,17 +105,32 @@ struct Forecast {
         if (rows == 1) one = .75*one + .25*jobs;
         else extra = .75*extra + .25*std::clamp((jobs-one)/(rows-1),0.,double(routes*41));
     }
-    runtime::VerifyCost cost(size_t panel_bytes) const {
+    OnlinePrior prior;
+    double panel_ms = .14, fixed_ms = 40;
+    void timing(const StepStats& s, int rows, double us) {
+        if (s.cold_jobs && s.cpu_us > 0)
+            panel_ms = .75*panel_ms + .25*s.cpu_us/(1000*s.cold_jobs);
+        if (us > s.cpu_us)
+            fixed_ms = .75*fixed_ms + .25*std::max(1.,(us-s.cpu_us)/1000-4*(rows-1));
+    }
+    runtime::VerifyCost cost(size_t panel_bytes, bool online = false) const {
         runtime::VerifyCost c(price,1);
+        c.maximize_rate = online;
+        if (online) c.bytes_per_ms = panel_bytes/panel_ms;
         c.draft_ms = draft_ms;
         for (int i = 0; i < max_batch; ++i) {
             c.cold_bytes[i] = (one+i*extra)*panel_bytes;
-            c.other_ms[i] = 6*i; // marginal non-panel work, shared fixed cost cancels
+            c.other_ms[i] = online ? fixed_ms+4*i : 6*i;
         }
         return c;
     }
-    void observe(const Round& r) {
+    void observe(const Round& r, bool online) {
         panels(r.stats.cold_jobs,int(r.predictions.size()));
+        if (online) {
+            prior.observe(r);
+            // A sibling is a separate append, not another packed row.
+            if (!r.leaf_hit) timing(r.stats,int(r.predictions.size()),r.verify_us);
+        }
         if (r.drafted) draft_ms = .75*draft_ms + .25*r.draft_us/1000;
         if (r.wall_us > 0)
             price = .75*price + .25*std::clamp(1000*r.committed/r.wall_us,.001,.1);
@@ -159,8 +201,10 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
     for (size_t i = target.length(); i < prompt.size(); i += max_batch) {
         auto end = std::min(prompt.size(),i+max_batch);
         StepStats stats;
+        auto begin = Clock::now();
         auto ids = greedy({prompt.begin()+i,prompt.begin()+end},stats);
         forecast.panels(stats.cold_jobs,int(end-i));
+        if (opt.online_width) forecast.timing(stats,int(end-i),us(begin));
         if (end == prompt.size()) output.push_back(ids.back());
         if (!publish(int(output.size()))) return result;
     }
@@ -174,7 +218,7 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         r.position = target.length();
         r.anchor = output.back();
         int cap = std::min(max_batch,count-int(output.size()));
-        auto cost = forecast.cost(result.panel_bytes);
+        auto cost = forecast.cost(result.panel_bytes,opt.online_width);
         runtime::Proposal proposal{};
         auto propose = [&](int anchor) {
             auto t = Clock::now();
@@ -199,7 +243,9 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
             }
             r.audited = true;
         } else if (draft && opt.adaptive && !opt.cascade) {
-            plan = runtime::hybrid(history,r.anchor,cost,propose,cap);
+            plan = opt.online_width
+                ? runtime::hybrid(history,r.anchor,cost,propose,cap,forecast.prior)
+                : runtime::hybrid(history,r.anchor,cost,propose,cap);
         } else if (draft && cap > 1) {
             auto d = propose(r.anchor);
             for (int i = 0; i < cap-1; ++i) {
@@ -262,7 +308,7 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         if (target.length() != int(prompt.size()+output.size()-1) || target.length() != history.size())
             throw std::logic_error("broken speculative prefix");
         r.wall_us = us(begin);
-        forecast.observe(r);
+        forecast.observe(r,opt.online_width);
         if (!publish(r.committed)) break;
     }
     result.decode_us = us(started);

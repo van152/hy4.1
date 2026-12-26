@@ -466,6 +466,39 @@ void run() {
           adaptive_width(200,.1f) == 1 && adaptive_width(650,.95f) == 2,
           "width must respond to confidence and cold bytes");
     f.extra_jobs = 200;
+
+    Forecast forecast;
+    forecast.price = .001; // a bad round must not make all rows look cheap
+    auto rate = forecast.cost(sizeof(Expert),true);
+    double uncertain[] = {.35,.35,.35,.35,.35,.35,.35};
+    double certain[] = {1,1,1,1,1,1,1};
+    check(rate.select(uncertain,7) == 1 && rate.select(certain,7) == 8 &&
+          forecast.cost(sizeof(Expert)).select(uncertain,7) > 1,"online width price feedback");
+    rate.other_ms[0] = 0;
+    rate.cold_bytes[0] = 0;
+    check(rate.select(certain,7) == 1,"invalid rate divisor");
+
+    Round sample{};
+    sample.drafted = true;
+    sample.predictions = {2,3,4,5};
+    sample.committed = 2;
+    sample.greedy = {{2,99,4,5},{1,.8f,.2f,.2f}};
+    forecast.prior.observe(sample);
+    check(forecast.prior.seen[0] == 0 && forecast.prior.seen[1] == 1 &&
+          forecast.prior.hits[1] == 0 && forecast.prior.hits[2] == 1,
+          "trained on rejected tail or missed correction");
+    sample.committed = 1;
+    sample.greedy.ids[0] = 99;
+    sample.greedy.confidence[0] = .2f;
+    forecast.prior.observe(sample);
+    check(forecast.prior.seen[0] == 1 && forecast.prior.hits[0] == 0,"censored first label");
+    f.rewind(0);
+    Options online;
+    online.online_width = true;
+    wrong = true;
+    auto tuned = drive(f,std::vector<int>(2047,23),19,draft,online);
+    check(tuned.tokens == reference.tokens && f.length() == 2065,"online width changed tokens");
+    wrong = false;
     f.rewind(0);
     f.chunk = 127;
     auto bulk = drive(f,std::vector<int>(2047,23),10,draft,full);

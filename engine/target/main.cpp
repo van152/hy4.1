@@ -331,6 +331,11 @@ int main(int argc, char** argv) try {
         else if (policy == "stream") cfg.policy = prefill::Policy::stream;
         else if (policy != "split") throw std::invalid_argument("HY4_COLD: cpu | split | stream");
     }
+    bool online = false;
+    if (const char* arg = std::getenv("HY4_VEFF")) {
+        if (string(arg) == "online") online = true;
+        else if (string(arg) != "legacy") throw std::invalid_argument("HY4_VEFF: online | legacy");
+    }
     const char* size = std::getenv("HY4_LC_BEAM");
     const char* swap = std::getenv("HY4_LC_LEAF_SWAP");
     int beam = size ? number(size) : 1;
@@ -393,6 +398,7 @@ int main(int argc, char** argv) try {
          << R"(,"cores":)" << cores.count << R"(,"lc_beam":)" << beam
          << R"(,"leaf_swap":)" << leaf << R"(,"capacity":)" << cap << R"(,"chunk":)" << cfg.chunk
          << R"(,"full_prefill":true,"vision":)" << (worker ? "true" : "false")
+         << R"(,"veff":")" << (online ? "online" : "legacy") << '"'
          << R"(,"resident_draft":)" << (budget.omit_draft ? "false" : "true")
          << R"(,"kv":")" << name(cfg.format)
          << R"(","mla_bytes":)" << layout.mla() << R"(,"kv_credit":)" << budget.kv_credit << "}\n";
@@ -409,6 +415,7 @@ int main(int argc, char** argv) try {
         ready(budget,p);
         if (worker) {
             hy4::server::serve(target,cap,[&](const vector<int>& ids, int n, Options opt) {
+                opt.online_width = online;
                 opt.cascade = screening;
                 opt.leaf_swap = leaf;
                 return generate(target,ids,n,&draft,opt);
@@ -420,6 +427,7 @@ int main(int argc, char** argv) try {
         opt.leaf_swap = leaf;
         opt.trace_appends = true;
         opt.adaptive = mode != "check8";
+        opt.online_width = online && opt.adaptive && !screening && mode != "audit";
         opt.audit = mode == "audit";
         if (const char* input = std::getenv("HY4_PRE_NORM")) opt.pre_norm = string(input) == "1";
         if (opt.audit) {
