@@ -1,5 +1,6 @@
 #include "engine.hpp"
 #include "../target/context.hpp"
+#include <cstdlib>
 #include <future>
 #include <numeric>
 
@@ -35,6 +36,12 @@ struct Engine::Impl {
     int capacity, batch, first, end;
     bool audit;
     Stats& stats;
+    const bool overlap_shared = [] {
+        const char* mode = std::getenv("HY4_PREFILL_OVERLAP");
+        if (!mode || !std::strcmp(mode,"0")) return false;
+        if (!std::strcmp(mode,"1")) return true;
+        throw std::invalid_argument("HY4_PREFILL_OVERLAP: 0 | 1");
+    }();
     Queue owner{0};
     Context& cache;
     Floats staged, keys, scores;
@@ -58,7 +65,9 @@ struct Engine::Impl {
           partial(k*9*32), qa(k*1024), q(k*wide), gate(k*wide), attention(k*wide),
           index_q(k*2048), factors(k*16), g(k*dense), up(k*dense), shared(k*width),
           router(k*experts), down(k*dim), merged(k*dim), memory(w,k,lo,hi),
-          dispatch(w,k,lo,hi,mode,stats), history(session.history) {}
+          dispatch(w,k,lo,hi,mode,stats), history(session.history) {
+        stats.shared_overlap = overlap_shared;
+    }
 
     HC hyper(const Run& r, const string& base, bool final = false) {
         int rows = final ? 4 : 8;
@@ -210,15 +219,22 @@ struct Engine::Impl {
         p += "mlp.";
         int size = i ? dim : dense;
         auto base = i ? p+"shared_experts." : p;
-        w.linear(r,base+"gate_proj",mix.p,g.p,size,width);
-        w.linear(r,base+"up_proj",mix.p,up.p,size,width);
-        swiglu(g.p,up.p,r.k*size,r.s);
-        w.linear(r,base+"down_proj",g.p,i ? shared.p : branch.p,width,size);
-        if (!i) rms(branch.p,w.bf(p+"post_fc2_norm.weight",width),width,width,r.k,r.s);
-        else {
+        auto ffn = [&] {
+            w.linear(r,base+"gate_proj",mix.p,g.p,size,width);
+            w.linear(r,base+"up_proj",mix.p,up.p,size,width);
+            swiglu(g.p,up.p,r.k*size,r.s);
+            w.linear(r,base+"down_proj",g.p,i ? shared.p : branch.p,width,size);
+        };
+        // Preserve the original order unless the overlap experiment is selected.
+        if (!i || !overlap_shared) ffn();
+        if (!i) {
+            rms(branch.p,w.bf(p+"post_fc2_norm.weight",width),width,width,r.k,r.s);
+        } else {
             w.linear(r,p+"gate",mix.p,router.p,experts,width);
             w.linear(r,p+"routed_expert_down_proj",mix.p,down.p,dim,width);
-            dispatch.run(r,i,router.p,down.p,merged.p,sweep && i==1);
+            dispatch.run(r,i,router.p,down.p,merged.p,sweep && i==1,[&] {
+                if (overlap_shared) ffn();
+            });
             w.linear(r,p+"routed_expert_up_proj",merged.p,branch.p,width,dim);
             rms(branch.p,w.bf(p+"combine_output_norm.weight",width),width,width,r.k,r.s,
                 1.e-5f,shared.p);

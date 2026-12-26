@@ -186,7 +186,8 @@ struct Dispatch::Impl {
         HY4_HIP(hipSetDevice(0));
     }
 
-    void run(const Run& r, int l, const float* logits, const float* x, float* merged, bool sweep) {
+    void run(const Run& r, int l, const float* logits, const float* x, float* merged, bool sweep,
+             const std::function<void()>& shared) {
         auto start = Clock::now();
         int k = r.k;
         size_t bytes = k*dim*sizeof(float);
@@ -195,6 +196,9 @@ struct Dispatch::Impl {
         sync(r.s);
         stats.ready_us += elapsed(start); // prior queued owner work plus D2H
         start = Clock::now();
+        // The shared FFN only needs the normalized input. Let the owner
+        // stream produce it while we plan and run the routed experts.
+        shared();
         for (int t = 0; t < k; ++t)
             choose(router+t*experts,bias[l],ids.data()+t*routes,gains+t*routes);
         if (sweep) {
@@ -217,8 +221,12 @@ struct Dispatch::Impl {
             bind_feeder();
             stream(a,l,k);
         });
+        auto cpu = Clock::now();
         residual(a,l,k);
+        stats.cpu_us += elapsed(cpu);
+        auto wait = Clock::now();
         feeder.get();
+        stats.peer_wait_us += elapsed(wait);
         for (int i = 0; i < k*dim; ++i) peer[i] += out[i];
         HY4_HIP(hipMemcpyAsync(local.x.p,peer,bytes,hipMemcpyHostToDevice,r.s));
         sync(local.queue.s);
@@ -232,7 +240,8 @@ Dispatch::Dispatch(Weights w, int k, int first, int end, Policy m, Stats& stats)
     : p(std::make_unique<Impl>(w,k,first,end,m,stats)) {}
 Dispatch::~Dispatch() = default;
 void Dispatch::rebind(const Model& model) { p->bind(model,1,layers); }
-void Dispatch::run(const Run& r, int l, const float* logits, const float* x, float* y, bool sweep) {
-    p->run(r,l,logits,x,y,sweep);
+void Dispatch::run(const Run& r, int l, const float* logits, const float* x, float* y, bool sweep,
+                   const std::function<void()>& shared) {
+    p->run(r,l,logits,x,y,sweep,shared);
 }
 } // namespace hy4::prefill

@@ -79,6 +79,8 @@ void run(Weights weights, const vector<int>& ids, int batch, int lo, int hi, Pol
          << ",\"max_mla_abs\":" << s.max_mla_error
          << ",\"engram_rows\":" << s.unique_rows << ",\"io_wait_us\":" << s.wait_io_us
          << ",\"router_ready_us\":" << s.ready_us << ",\"moe_path_us\":" << s.moe_us << ",\"audit_attn_us\":" << s.attention_us
+         << ",\"shared_overlap\":" << int(s.shared_overlap)
+         << ",\"cpu_us\":" << s.cpu_us << ",\"peer_wait_us\":" << s.peer_wait_us
          << ",\"cold\":" << s.cold << ",\"streamed\":" << s.streamed
          << ",\"hits\":[" << s.hits[0] << ',' << s.hits[1] << ',' << s.hits[2] << "]}\n";
 }
