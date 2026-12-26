@@ -225,14 +225,21 @@ struct Arena {
 #endif
             void* p = mmap(nullptr, span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (p == MAP_FAILED) throw std::bad_alloc();
-            ptr = static_cast<std::byte*>(p);
+            auto base = static_cast<std::byte*>(p);
 #ifndef HY4_LOADER_TEST
-            const size_t head = (-uintptr_t(ptr)) & (huge-1);
+            const size_t head = (-uintptr_t(base)) & (huge-1);
             const size_t tail = span-size-head;
-            if (head) munmap(ptr,head);
-            ptr += head;
-            if (tail) munmap(ptr+size,tail);
+            if (head && munmap(base,head)) {
+                munmap(base,span);
+                throw std::runtime_error("cannot trim host arena prefix");
+            }
+            base += head;
+            if (tail && munmap(base+size,tail)) {
+                munmap(base,size+tail);
+                throw std::runtime_error("cannot trim host arena suffix");
+            }
 #endif
+            ptr = base;
             if (madvise(ptr,size,advice))
                 std::fprintf(stderr,"hy4_load: arena madvise failed: %s\n",std::strerror(errno));
         } else {
