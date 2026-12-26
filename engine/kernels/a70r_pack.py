@@ -1,6 +1,7 @@
 """Offline Wave 16 HYCB v1. No loader/production changes.
 
   python -m engine.kernels.a70r_pack plan
+  python -m engine.kernels.a70r_pack banks CACHE --owner screen.i8 --topology A0
   python -m engine.kernels.a70r_pack pack OUT --owner OWNER.npy --topology B25 \
       --mode A70R --train TRACE1.npz TRACE2.npz ...
   python -m engine.kernels.a70r_pack identity OUT --owner OWNER.npy --topology B25 \
@@ -69,6 +70,33 @@ def panel_size(counts):
         g, bits = 12 * n * (2 - i // 3), 2 + i % 3
         size += sum(align(s, 64) for s in (2 * n, 16 * bits * g, 2 * g, g if bits < 4 else 0))
     return size
+
+
+def calibrated_banks(path, owner):
+    """Header audit after native --check-cal (not a substitute for its CRCs)."""
+    size = panel_size(EXAMPLE)
+    stride = align(size, 4096)
+    totals = np.zeros((41, 6), dtype=np.int64)
+    histogram = {}
+    with path.open("rb", buffering=0) as f:
+        if f.seek(0, 2) != 41 * 512 * stride:
+            raise ValueError("wrong calibrated extent")
+        for l, e in zip(*np.where(owner == -1)):
+            f.seek((int(l) * 512 + int(e)) * stride)
+            data = f.read(256)
+            if len(data) != 256 or struct.unpack_from("<4s4HI4HI", data) != (
+                b"HYCB", 1, 64, l + 1, e, size, N, 128, 6, 0, 64
+            ):
+                raise ValueError("invalid HYCB header")
+            counts = tuple(struct.unpack_from("<H", data, 64 + 32 * i)[0] for i in range(6))
+            if panel_size(counts) != size:
+                raise ValueError("wrong serialized quota")
+            totals[l] += counts
+            histogram[counts] = histogram.get(counts, 0) + 1
+    n = int((owner == -1).sum())
+    return dict(cold=n, owner_sha256=cm.digest(owner.tobytes()), panel_bytes=size,
+                payload=n * size, w4_payload=n * W4_BYTES, by_layer=totals.tolist(),
+                counts_and_frequency=[[*k, v] for k, v in sorted(histogram.items())])
 
 
 def check_owner(owner, topology):
@@ -674,7 +702,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("action", choices=("plan", "pack", "identity", "screen", "_candidate"))
+    parser.add_argument("action", choices=("plan", "banks", "pack", "identity", "screen", "_candidate"))
     parser.add_argument("directory", type=Path, nargs="?")
     parser.add_argument("--owner", type=Path)
     parser.add_argument("--topology", choices=("A0", "B25"))
@@ -691,6 +719,9 @@ def main(argv=None):
             result = {"scope": "L5 train exposure only", "layouts": list(l5_plans())}
         elif not (a.directory and a.owner and a.topology):
             raise ValueError("need directory, --owner and --topology")
+        elif a.action == "banks":
+            owner = np.fromfile(a.owner, dtype=np.int8).reshape(41, 512)
+            result = calibrated_banks(a.directory, check_owner(owner, a.topology))
         elif a.action != "pack" and not a.teacher:
             raise ValueError("need --teacher full.npz")
         elif a.action == "screen":

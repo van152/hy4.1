@@ -24,6 +24,10 @@ struct Audit {
     std::unique_ptr<Expert[]> raw;
     std::unique_ptr<Buffer[]> panels;
     cold::View views[experts];
+#ifdef HY4_INTERVENE
+    std::array<std::vector<uint8_t>,experts> identity;
+    cold::View gu[experts], down[experts], reference[experts];
+#endif
     std::array<Slots,3> slots;
     float mid[max_batch*routes*dim], part[max_batch*routes*dim], tmp[max_batch*dim];
     int layer = 0;
@@ -58,6 +62,15 @@ struct Audit {
                 views[id] = cold::validate(reinterpret_cast<const uint8_t*>(record.data),
                                            cold::example_bytes,l,id);
                 int owner = placement.owner.at(l-1)[id];
+#ifdef HY4_INTERVENE
+                if (owner == host) {
+                    identity[id] = cold::pack(raw[id],l,id).bytes;
+                    reference[id] = cold::validate(identity[id].data(),identity[id].size(),l,id);
+                    gu[id] = down[id] = views[id];
+                    std::copy_n(reference[id].banks+3,3,gu[id].banks+3);
+                    std::copy_n(reference[id].banks,3,down[id].banks);
+                }
+#endif
                 for (int d : {0,1,2}) slots[d][id] = owner == (d == 2 ? host : d) ? id : -1;
             } catch (...) {
                 #pragma omp critical
@@ -75,6 +88,13 @@ struct Audit {
              const float* x, const float* gains, float* out, double* stats) {
         if (l != layer || !layer || rows < 1 || (k != 1 && k != 8))
             throw std::invalid_argument("audit input");
+        const cold::View* selected = views;
+#ifdef HY4_INTERVENE
+        if (mixed == 2) selected = gu;
+        if (mixed == 3) selected = down;
+        if (mixed == 4) selected = reference;
+        if (mixed >= 2 && mixed <= 4) mixed = 1;
+#endif
         if (mixed != 0 && mixed != 1
 #ifdef HY4_PAIRED
             && !(mixed == 2 && cold_only)
@@ -97,7 +117,7 @@ struct Audit {
                 if (mixed == 2) cold::before_moe(p,views,args);
                 else
 #endif
-                if (d == 2 && mixed) cold::moe(p,views,args);
+                if (d == 2 && mixed) cold::moe(p,selected,args);
                 else cpu_moe(p,args);
                 if (d == 2) {
                     stats[0] += std::chrono::duration<double,std::micro>(Clock::now()-begin).count();
@@ -133,6 +153,9 @@ extern "C" void audit_release() {
     audit->layer = 0;
     audit->raw.reset();
     audit->panels.reset();
+#ifdef HY4_INTERVENE
+    for (auto& buf : audit->identity) std::vector<uint8_t>().swap(buf);
+#endif
 }
 extern "C" const char* audit_run(int l, int rows, int k, int mixed, int cold_only,
                                  const int* ids, const float* x, const float* gains,

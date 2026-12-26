@@ -1,4 +1,5 @@
 #include "cold_mixedbit.hpp"
+#include "cold_mixedbit.refine.hpp"
 
 #include <cmath>
 #include <cstring>
@@ -75,8 +76,47 @@ inline void dot(const Bank& bank, int row, const float* const* x, float* y) {
     for (int t = 0; t < M; ++t) y[t] = horizontal(acc[t]);
 }
 
+#ifdef HY4_REFINEMENT
+// Reconstruct directly into eight int32 lanes; never expand an expert,
+// and keep the original W4 FMA and group-reduction order.
+template<int B, int M>
+inline void exact_dot(const Bank& bank, int row, const uint8_t* offsets,
+                      const float* const* x, float* y) {
+    auto h = offsets+u32(offsets+4*row);
+    __m256 acc[M]{};
+    auto lanes = _mm256_setr_epi32(0,1,2,3,4,5,6,7);
+    for (int g = 0; g < groups; ++g) {
+        auto scale = _mm256_set1_ps(bf16(u16(h)));
+        int n = h[2];
+        auto lut = broadcast(h+3);
+        auto shift = _mm256_mullo_epi32(lanes,_mm256_set1_epi32(n));
+        auto mask = _mm256_set1_epi32((1<<n)-1);
+        h += 7;
+        const uint8_t* q = bank.codes+(row*groups+g)*16*B;
+        __m256 sum[M]{};
+        for (int i = 0; i < 16; ++i) {
+            unsigned bits = 0;
+            std::memcpy(&bits,q+B*i,B);
+            auto key = _mm256_srlv_epi32(_mm256_set1_epi32(bits),
+                                         _mm256_mullo_epi32(lanes,_mm256_set1_epi32(B)));
+            key = _mm256_and_si256(key,_mm256_set1_epi32((1<<B)-1));
+            auto base = _mm256_and_si256(_mm256_srlv_epi32(lut,_mm256_slli_epi32(key,2)),
+                                         _mm256_set1_epi32(15));
+            auto delta = _mm256_and_si256(_mm256_srlv_epi32(broadcast(h),shift),mask);
+            h += n;
+            auto w = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_add_epi32(base,delta),
+                                                        _mm256_set1_epi32(8)));
+            for (int t = 0; t < M; ++t)
+                sum[t] = _mm256_fmadd_ps(w,_mm256_loadu_ps(x[t]+128*g+8*i),sum[t]);
+        }
+        for (int t = 0; t < M; ++t) acc[t] = _mm256_fmadd_ps(sum[t],scale,acc[t]);
+    }
+    for (int t = 0; t < M; ++t) y[t] = horizontal(acc[t]);
+}
+#endif
+
 template<int B, int M, bool Down>
-void stripe(const Bank& b, int lo, int hi, const Job& job, MoE p) {
+void stripe(const Bank& b, int lo, int hi, const Job& job, MoE p, const uint8_t* extra) {
     const float* x[M];
     float* dst[M];
     for (int t = 0; t < M; ++t) {
@@ -84,15 +124,25 @@ void stripe(const Bank& b, int lo, int hi, const Job& job, MoE p) {
         x[t] = Down ? p.mid+r*dim : p.x+(r/routes)*dim;
         dst[t] = (Down ? p.part : p.mid) + r*dim;
     }
+    auto multiply = [&](int row, float* y) {
+#ifdef HY4_REFINEMENT
+        if constexpr (B < 4) {
+            if (extra) return exact_dot<B,M>(b,row,extra,x,y);
+        }
+#else
+        (void)extra;
+#endif
+        dot<B,M>(b,row,x,y);
+    };
     for (int i = lo; i < hi; ++i) {
         int row = u16(b.ids+2*i);
         float g[M], u[M];
         if constexpr (Down) {
-            dot<B,M>(b,i,x,g);
+            multiply(i,g);
             for (int t = 0; t < M; ++t) dst[t][row] = g[t];
         } else {
-            dot<B,M>(b,2*i,x,g);
-            dot<B,M>(b,2*i+1,x,u);
+            multiply(2*i,g);
+            multiply(2*i+1,u);
             for (int t = 0; t < M; ++t) {
                 float gate = std::min(10.f,g[t]);
                 dst[t][row] = gate / (1.f+std::exp(-gate)) * std::clamp(u[t],-10.f,10.f);
@@ -102,28 +152,31 @@ void stripe(const Bank& b, int lo, int hi, const Job& job, MoE p) {
 }
 
 template<int B, bool Down>
-void dispatch(const Bank& b, int lo, int hi, const Job& job, MoE p) {
-    using Kernel = void(*)(const Bank&,int,int,const Job&,MoE);
+void dispatch(const Bank& b, int lo, int hi, const Job& job, MoE p,
+              const uint8_t* extra = nullptr) {
+    using Kernel = void(*)(const Bank&,int,int,const Job&,MoE,const uint8_t*);
     static constexpr Kernel kernels[] = {
         stripe<B,1,Down>, stripe<B,2,Down>, stripe<B,3,Down>, stripe<B,4,Down>,
         stripe<B,5,Down>, stripe<B,6,Down>, stripe<B,7,Down>, stripe<B,8,Down>
     };
-    kernels[job.count-1](b,lo,hi,job,p);
+    kernels[job.count-1](b,lo,hi,job,p,extra);
 }
 
 template<bool Down>
-void project(const std::vector<Job>& jobs, const View* views, MoE p) {
+void project(const std::vector<Job>& jobs, const View* views, MoE p,
+             const refine::Streams* corrections) {
     constexpr int tile = 64;
     #pragma omp for schedule(static, 2)
     for (int n = 0; n < int(jobs.size())*(dim/tile); ++n) {
         const auto& j = jobs[n/(dim/tile)];
         const auto* b = views[j.expert].banks + (Down ? 3 : 0);
+        auto extra = corrections ? corrections[j.expert].data()+(Down ? 3 : 0) : nullptr;
         int lo = n%(dim/tile)*tile, hi = lo+tile;
         // A tile can straddle a bank boundary, but a dot never does.
-        if (lo < b[0].rows) dispatch<2,Down>(b[0],lo,std::min(hi,b[0].rows),j,p);
+        if (lo < b[0].rows) dispatch<2,Down>(b[0],lo,std::min(hi,b[0].rows),j,p,extra ? extra[0] : nullptr);
         lo = std::max(0,lo-b[0].rows);
         hi -= b[0].rows;
-        if (hi > 0 && lo < b[1].rows) dispatch<3,Down>(b[1],lo,std::min(hi,b[1].rows),j,p);
+        if (hi > 0 && lo < b[1].rows) dispatch<3,Down>(b[1],lo,std::min(hi,b[1].rows),j,p,extra ? extra[1] : nullptr);
         if (hi > b[1].rows) dispatch<4,Down>(b[2],std::max(0,lo-b[1].rows),hi-b[1].rows,j,p);
     }
 }
@@ -271,6 +324,10 @@ static void run(const std::vector<Job>& jobs, int batch, const View* views, MoE 
             int r = job.route[i];
             active[r/routes] |= 1u << (r%routes);
         }
+    const refine::Streams* corrections = nullptr;
+#ifdef HY4_REFINEMENT
+    corrections = refine::prepare(jobs,views);
+#endif
     const float* input = p.x;
     if (p.rounded) p.x = p.rounded;
     #pragma omp parallel
@@ -280,14 +337,14 @@ static void run(const std::vector<Job>& jobs, int batch, const View* views, MoE 
             for (int i = 0; i < batch; ++i)
                 if (active[i]) round_token(input+i*dim,p.rounded+i*dim);
         }
-        project<false>(jobs,views,p);
+        project<false>(jobs,views,p,corrections);
         if (p.rounded) {
             #pragma omp for
             for (int i = 0; i < batch*routes; ++i)
                 if (active[i/routes] & (1u << (i%routes)))
                     round_token(p.mid+i*dim,p.mid+i*dim);
         }
-        project<true>(jobs,views,p);
+        project<true>(jobs,views,p,corrections);
         #pragma omp for collapse(2)
         for (int t = 0; t < batch; ++t)
             for (int d = 0; d < dim; d += 64) {

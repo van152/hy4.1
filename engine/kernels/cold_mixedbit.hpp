@@ -49,12 +49,19 @@ public:
 
 // Offline only (cold_mixedbit.pack.cc). Never fit on the screening prompt.
 // Example forces the R2 size fixture, not a recommended deployment policy.
-enum class Mode { Identity, W3, Example, Calibrated };
+enum class Mode { Identity, W3, Example, Calibrated, Activation };
+// One train-only record per logical expert, compact even for large calibration sets.
+struct Moments {
+    float visits, mass; // sum of squared routing gains
+    float x[dim], h[dim], dg[dim], du[dim]; // gain-weighted sums of squares
+};
+static_assert(sizeof(Moments) == (2+4*dim)*sizeof(float));
 struct Fit {
     Mode mode = Mode::Identity;
     // Optional d[g,i] in original gate/up/down order, 3*dim*dim doubles.
     const double* importance = nullptr;
     double price = 0; // proxy squared error per byte saved
+    const Moments* moments = nullptr;
 };
 struct Result {
     std::vector<uint8_t> bytes;

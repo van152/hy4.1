@@ -1,5 +1,12 @@
 // c++ -O3 -std=c++17 -ffp-contract=off -mavx2 -mfma -fopenmp cold_mixedbit.{cpp,pack.cc,test.cc} moe_avx2.cpp -o build/test-cold
 #include "cold_mixedbit.hpp"
+#ifdef HY4_REFINEMENT
+#include "cold_mixedbit.refine.hpp"
+namespace hy4::cold::refine {
+static const Streams* inject = nullptr;
+const Streams* prepare(const std::vector<Job>&, const View*) { return inject; }
+}
+#endif
 
 #include <chrono>
 #include <cmath>
@@ -160,6 +167,20 @@ void round_row(float* row) {
 }
 
 void parity(const Expert& raw, c::View mixed, c::View identity) {
+#ifdef HY4_REFINEMENT
+    auto patch = std::make_unique<c::refine::Record>();
+    const auto n = c::refine::encode(raw,mixed,*patch);
+    auto streams = c::refine::validate(mixed,*patch,n);
+    rejects([&]{ c::refine::validate(mixed,*patch,n-1); });
+    rejects([&]{ c::refine::validate(mixed,*patch,n+1); });
+    auto crc = c::refine::crc(patch->data,n);
+    auto& width = patch->data[le(patch->data,4)+2];
+    auto saved = width;
+    width = 5;
+    rejects([&]{ c::refine::validate(mixed,*patch,n); });
+    check(crc!=c::refine::crc(patch->data,n),"undetected residual damage");
+    width = saved;
+#endif
     std::mt19937 rng(843);
     for (int m = 1; m <= 8; ++m) {
         std::array<int,experts> slots;
@@ -200,6 +221,13 @@ void parity(const Expert& raw, c::View mixed, c::View identity) {
             cpu_moe(plan,args(w,qdq));
             c::moe(plan,&identity,args(y,qdq));
             w.compare(y);
+#ifdef HY4_REFINEMENT
+            poison(y);
+            c::refine::inject = &streams;
+            c::moe(plan,&mixed,args(y,qdq));
+            c::refine::inject = nullptr;
+            w.compare(y);
+#endif
         }
         std::cout << "m=" << m << " mixed scalar + W4, F32/QDQ exact\n";
     }
@@ -332,6 +360,31 @@ void run(bool benchmark) {
     check(c::pack(*raw,1,0,{c::Mode::Calibrated,nullptr,1.}).bytes==w4.bytes,"no stats");
     auto read = [](const auto& p) { return c::validate(p.data(),p.size(),1,0); };
     auto identity = read(w4.bytes);
+    c::Moments stats{};
+    c::Fit fit{c::Mode::Activation,nullptr,0,&stats};
+    auto prior = c::pack(*raw,1,0,fit);
+    stats.mass = 2;
+    stats.visits = 32;
+    for (int i = 0; i < dim; ++i) {
+        stats.x[i] = 1+(i%37);
+        stats.h[i] = .02f;
+        stats.dg[i] = stats.du[i] = i == 123 ? 10000.f : 1.f;
+    }
+    auto started = std::chrono::steady_clock::now();
+    auto trained = c::pack(*raw,1,0,fit);
+    std::cout << "activation seconds=" << std::chrono::duration<double>(
+        std::chrono::steady_clock::now()-started).count() << '\n';
+    check(trained.bytes.size()==c::example_bytes && trained.bytes!=prior.bytes &&
+          trained.bytes!=mixed.bytes,"activation allocation");
+    auto cal = read(trained.bytes);
+    bool protected_row = false;
+    for (int i = 0; i < cal.banks[2].rows; ++i)
+        protected_row |= le(cal.banks[2].ids+2*i,2) == 123;
+    check(protected_row,"sensitive GU row");
+    parity(*raw,cal,identity);
+    stats.dg[7] = -1;
+    rejects([&]{ c::pack(*raw,1,0,fit); });
+    rejects([&]{ c::pack(*raw,1,0,{c::Mode::Activation}); });
     for (int d : {0,1}) {
         const auto& b = identity.banks[3*d+2];
         for (int j = 0; j < dim; ++j)
