@@ -1,0 +1,212 @@
+{
+  "lane": "L35-live-verify-l32-and-dfly-hip",
+  "branch": "exp/L35-live-verify-l32-and-dfly-hip",
+  "base": "ffefcff3f495fc73c839f6f16af79ffbd4012161",
+  "commits": ["5a398f715725a9ebeba3ecf43b58254a908f3d1c","44ce5ed0a7d7bc8d90edb35008952185e0cae2d0"],
+  "host": {
+    "machine": "oak-direct",
+    "date_local": "2026-12-26 +08:00",
+    "worktree": "/mnt/z/aiproject/hy4-infra/wt/L35-live-verify-l32-and-dfly-hip",
+    "toolchain": "/mnt/z/aiproject/qwen4-infra2/rocm102",
+    "model": "/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4",
+    "devices": ["gfx1201","gfx906"],
+    "cpu": "HY4_SAFE_CORES=9 taskset -c 0-8,12-20 (1ff1ff)",
+    "gpu": "engine/core/gpu_idle.sh before + inside; both <3072 MiB and <=30% busy. gpu_lock.main LOCK_EX on /home/oak/aiproj_linux/qwen4-infra2-cache/gpu.lock (inode 1534888, flock -x equivalent); process-local META_PATH under L35 build only; timeout 30s per lease.",
+    "build": "make -sj4 -C engine/{target,runtime,vision} separately (default target + cpu-check; runtime build/measure; vision libhy4_vit.so, check-ir, replay). .base = unmodified ffefcff, unsuffixed target/measure = 44ce5ed, vision unchanged."
+  },
+  "isa": {
+    "method": "ROCm llvm-readelf --notes + llvm-objdump -d over every linked HIP bundle. vgpr/sgpr=sum of spill_count, private=max private_segment_fixed_size B/lane, scratch_ops=static scratch/buffer load/store count.",
+    "scope": "L32 target kernels clean; residual.hip is in measure, not target. Remaining gfx906 spills at ffefcff are DFly lc_gate<5>=16 and lc_down<5>=9; prune private 60 B/lane also removed. No spills or private segment in either candidate architecture.",
+    "linked": {
+      "target.base": {
+        "sha256": "86bf1e3f16a691361c9542b31c17b81204ec559292499648b17ed79b718e9de6",
+        "gfx906": {"objects":7,"kernels":125,"vgpr":25,"sgpr":0,"private":68,"scratch_ops":314,"nonzero":[["_ZN3hy47runtime3ops7lc_gateILi5EEEvNS1_6LinearES3_PKDv8_DF16_PKfPt.kd",16],["_ZN3hy47runtime3ops7lc_downILi5EEEvNS1_6LinearEPKDv8_DF16_PKfPtPKti.kd",9]]},
+        "gfx1201": {"objects":7,"kernels":125,"vgpr":0,"sgpr":0,"private":0,"scratch_ops":0}
+      },
+      "target": {"sha256":"2ec7228ea946bfca23f82563cebeb1b8a3d9e381a79a49576ca20407cd40ba01","gfx906":{"objects":7,"kernels":129,"vgpr":0,"sgpr":0,"private":0,"scratch_ops":0},"gfx1201":{"objects":7,"kernels":129,"vgpr":0,"sgpr":0,"private":0,"scratch_ops":0}},
+      "measure.base": {
+        "sha256": "bdedf106739c3d41a09962a265d8bc6e3a7fc46890ba5d6c63e79091aa740138",
+        "gfx906": {"objects":2,"kernels":61,"vgpr":25,"sgpr":0,"private":68,"scratch_ops":314,"nonzero":[["_ZN3hy47runtime3ops7lc_gateILi5EEEvNS1_6LinearES3_PKDv8_DF16_PKfPt.kd",16],["_ZN3hy47runtime3ops7lc_downILi5EEEvNS1_6LinearEPKDv8_DF16_PKfPtPKti.kd",9]]},
+        "gfx1201": {"objects":2,"kernels":61,"vgpr":0,"sgpr":0,"private":0,"scratch_ops":0}
+      },
+      "measure": {"sha256":"119c0938783d78937d02fceb2b4569e445256a0d5db1cc6e6f7f569362e3f139","gfx906":{"objects":2,"kernels":67,"vgpr":0,"sgpr":0,"private":0,"scratch_ops":0},"gfx1201":{"objects":2,"kernels":67,"vgpr":0,"sgpr":0,"private":0,"scratch_ops":0}},
+      "libhy4_vit.so": {"sha256":"9771113b01007272189706299cdc8d88615b4ed4deb3426b0ca9518f506636e6","gfx906":{"objects":1,"kernels":29,"vgpr":0,"sgpr":0,"private":0,"scratch_ops":0},"gfx1201":{"objects":1,"kernels":29,"vgpr":0,"sgpr":0,"private":0,"scratch_ops":0}}
+    }
+  },
+  "vision": {
+    "entry": "engine.vision.test_hip.Native test_small/test_rect/test_large, GPU0, HY4_VIT_TIMING=1; orig.<HxW>.<precision>.log in engine/vision/build. One encode per process, not kernel-only.",
+    "reference": "L31-live-server-vit-and-b25-diag/engine/vision/build/<HxW>.npz, 4/4 feature digests matched L31 ledger",
+    "gate": "8/8 passed unchanged. max_abs<=1e-2, max row relative L2<=2e-4, newline exact, patches exact where traced; 5 checks for small/rect, final features only for large.",
+    "columns": ["encode_ms","V26 [max_abs,max_row_rel_l2] or null","image_features [max_abs,max_row_rel_l2]","image_features sha256"],
+    "runs": {
+      "1024x1024": {
+        "ref_sha256": "cad6b9f38416d27789b38e8413d5321db74159fbf1a59bc2c8c86f9128567e19",
+        "fp16x2": [1264.657,null,[0.000019311904907226562,0.000013092964956361626],"29a33eed2831c6c24f97f3fb48f0c0093ddea821dd2b8da396349f2854293e44"],
+        "fp32": [1421.992,null,[0.00003445148468017578,0.000029472976724108864],"c75d719dbb05edf3ebe5010104af427b5d6f08ec144c71d0524b4061b7150d1c"]
+      },
+      "2048x2048": {
+        "ref_sha256": "05635e48ebd80707210bb77d9b9779ec769bbfacdc0909355f79e88a8e1a6ae7",
+        "fp16x2": [3644.705,null,[0.00002193450927734375,0.000017924868343854554],"07d3ed60899984979fb792937a29bc701fa545b8c76b7a058a46dc59b9db1d16"],
+        "fp32": [14321.158,null,[0.0001838207244873047,0.0001370798396338025],"02b4b117708693b191e73486510c85f2cee282d5e8c16b7b7b17c3eb01e8f6a4"]
+      },
+      "256x288": {
+        "ref_sha256": "4d5ba9c94df2ee5a2635a160c28d148b905b1f5e406b2f45980f0f4f17945c29",
+        "fp16x2": [1161.083,[0.0019683837890625,0.000026407718795392862],[0.000020742416381835938,0.000009909975900228234],"bc2e088b40dcd839d34343ce1caeac9d53e11a2fd5031a3d347df584ed2e0ce3"],
+        "fp32": [1268.538,[0.001373291015625,0.000014063711733966104],[0.000010073184967041016,0.000010347661192537258],"b3cc37aab8d577554a6baa97509ad086a634031a9045f47b3aad874a9aa1eba4"]
+      },
+      "64x96": {
+        "ref_sha256": "b1780323ea5606568b7ffafedb7a377d8794f72e632b223f1579a09733c469dd",
+        "fp16x2": [1217.429,[0.0003509521484375,0.000002351310838441434],[0.0000010728836059570312,0.0000011606755748921833],"1ea1e0fe8924917faf518d228d92462a22eb5b6b77ba267123e1727de80d0875"],
+        "fp32": [1337.534,[0.00042724609375,0.0000033345966510446687],[0.0000022649765014648438,0.0000023641710429097616],"ba9841b04480270afaa9830778d2d8dd9f71f0c7ee2ff577d4bbc0203a6cd054"]
+      }
+    }
+  },
+  "runtime": {
+    "changes": ["Bound lc_gate/lc_down to 128 threads and prune to 1; batch four keys + one value per Engram layer (7 to 3 compute launches).","Share recall probabilities in LDS, vectorize paired channels, dispatch by context, handle repeated selections. Fuse norms with BF16 boundaries intact.","Batch greedy confidence 7 to 1; paired greedy LC gate rows only on GPU0 (gfx906 regression in pilot). Keep beam path."],
+    "control": "engine/runtime/build/measure[.base], real weights, synthetic prefix, GPU_MAX_HW_QUEUES=1. Wall including D2H, n=32; not check-width draft_us. profile means from 8 separate marked runs; do not sum as wall.",
+    "columns": ["p50_us","p95_us","p99_us"],
+    "dfly_rows": ["A8 ctx64 eager","A8 ctx64 fixed graph","A16 ctx64 eager","A8 ctx2048 eager","A8 ctx2048 fixed graph"],
+    "profile_rows": ["ctx64","ctx2048"],
+    "engram_rows_n100": ["hash+submit","hash+64 rows ready","hash+AIO+4 projections"],
+    "exact": "Rehashed all bench.sha entries at engine/runtime/build/<tag>: 9 paired hidden/logits/confidence tensors per GPU, 8 Engram tensors. Both rollback/invalid cases passed on both GPUs. beamV8 GPU0 B=2/4 x ctx=64/2048 matched 845824 greedy logits and 7 IDs/confidences per case.",
+    "target_prefix": {
+      "cases": 96,
+      "method": "Temporary linked driver on both devices: FP32 KV/hidden, B=1,2,4, dense or sparse with repeated IDs and holes. Before/after raw proposals + BF16 corrected logits + hidden byte-identical per GPU.",
+      "lengths": [0,1,17,57,58,63,64,65,121,122,127,128,129,2041,2042,2048],
+      "gfx1201": "ae47c711eaa6364cb360c0512eff29e3ca92a5899b594dcc420160d9de145615",
+      "gfx906": "18ff4939b9dd0c73ca1c9bf3b4d889a928f76644b038cfc3c500866fd4098aef"
+    },
+    "tail": "Engram p50 improved but end-to-end p99 regressed from 1939.69 to 3932.30 us; includes AIO. Not credited to target.",
+    "runs": {
+      "gfx1201": {
+        "tags": ["base0","v8"],
+        "n_equal": 9,
+        "manifest_sha256": "4356c6753792e825c7f93032514aa7d31db943b68c9bb3ac69b671c8dc6876a2",
+        "before": [[4449.98,5188.28,5985.25],[4440.52,4522.33,4658.16],[8295.68,8362.93,8388.92],[6166.58,7035.77,7093.52],[6150.67,7061.12,7084.02]],
+        "profile_before": [{"FFN":1041.89,"LC_down":134.705,"LC_gate":473.501,"LC_out":327.921,"O+norm":403.411,"QKV+gate":727.426,"absorb":208.786,"fusion":124.305,"head":707.387,"mix":255.16,"score":132.545,"values":220.611},{"FFN":1146.25,"LC_down":133.73,"LC_gate":507.826,"LC_out":327.78,"O+norm":424.871,"QKV+gate":759.417,"absorb":241.866,"fusion":129.79,"head":801.931,"mix":1420.24,"score":661.636,"values":229.931}],
+        "after": [[4092.36,4253.01,4271.29],[4043.34,4106.03,4124.97],[8118.36,8193.07,8212.8],[4885.06,5076.05,5348.01],[4857.26,4964.58,4967.92]],
+        "profile_after": [{"FFN":1072.65,"LC_down":133.735,"LC_gate":320.58,"LC_out":275.605,"O+norm":399.386,"QKV+gate":647.681,"absorb":206.295,"fusion":118.77,"head":687.026,"mix":138.82,"score":132.295,"values":217.875},{"FFN":1085.24,"LC_down":133.185,"LC_gate":319.835,"LC_out":275.231,"O+norm":405.931,"QKV+gate":663.026,"absorb":233.731,"fusion":132.675,"head":693.961,"mix":428.661,"score":597.706,"values":222.53}]
+      },
+      "gfx906": {
+        "tags": ["base1","v8_1"],
+        "n_equal": 9,
+        "manifest_sha256": "d4716ec92b0411c7c919dd19e8d93589da2047a1b276cd5483a6597befb1c00c",
+        "before": [[8721.09,8838.23,8869.07],[8681.67,8710.34,8716.24],[12682.8,12789,12795.7],[11216.8,11305,11666.4],[11188.8,11225.8,11249.5]],
+        "profile_before": [{"FFN":2133.63,"LC_down":137.239,"LC_gate":584.957,"LC_out":418.898,"O+norm":1225.13,"QKV+gate":1413.03,"absorb":367.958,"fusion":154.559,"head":1722.17,"mix":330.738,"score":190.779,"values":347.178},{"FFN":2146.75,"LC_down":140.06,"LC_gate":592.758,"LC_out":422.219,"O+norm":1224.82,"QKV+gate":1415.52,"absorb":386.999,"fusion":171.34,"head":1723.67,"mix":2001.09,"score":947.997,"values":350.479}],
+        "after": [[8591.02,8697.91,8715.9],[8514.3,8561.33,8572.41],[12524.4,12613,12648.8],[9840.35,9880.6,9882.35],[9784.07,9829.32,9853.61]],
+        "profile_after": [{"FFN":2170.38,"LC_down":140.54,"LC_gate":604.479,"LC_out":364.46,"O+norm":1227.3,"QKV+gate":1331.48,"absorb":366.26,"fusion":158.2,"head":1703.78,"mix":168.26,"score":192.22,"values":348.38},{"FFN":2206.14,"LC_down":136.14,"LC_gate":600.46,"LC_out":350.02,"O+norm":1234.24,"QKV+gate":1349.64,"absorb":394.5,"fusion":150.2,"head":1724.84,"mix":564.62,"score":963.919,"values":352.94}]
+      },
+      "engram": {
+        "tags": ["engramBase","engramV8"],
+        "n_equal": 8,
+        "manifest_sha256": "6a2c1659e4ad171278fe72e7252553823f4acea2a4e3999bc188e1874c4f3221",
+        "before": [[303.773,371.903,628.965],[728.105,854.186,1082.33],[1610.16,1793.87,1939.69]],
+        "after": [[282.902,414.773,465.894],[715.645,877.576,1324.66],[1333.78,1575.33,3932.3]]
+      }
+    }
+  },
+  "status": {
+    "strict_L0": true,
+    "vit": "8/8",
+    "candidate_spills": 0,
+    "sub_3ms": false,
+    "conclusions": ["Strict L0 and 8/8 ViT passed. A0 speed and one code pair complete; queue + overlap comparisons pending.","Actual online draft exceeds 3000 us even excluding the first call. First-call and verify/AIO variability preclude attributing end-to-end changes solely to these kernels."]
+  },
+  "target": {
+    "entry": "engine/target/build/safe engine/target/build/{target.base,target}; raw stdout engine/target/build/<tag>.log (sha256 below), stderr .err on oak. All complete runs only.",
+    "env": "HY4_TOPOLOGY=A0 HY4_COLD_FORMAT=w4 HY4_KV=fp32 HY4_GREEDY=device HY4_VEFF=online HY4_LC_BEAM=1 HY4_LC_LEAF_SWAP=0 HY4_LOAD_TRACE=1; HY4_OVERLAP as logged. Capacity 512, chunk 0, ring 32, graph and cascade off, post-norm draft.",
+    "profiles_sha256": "4eb4add59bef7303907ca12d4bb6d2466223c35555ff751fe54a7060e981478f",
+    "parity": {
+      "args": "HY4_EXPERT_PROFILE=global MODEL parity <dir>; engine/target/compare.py vs L0-oracle-and-spec/build-gold/full.npz and L4-e2e-target-engine/engine/target/build/golden.T2kJaA/extended.npz",
+      "columns": ["max_abs","top5_ordered","rows"],
+      "strict": "All five logit comparisons <=5e-5, ordered Top-5 on every row, plus unmodified compare.py gates."
+    },
+    "speed": {"args":"HY4_EXPERT_PROFILE=global MODEL speed 3","units":"decode_k1.tok_s (24 tokens), verify_k8.tok_s (3x8 positions/s). top1_matches vs serial. Live expert slots, not fixed L32 planning values.","pre_L32_user_reference":[14.43,37.33]},
+    "code": {
+      "args": "--profile code MODEL check-width 17 <ids>",
+      "prompt": "def fibonacci(n):\n    if n <= 1:\n",
+      "ids": [2345,7779,46866,4363,3894,326,762,312,9548,220,16,926],
+      "serial_ids": [454,1315,312,198,326,1315,7779,46866,4363,516,220,16,8,803,7779,46866,4363],
+      "reference": "control/ledger/L29-a0-dfly-live-sprint.json runs.qc, expert_slots [1197,4125,15670]",
+      "qc": [{"draft_us":24228.773,"tok_s":30.0866930761,"veff":"online"},{"draft_us":19434.051,"tok_s":27.7325076367,"veff":"legacy"}],
+      "validation": "bench.decode.parse per trial, serial and both trials identical to L29's 17 tokens, 16 timed. proposals_sha256 over compact JSON [pos,draft,confidence] tuples. draft_us is sum over draft_calls; after_first_mean_us excludes first call of that trial. Readback includes GPU wait."
+    },
+    "tags": "golden17=parity, sNN=default queues, sqNN=one queue overlap off, soNN=one queue overlap on. All c* are single-queue check-width: cb=base, ca=candidate, co=base overlap on. Only ca uses 44ce5ed; all others ffefcff.",
+    "runs": {
+      "golden17": {
+        "sha256": "d28c4b634a5a3a93276b0f3ae3ad67180ffd22b37ab3d3fc526248b3f3835798",
+        "end": "2026-12-26T12:38:44",
+        "profile": "global",
+        "overlap": 0,
+        "load_s": 21.559000892,
+        "expert_slots": [1547,4126,15319],
+        "host_charge": 58636734192,
+        "vram_peak_bytes": [16161239040,16134746112],
+        "min_available_bytes": 5740621824,
+        "max_rel_l2_all": 0.000004681356293871871,
+        "metrics": {"logits":[0.000018596649169921875,5,5],"incremental":[0.000018596649169921875,5,5],"verify_vs_greedy":[0,8,8],"greedy_vs_l0":[0.000026702880859375,8,8],"verify_vs_l0":[0.000026702880859375,8,8]},
+        "strict": true,
+        "comparison_sha256": "2ba633cf40919bf09e7fc21bfef69c16f2897da7096e9c815f341990ade30815"
+      },
+      "cb20": {
+        "sha256": "cd184dd17d9db67b9496b371b28c9cbace7e7877d9de9f8e1890143d7a795a76",
+        "end": "2026-12-26T12:45:40",
+        "profile": "code",
+        "overlap": 0,
+        "load_s": 24.473669035,
+        "expert_slots": [1197,4126,15669],
+        "host_charge": 59917000896,
+        "vram_peak_bytes": [16014643200,16107474944],
+        "min_available_bytes": 4820135936,
+        "serial_tok_s": 15.7224256843,
+        "online": {"tok_s":27.8037958072,"AL":4,"rounds":4,"verify_rows":18,"wall_us":575460.995,"prefill_us":290291.077,"cold_bytes":11433996288,"cpu_us":305547.861,"host_wait_us":144137.021,"aio_wait_us":46328.252,"verify_us":532431.656,"draft_calls":4,"draft_us":43019.259,"matched":17,"width_commit":[[5,5],[3,1],[5,5],[5,5]],"draft_by_call_us":[27783.386,5188.709,5438.97,4608.194],"mean_us":10754.815,"after_first_mean_us":5078.624,"draft_readback_us":20432.992,"proposals_sha256":"0a5c612810b655ba66adf4a898ddee9404e4e99fd1c9a42f4a6ccc442df4bede"},
+        "legacy": {"tok_s":25.4102038692,"AL":4,"rounds":4,"verify_rows":22,"wall_us":629668.305,"prefill_us":286306.448,"cold_bytes":12853665792,"cpu_us":346031.197,"host_wait_us":147937.106,"aio_wait_us":76341.322,"verify_us":608845.772,"draft_calls":4,"draft_us":20812.003,"matched":17,"width_commit":[[7,5],[5,1],[8,8],[2,2]],"draft_by_call_us":[5423.29,4584.763,5407.77,5396.18],"mean_us":5203.001,"after_first_mean_us":5129.571,"draft_readback_us":19326.512,"proposals_sha256":"662b3478e9a62345984035f9171239a0cfed833200c4330b6cc1ff1b44b0f5ff"}
+      },
+      "ca20": {
+        "sha256": "fb8f581152cb4ec638803834a5d240dc3cd6a62061949ab939cdec6258c25480",
+        "end": "2026-12-26T12:46:18",
+        "profile": "code",
+        "overlap": 0,
+        "load_s": 25.18574691,
+        "expert_slots": [1197,4126,15669],
+        "host_charge": 59917000896,
+        "vram_peak_bytes": [16014651392,16107466752],
+        "min_available_bytes": 4804042752,
+        "serial_tok_s": 16.423121964,
+        "online": {"tok_s":29.6025845439,"AL":4,"rounds":4,"verify_rows":18,"wall_us":540493.347,"prefill_us":279353.136,"cold_bytes":11433996288,"cpu_us":307637.454,"host_wait_us":142918.054,"aio_wait_us":21422.449,"verify_us":508743.472,"draft_calls":4,"draft_us":31739.805,"matched":17,"width_commit":[[5,5],[3,1],[5,5],[5,5]],"draft_by_call_us":[18176.284,4321.562,4947.487,4294.472],"mean_us":7934.951,"after_first_mean_us":4521.174,"draft_readback_us":17358.708,"proposals_sha256":"0a5c612810b655ba66adf4a898ddee9404e4e99fd1c9a42f4a6ccc442df4bede"},
+        "legacy": {"tok_s":27.5979004601,"AL":4,"rounds":4,"verify_rows":21,"wall_us":579754.247,"prefill_us":279080.383,"cold_bytes":12528857088,"cpu_us":337198.318,"host_wait_us":147807.491,"aio_wait_us":38701.965,"verify_us":561292.651,"draft_calls":4,"draft_us":18452.316,"matched":17,"width_commit":[[7,5],[4,1],[8,8],[2,2]],"draft_by_call_us":[4922.827,4938.076,4295.392,4296.021],"mean_us":4613.079,"after_first_mean_us":4509.83,"draft_readback_us":17054.496,"proposals_sha256":"662b3478e9a62345984035f9171239a0cfed833200c4330b6cc1ff1b44b0f5ff"}
+      },
+      "s20": {
+        "sha256": "78cd530e5edc92a1d6861b824bcee7fdde61b8e383d5d73409daca14007fb986",
+        "end": "2026-12-26T12:46:55",
+        "profile": "global",
+        "overlap": 0,
+        "load_s": 24.305654772,
+        "expert_slots": [1547,4126,15319],
+        "host_charge": 58636734192,
+        "vram_peak_bytes": [16161218560,16134750208],
+        "min_available_bytes": 5204353024,
+        "top1_matches": 24,
+        "ids_digest": "b95a6a3b481aa1bb2740b4af382022281c09256dcdee17b68635a8263ad5f170",
+        "decode_k1": {"tok_s":13.408705874,"wall_us":1789881.904,"cold_bytes":28765642752,"cpu_us":868258.535,"host_wait_us":742419.313,"aio_wait_us":41349.043},
+        "verify_k8": {"tok_s":33.2425544272,"wall_us":721966.179,"cold_bytes":15689355264,"cpu_us":552123.478,"host_wait_us":125364.324,"aio_wait_us":8348.831}
+      }
+    },
+    "summary": {
+      "speed_avg": {"default":[13.409,33.243],"vs_user_pct":[-7.08,-10.95],"single_off":null,"single_on":null,"single_on_vs_off_pct":null},
+      "online": {
+        "base": {"tok_s":{"n":1,"avg":27.804,"median":27.804,"min":27.8037958072,"max":27.8037958072},"draft_us":{"n":4,"avg":10754.815,"median":5313.84,"min":4608.194,"max":27783.386},"after_first_us":{"n":3,"avg":5078.624,"median":5188.709,"min":4608.194,"max":5438.97},"first_us":[27783.386]},
+        "candidate": {"tok_s":{"n":1,"avg":29.603,"median":29.603,"min":29.6025845439,"max":29.6025845439},"draft_us":{"n":4,"avg":7934.951,"median":4634.524,"min":4294.472,"max":18176.284},"after_first_us":{"n":3,"avg":4521.174,"median":4321.562,"min":4294.472,"max":4947.487},"first_us":[18176.284]},
+        "base_overlap": null,
+        "base_avg_vs_30_09_pct": -7.6,
+        "candidate_avg_vs_30_09_pct": -1.62,
+        "avg_tok_s_delta_pct": 6.47,
+        "after_first_avg_delta_pct": -10.98,
+        "after_first_median_delta_pct": -16.71
+      },
+      "legacy_draft_us": {"base":{"n":4,"avg":5203.001,"median":5401.975,"min":4584.763,"max":5423.29},"candidate":{"n":4,"avg":4613.079,"median":4609.424,"min":4295.392,"max":4938.076}}
+    },
+    "excluded": ["No speed inferred for skipped preflights, RAM refusals (golden1/2/3/4/10/12) or watchdog exits before READY (golden0/11/14/15, s19). E.g. golden15 read 68212 MiB at 30 s during concurrent I/O; golden17 loaded in 21.559 s.","Repeated RAM and GPU checks between leases; no safety threshold, placement cap or watchdog relaxation. Historical comparisons are not paired tests against pre-L32 binaries."]
+  },
+  "next": "DFly GPU0 A8 ctx64 event means: FFN 1073 us, head 687 us, QKV+gate 648 us. Focus on FP8 weight traffic and first-call initialization; fixed graph alone saved ~49 us p50 on static inputs. Do not infer a server or L32-only speedup from these short, shared-host measurements."
+}

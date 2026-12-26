@@ -20,6 +20,32 @@ __global__ void lookup_norm(const BF* x, Norms norm, BF* out) {
         out[offset+d] = bf(fp(x[offset+d])*inv*fp(norm.lookup[blockIdx.x%heads][d]));
 }
 
+// All four keys and the value share [n,1536] input. Keep the lane-wise
+// dot and wave_sum order of dense_mm, but issue just one grid per layer.
+struct Projections {
+    Linear matrix[5];
+};
+template<int Rows>
+__global__ __launch_bounds__(128) void project_kv(Projections p, const BF* x, BF* kv, int n) {
+    int c = blockIdx.y, row = blockIdx.x*4+threadIdx.x/32, lane = threadIdx.x%32;
+    auto a = p.matrix[c];
+    const auto* w = static_cast<const BF*>(a.weight)+row*embed;
+    float sum[Rows]{};
+    #pragma unroll 4
+    for (int j = lane; j < embed; j += 32) {
+        float v = fp(w[j]);
+        #pragma unroll
+        for (int m = 0; m < Rows; ++m)
+            if (m < n) sum[m] += v*fp(x[m*embed+j]);
+    }
+    #pragma unroll
+    for (int m = 0; m < Rows; ++m) {
+        if (m >= n) break;
+        float s = wave_sum(sum[m]);
+        if (!lane) kv[(m*5+c)*width+row] = bf(s+fp(a.bias[row]));
+    }
+}
+
 // Native BF16 Engram (no table FP8 QDQ). Keep every BF16 rounding point
 // of SGLang fcde9ef's hy4_flash_engram combine kernel, including the dot.
 __global__ void combine(const BF* kv, Norms norm, BF* hidden, unsigned live) {
@@ -51,7 +77,7 @@ __global__ void combine(const BF* kv, Norms norm, BF* hidden, unsigned live) {
 struct EngramProjection::Impl {
     struct Layer {
         Norms norm;
-        Linear proj[5];
+        Projections proj;
         Row* staging = nullptr;
         hipEvent_t copied = nullptr;
         ~Layer() {
@@ -73,12 +99,12 @@ struct EngramProjection::Impl {
                 a.norm.lookup[i] = w.bf(p+"lookup_per_head_norms."+std::to_string(i)+".weight",96);
             for (int c = 0; c < 4; ++c) {
                 auto i = std::to_string(c);
-                a.proj[c] = dense(w,p+"key_projs."+i,width,embed,true);
+                a.proj.matrix[c] = dense(w,p+"key_projs."+i,width,embed,true);
                 a.norm.key[c] = w.bf(p+"norm_key."+i+".weight",width);
                 a.norm.query[c] = w.bf(p+"norm_query."+i+".weight",width);
                 a.norm.scale[c] = w.bf(p+"unified_per_hc_scales."+i,width);
             }
-            a.proj[4] = dense(w,p+"value_proj",width,embed,true);
+            a.proj.matrix[4] = dense(w,p+"value_proj",width,embed,true);
             a.norm.pre = w.bf(p+"unified_pre_gamma",width);
             HY4_HIP(hipHostMalloc(reinterpret_cast<void**>(&a.staging),block*heads*sizeof(Row)));
             HY4_HIP(hipEventCreateWithFlags(&a.copied,hipEventDisableTiming));
@@ -100,8 +126,9 @@ void EngramProjection::apply(const Rows& rows, BF* hidden, hipStream_t stream) {
     HY4_HIP(hipMemcpyAsync(impl_->raw.ptr,a.staging,bytes,hipMemcpyHostToDevice,stream));
     HY4_HIP(hipEventRecord(a.copied,stream));
     lookup_norm<<<n*heads,128,0,stream>>>(impl_->raw.ptr,a.norm,impl_->x.ptr);
-    for (int c = 0; c < 5; ++c)
-        project(stream,a.proj[c],impl_->x.ptr,impl_->kv.ptr+c*width,n,5*width);
+    dim3 grid(width/4,5);
+    if (n == 1) project_kv<1><<<grid,128,0,stream>>>(a.proj,impl_->x.ptr,impl_->kv.ptr,n);
+    else project_kv<block><<<grid,128,0,stream>>>(a.proj,impl_->x.ptr,impl_->kv.ptr,n);
     combine<<<n*4,256,0,stream>>>(impl_->kv.ptr,a.norm,hidden,rows.live);
     HY4_HIP(hipGetLastError());
 }
