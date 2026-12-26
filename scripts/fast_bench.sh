@@ -5,17 +5,19 @@ root=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 source "$root/engine/server/launch.sh"
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
     cat <<'HELP'
-Usage: scripts/fast_bench.sh [TARGET] [code|math|zh|en|all] [CAPACITY]
+Usage: scripts/fast_bench.sh [TARGET] [code|math|zh|en|all|hard] [CAPACITY]
 Defaults: engine/target/build/target, code (Fib96 + LIS64), 4096.
   scripts/fast_bench.sh all
   scripts/fast_bench.sh code 32768
   scripts/fast_bench.sh all 204800
-Each case uses a fresh prompt. "all" changes expert profiles on one load.
+  scripts/fast_bench.sh hard 204800
+Each prompt is fresh. "all" measures short outputs. "hard" prints full answers
+for manual review, including both languages for negation.
 HELP
     exit 0
 fi
 case ${1:-} in
-    code|math|zh|en|all) set -- "$root/engine/target/build/target" "$@" ;;
+    code|math|zh|en|all|hard) set -- "$root/engine/target/build/target" "$@" ;;
 esac
 (( $# <= 3 )) || usage_error 'too many arguments'
 [[ $HY4_SAFE_CORES == 12 ]] || usage_error 'fast_bench requires 12 physical cores'

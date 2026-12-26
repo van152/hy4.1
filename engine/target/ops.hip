@@ -6,6 +6,77 @@
 
 namespace hy4::target {
 namespace {
+// Each 16x16 WMMA consumes eight real verifier rows and their eight
+// rounding residuals. No expanded copy of the checkpoint weights.
+#if defined(__gfx1201__) || !defined(__HIP_DEVICE_COMPILE__)
+using Pair = int __attribute__((ext_vector_type(2)));
+using Acc = float __attribute__((ext_vector_type(8)));
+
+__global__ void pack_verify(const float* x, Pair* data, float* scale, int k) {
+#if !defined(__gfx1201__)
+    (void)x; (void)data; (void)scale; (void)k;
+#else
+    int g = blockIdx.x, b = threadIdx.x/16, j = threadIdx.x%16;
+    auto v = *reinterpret_cast<const Acc*>(x+(min(b,k-1)*gridDim.x+g)*128+j*8);
+    float peak = 1.e-12f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) peak = fmaxf(peak,fabsf(v[i]));
+    #pragma unroll
+    for (int d = 8; d; d /= 2) peak = fmaxf(peak,__shfl_xor(peak,d,16));
+    float s = peak/448.f;
+    if (!j) scale[g*8+b] = s;
+    Pair hi{}, lo{};
+    #pragma unroll
+    for (int i = 0; i < 8; i += 2) {
+        float a = v[i]/s, c = v[i+1]/s;
+        int h = __builtin_amdgcn_cvt_pk_fp8_f32(a,c,0,false);
+        auto f = __builtin_amdgcn_cvt_pk_f32_fp8(h,false);
+        int l = __builtin_amdgcn_cvt_pk_fp8_f32((a-f[0])*16.f,(c-f[1])*16.f,0,false);
+        hi[i/4] |= unsigned(h & 65535) << ((i%4)*8);
+        lo[i/4] |= unsigned(l & 65535) << ((i%4)*8);
+    }
+    data[g*256+j*16+b] = hi;
+    data[g*256+j*16+b+8] = lo;
+#endif
+}
+
+__global__ void verify_mm(Linear a, const Pair* __restrict__ x, const float* scale, float* parts) {
+#if !defined(__gfx1201__)
+    (void)a; (void)x; (void)scale; (void)parts;
+#else
+    int t = threadIdx.x, wave = t/32, r = t%16, half = t/16%2;
+    int row = blockIdx.x*16+r, groups = a.cols/128, g = blockIdx.y*8+wave;
+    auto w = reinterpret_cast<const Pair*>(a.weight)+row*(a.cols/8)+16*g;
+    Acc dot{};
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        auto u = x[g*256+(j*2+half)*16+r];
+        dot = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(u,w[j*2+half],dot);
+    }
+    float s = bf(a.scale[(row/128)*groups+g])*(half ? 1.f/16.f : 1.f);
+    __shared__ float tile[16][128];
+    #pragma unroll
+    for (int m = 0; m < 8; ++m)
+        tile[t/16][m*16+r] = dot[m]*(s*scale[g*8+m]);
+    __syncthreads();
+    float sum = 0;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) sum += tile[2*j+t/128][t%128];
+    __syncthreads();
+    if (t >= 128) tile[0][t-128] = sum;
+    __syncthreads();
+    if (t < 128) parts[(blockIdx.y*8+t/16)*a.rows+row] = sum+tile[0][t];
+#endif
+}
+
+__global__ void verify_reduce(const float* parts, float* y, int n, int stride) {
+    int i = blockIdx.x*blockDim.x+threadIdx.x;
+    float v = 0;
+    for (int j = 0; j < n; ++j) v += parts[j*stride+i];
+    y[i] = v;
+}
+#endif
+
 // Coalesce the two small projections into one system-memory write.
 __global__ void route_packet(const float* packet, float* host, int scores) {
     int i = blockIdx.x*blockDim.x+threadIdx.x;
@@ -335,6 +406,23 @@ __global__ void add_memory(float* streams, float* delta, const float* key, const
     }
 }
 } // namespace
+
+void verify_fp8(Linear a, const float* x, float* y, float* scratch, int k, Stream s) {
+#if defined(__gfx1201__) || !defined(__HIP_DEVICE_COMPILE__)
+    if (a.cols%1024 || a.rows%256 || a.cols > 16384 || a.rows > 16384 || k<1 || k>8)
+        throw std::invalid_argument("invalid FP8 attention tile");
+    int groups = a.cols/128;
+    auto data = reinterpret_cast<Pair*>(scratch);
+    auto scale = scratch+groups*512;
+    auto parts = scale+groups*8;
+    pack_verify<<<groups,128,0,s>>>(x,data,scale,k);
+    verify_mm<<<dim3(a.rows/16,groups/8),256,0,s>>>(a,data,scale,parts);
+    verify_reduce<<<k*a.rows/256,256,0,s>>>(parts,y,groups/8,8*a.rows);
+#else
+    (void)scratch;
+    fp8_linear(a,x,y,k,s);
+#endif
+}
 
 void score_phrase(const float* logits, Tokens ids, PhraseScore* out, int k, Stream s) {
     phrase_rows<<<k-1,256,0,s>>>(logits,ids,out);

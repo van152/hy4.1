@@ -1,11 +1,33 @@
 #include "engine.hpp"
+#ifdef HY4_TURBO_HIP
+#include "turbo.hpp"
+#endif
 #include "../target/context.hpp"
 #include <future>
+#include <iostream>
 #include <numeric>
 
 namespace hy4::prefill {
 namespace {
 constexpr int Q = 32, wide = 64*256, dense = 13824;
+
+// Only full W4/Q8 sessions use turbo by default. HY4_PP_TURBO=0 opts out.
+bool use_turbo(Weights w, const Context& c, int first, int end, bool audit) {
+    if (audit || first || end != layers || c.format != KVFormat::q8_0_v1 ||
+        w.m.placement().cold_format != ColdFormat::w4) return false;
+    auto flag = std::getenv("HY4_PP_TURBO");
+#ifdef HY4_TURBO_HIP
+    if (flag && std::strcmp(flag,"1")) return false;
+    // The opposite-architecture device images contain stubs, not fallbacks.
+    hipDeviceProp_t local{}, peer{};
+    HY4_HIP(hipGetDeviceProperties(&local,0));
+    HY4_HIP(hipGetDeviceProperties(&peer,1));
+    return !std::strncmp(local.gcnArchName,"gfx1201",7) &&
+           !std::strncmp(peer.gcnArchName,"gfx906",6);
+#else
+    return flag && !std::strcmp(flag,"1"); // grouped CPU only
+#endif
+}
 string prefix(int i) { return "model.layers."+to_string(i)+"."; }
 
 // Check the actual live score rows, not a synthetic distribution. CPU partial
@@ -33,7 +55,7 @@ void check_ids(int pos, const float* scores, const int* ids, const float* replay
 struct Engine::Impl {
     Weights w;
     int capacity, batch, first, end;
-    bool audit;
+    bool audit, turbo;
     Stats& stats;
     Queue owner{0};
     Context& cache;
@@ -41,7 +63,7 @@ struct Engine::Impl {
     Buffer<std::byte> window_stage;
     Buffer<int> selected{Q*2048}, replay_ids{2048};
     Floats streams, mix, branch, post, partial, qa, q, gate, attention, index_q, factors;
-    Floats absorbed{Q*64*576}, splits{Q*32*32*514}, context{Q*64*512}, single{size_t(std::max(wide,(capacity+3)/4))};
+    Floats absorbed{Q*64*576}, splits{16*2048*(576+512)/2}, context{Q*64*512}, single{size_t(std::max(wide,(capacity+3)/4))};
     Floats g, up, shared, router, down, merged, logits{max_batch*vocab};
     vector<float> shadow[layers];
     Memory memory;
@@ -50,7 +72,8 @@ struct Engine::Impl {
     bool failed = false;
 
     Impl(Weights weights, Context& session, int k, int lo, int hi, Policy mode, bool check, Stats& counters)
-        : w(weights), capacity(session.capacity), batch(k), first(lo), end(hi), audit(check), stats(counters),
+        : w(weights), capacity(session.capacity), batch(k), first(lo), end(hi), audit(check),
+          turbo(use_turbo(weights,session,lo,hi,check)), stats(counters),
           cache(session), staged(k*576), keys((k+3)*128),
           scores(Q*session.groups),
           window_stage(k > max_batch ? (window+k)*kv_stride(layer_format(session.format,false)) : 1),
@@ -58,7 +81,7 @@ struct Engine::Impl {
           partial(k*9*32), qa(k*1024), q(k*wide), gate(k*wide), attention(k*wide),
           index_q(k*2048), factors(k*16), g(k*dense), up(k*dense), shared(k*width),
           router(k*experts), down(k*dim), merged(k*dim), memory(w,k,lo,hi),
-          dispatch(w,k,lo,hi,mode,stats), history(session.history) {}
+          dispatch(w,k,lo,hi,mode,stats,turbo), history(session.history) {}
 
     HC hyper(const Run& r, const string& base, bool final = false) {
         int rows = final ? 4 : 8;
@@ -68,12 +91,31 @@ struct Engine::Impl {
         return hc;
     }
 
+    void linear(const Run& r, const string& path, const float* x, float* y, int rows, int cols) {
+#ifdef HY4_TURBO_HIP
+        if (turbo && r.k >= 128 && !(r.k%32) &&
+            rows >= 1024 && !(rows%128) && !(cols%128) && cols <= wide) {
+            auto name = path+".weight";
+            const auto& t = w.c.at(name);
+            if (t.shape.size() != 2 || t.shape[0] != size_t(rows) || t.shape[1] != size_t(cols))
+                throw std::runtime_error("projection shape: "+path);
+            Linear matrix{nullptr,nullptr,rows,cols};
+            if (t.encoding == Encoding::fp8_block128) {
+                matrix.weight = w.get<uint8_t>(name,DType::F8_E4M3,rows*cols);
+                matrix.scale = w.bf(t.scale,(rows/128)*(cols/128));
+            } else matrix.weight = reinterpret_cast<const uint8_t*>(w.bf(name,rows*cols));
+            return matrix_linear(matrix,x,y,r.k,splits.p,r.s);
+        }
+#endif
+        w.linear(r,path,x,y,rows,cols);
+    }
+
     void index(const Run& r, LayerState& c, const string& p) {
         c.index(r,w,p,mix.p,cache.group.p,keys.p);
         if (r.pos+r.k <= 2048) return;
-        w.linear(r,p+"query_projection",qa.p,index_q.p,2048,1024);
+        linear(r,p+"query_projection",qa.p,index_q.p,2048,1024);
         rotate(index_q.p,128,16,cache.dsa.p+r.pos*64,r.k,r.s);
-        w.linear(r,p+"head_weight_projection",mix.p,factors.p,16,width);
+        linear(r,p+"head_weight_projection",mix.p,factors.p,16,width);
     }
 
     void verify(const Run& r, MLA job, int base, int count, const LayerState& c) {
@@ -118,11 +160,11 @@ struct Engine::Impl {
         auto kv = c.project(r,staged.p);
         auto p = prefix(i)+"self_attn.";
         auto rot = (c.dsa ? cache.dsa.p : cache.swa.p)+r.pos*64;
-        w.linear(r,p+"q_a_proj",mix.p,qa.p,1024,width);
+        linear(r,p+"q_a_proj",mix.p,qa.p,1024,width);
         rms(qa.p,w.bf(p+"q_a_layernorm.weight",1024),1024,1024,r.k,r.s);
-        w.linear(r,p+"q_b_proj",qa.p,q.p,size,1024);
+        linear(r,p+"q_b_proj",qa.p,q.p,size,1024);
         rotate(q.p,256,h,rot,r.k,r.s);
-        w.linear(r,p+"kv_a_proj_with_mqa",mix.p,kv,576,width);
+        linear(r,p+"kv_a_proj_with_mqa",mix.p,kv,576,width);
         rms(kv,w.bf(p+"kv_a_layernorm.weight",512),512,576,r.k,r.s);
         rotate(kv,576,1,rot,r.k,r.s);
         auto view = c.view();
@@ -141,7 +183,7 @@ struct Engine::Impl {
             move(c.data.p,c.rows,window_stage.p,view.capacity,r.pos-old,old);
             store_kv(window_stage.p,c.format,view.capacity,r.pos,kv,r.k,r.s);
         } else c.publish(r,kv);
-        w.linear(r,p+"linear_gate",mix.p,gate.p,size,width);
+        linear(r,p+"linear_gate",mix.p,gate.p,size,width);
         if (c.dsa) index(r,c,p+"compressed_indexer.");
         auto kv_b = w.bf(p+"kv_b_proj.weight",448*h*512);
         auto sink = w.fp(p+"learnable_sink_param",h);
@@ -159,7 +201,12 @@ struct Engine::Impl {
             MLA job{kv_b,view,q.p+b*size,gate.p+b*size,sink,prune ? selected.p : nullptr,
                     h,pos+1,
                     absorbed.p,splits.p,context.p,attention.p+b*size,c.dsa ? 2048 : window};
-            mla_tile(job,count,r.s);
+#ifdef HY4_TURBO_HIP
+            if (turbo && r.k >= 128)
+                matrix_attention(job,count,r.s);
+            else
+#endif
+                mla_tile(job,count,r.s);
             if (audit) verify(r,job,b,count,c);
             b += count;
         }
@@ -189,7 +236,7 @@ struct Engine::Impl {
                 }
             }
         }
-        w.linear(r,p+"o_proj",attention.p,branch.p,width,size);
+        linear(r,p+"o_proj",attention.p,branch.p,width,size);
         rms(branch.p,w.bf(p+"post_proj_norm.weight",width),width,width,r.k,r.s);
     }
 
@@ -210,16 +257,16 @@ struct Engine::Impl {
         p += "mlp.";
         int size = i ? dim : dense;
         auto base = i ? p+"shared_experts." : p;
-        w.linear(r,base+"gate_proj",mix.p,g.p,size,width);
-        w.linear(r,base+"up_proj",mix.p,up.p,size,width);
+        linear(r,base+"gate_proj",mix.p,g.p,size,width);
+        linear(r,base+"up_proj",mix.p,up.p,size,width);
         swiglu(g.p,up.p,r.k*size,r.s);
-        w.linear(r,base+"down_proj",g.p,i ? shared.p : branch.p,width,size);
+        linear(r,base+"down_proj",g.p,i ? shared.p : branch.p,width,size);
         if (!i) rms(branch.p,w.bf(p+"post_fc2_norm.weight",width),width,width,r.k,r.s);
         else {
-            w.linear(r,p+"gate",mix.p,router.p,experts,width);
-            w.linear(r,p+"routed_expert_down_proj",mix.p,down.p,dim,width);
+            linear(r,p+"gate",mix.p,router.p,experts,width);
+            linear(r,p+"routed_expert_down_proj",mix.p,down.p,dim,width);
             dispatch.run(r,i,router.p,down.p,merged.p,sweep && i==1);
-            w.linear(r,p+"routed_expert_up_proj",merged.p,branch.p,width,dim);
+            linear(r,p+"routed_expert_up_proj",merged.p,branch.p,width,dim);
             rms(branch.p,w.bf(p+"combine_output_norm.weight",width),width,width,r.k,r.s,
                 1.e-5f,shared.p);
         }
@@ -235,6 +282,8 @@ struct Engine::Impl {
             throw std::invalid_argument("append shape or invalid session");
         if (last && (first || rows != 1 || sweep || end != layers))
             throw std::invalid_argument("invalid handoff");
+        auto before = stats;
+        auto t0 = Clock::now();
         cache.validate(ids);
         failed = true; // partial writes after an exception must never be reused
         HY4_HIP(hipSetDevice(0));
@@ -287,6 +336,14 @@ struct Engine::Impl {
         sync(r.s);
         cache.high_water = std::max(cache.high_water,int(history.size()));
         failed = false;
+        if (std::getenv("HY4_PP_TRACE")) {
+            std::cerr << "ready=" << (stats.ready_us-before.ready_us)/k
+                      << " moe=" << (stats.moe_us-before.moe_us)/k
+                      << " total=" << elapsed(t0)/k << "us; panels="
+                      << stats.cold-before.cold << " streamed=" << stats.streamed-before.streamed
+                      << " hits=" << stats.hits[0]-before.hits[0] << "," << stats.hits[1]-before.hits[1]
+                      << "," << stats.hits[2]-before.hits[2] << "\n";
+        }
         return result;
     }
 };

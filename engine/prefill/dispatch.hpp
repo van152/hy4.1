@@ -13,7 +13,7 @@ class Dispatch {
     struct Impl;
     std::unique_ptr<Impl> p;
 public:
-    Dispatch(Weights, int batch, int first, int end, Policy, Stats&);
+    Dispatch(Weights, int batch, int first, int end, Policy, Stats&, bool turbo);
     ~Dispatch();
     void rebind(const Model&);
     void run(const Run&, int layer, const float* router, const float* x, float* merged, bool sweep);

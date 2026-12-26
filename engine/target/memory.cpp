@@ -31,6 +31,16 @@ bool pipeline(const Run& r) {
 }
 
 constexpr int columns = row_bytes/2;
+// Only the first site's reads compete with layer zero. Keep fully
+// normalized rows alongside this model's per-site staging. The producer
+// drains before reuse; no lookup result depends on the expert profile.
+struct FirstSite {
+    struct Line { int64_t index; float data[columns]; };
+    Line lines[2048];
+    FirstSite() { for (auto& line : lines) line.index = -1; }
+    Line& operator[](int64_t index) { return lines[index%std::size(lines)]; }
+};
+constexpr size_t site_bytes = max_batch*dim*sizeof(float)*runtime::engram_layers.size();
 static_assert(columns*heads == dim);
 
 float widen(uint16_t x) {
@@ -69,8 +79,9 @@ void feature(const Row& raw, const float* norm, float* out) {
 Memory::Memory(Weights weights, int batch, int first, int end, std::shared_ptr<runtime::Engram> shared)
     : w(weights), io(shared ? std::move(shared) : std::make_shared<runtime::Engram>(w.c)),
       capacity(batch), features(batch*dim), key(batch*width),
-      value(batch*width), delta(batch*4*width), stage(batch*dim*sizeof(float)*
-          (batch == max_batch ? runtime::engram_layers.size() : 1)) {
+      value(batch*width), delta(batch*4*width), stage(batch == max_batch
+          ? site_bytes+sizeof(FirstSite) : batch*dim*sizeof(float)) {
+    if (batch == max_batch) new(stage.data()+site_bytes) FirstSite;
     for (const auto& [layer,table] : w.c.tables()) {
         if (layer < first || layer >= end) continue;
         auto& site = sites[layer];
@@ -237,8 +248,25 @@ size_t Memory::prepare(const Run& r, int layer, const vector<int>& history) {
     if (!reader) reader = std::make_unique<EngramReader>(w.c);
     vector<int> slot(count);
     size_t unique = count;
+    auto z = staging(capacity == max_batch && pipeline(r),layer);
+    auto cache = r.overlap && layer == 1 && capacity == max_batch && !r.trace && !r.profile &&
+                 (r.image_start >= r.pos+r.k || r.image_end <= r.pos)
+        ? reinterpret_cast<FirstSite*>(stage.data()+site_bytes) : nullptr;
     r.timed(Profile::engram_io,[&] {
-        if (r.k > max_batch || (r.image_start < r.pos+r.k && r.image_end > r.pos)) {
+        if (cache) {
+            unique = 0;
+            for (size_t i = 0; i < count; ++i) {
+                if (indices[i] < 0) continue;
+                auto& line = (*cache)[indices[i]];
+                if (line.index == indices[i]) {
+                    std::copy_n(line.data,columns,z+i*columns);
+                    slot[i] = -1;
+                } else {
+                    slot[i] = int(unique);
+                    requests[unique++] = requests[i];
+                }
+            }
+        } else if (r.k > max_batch || (r.image_start < r.pos+r.k && r.image_end > r.pos)) {
             // Collapse repeated n-grams within this table, then gather in
             // file order. Head ranges are disjoint, so the row is a key.
             vector<int> order(count);
@@ -258,11 +286,19 @@ size_t Memory::prepare(const Run& r, int layer, const vector<int>& history) {
         for (size_t i = 0; i < unique; i += EngramReader::max_batch)
             reader->gather(requests.data()+i,rows.data()+i,std::min(unique-i,EngramReader::max_batch));
     },false);
-    auto z = staging(capacity == max_batch && pipeline(r),layer);
     r.timed(Profile::engram_compute,[&] {
-        for (size_t i = 0; i < count; ++i)
+        for (size_t i = 0; i < count; ++i) {
+            if (slot[i] < 0) continue;
             if (indices[i] < 0) std::fill_n(z+i*columns,columns,0.f);
-            else feature(rows[slot[i]],site.norm+(i%heads)*columns,z+i*columns);
+            else {
+                feature(rows[slot[i]],site.norm+(i%heads)*columns,z+i*columns);
+                if (cache) {
+                    auto& line = (*cache)[indices[i]];
+                    line.index = indices[i];
+                    std::copy_n(z+i*columns,columns,line.data);
+                }
+            }
+        }
     },false);
     if (r.trace && layer == 1) {
         r.trace("L1.engram_rows",indices.data(),count*sizeof(int64_t));

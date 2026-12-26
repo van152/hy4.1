@@ -14,9 +14,8 @@ constexpr int batch = max_batch, wide = 64*256, dense_width = 13824;
 string prefix(int i) { return "model.layers."+to_string(i)+"."; }
 string tag(int i) { return "L"+to_string(i)+"."; }
 
-// One pair per SWA layer and active width. The variable-length MLA stays
-// between captures: its split count and each row's causal mask change
-// independently of K. All captured addresses belong to the stage.
+// Only replay work with stage-owned addresses. MLA, sparse indexing and
+// all host dispatch decisions are made with the current positions.
 struct Segment {
     bool warm = false;
     int device = 0;
@@ -44,7 +43,7 @@ struct Segment {
                 throw;
             }
             HY4_HIP(hipStreamEndCapture(r.s,&graph));
-            if (!graph) throw std::runtime_error("invalid SWA graph");
+            if (!graph) throw std::runtime_error("invalid decode graph");
             hipGraphExec_t built{};
             auto status = hipGraphInstantiate(&built,graph,nullptr,nullptr,0);
             (void)hipGraphDestroy(graph);
@@ -71,20 +70,27 @@ struct Workspace {
     Floats g{batch*dense_width}, up{batch*dense_width}, shared{batch*width};
     Floats packet{batch*(experts+dim)}, merged{batch*dim}, logits{batch*vocab};
 };
+
+void linear_impl(const Weights& w, const Run& r, const string& path, const float* x, float* y,
+                 int rows, int cols, bool bias, float* scratch) {
+    auto name = path+".weight";
+    const auto& t = w.c.at(name);
+    if (t.shape.size() != 2 || t.shape[0] != size_t(rows) || t.shape[1] != size_t(cols))
+        throw std::runtime_error("projection shape: "+path);
+    if (t.encoding == Encoding::fp8_block128 && !bias) {
+        Linear l{w.get<uint8_t>(name,DType::F8_E4M3,rows*cols),
+                 w.bf(t.scale,(rows/128)*(cols/128)),rows,cols};
+        if (scratch) verify_fp8(l,x,y,scratch,r.k,r.s);
+        else fp8_linear(l,x,y,r.k,r.s);
+    } else {
+        bf_linear(w.bf(name,rows*cols),x,y,rows,cols,r.k,r.s,bias ? w.bf(path+".bias",rows) : nullptr);
+    }
+}
 } // namespace
 
 void Weights::linear(const Run& r, const string& path, const float* x, float* y,
                      int rows, int cols, bool bias) const {
-    auto name = path+".weight";
-    const auto& t = c.at(name);
-    if (t.shape.size() != 2 || t.shape[0] != size_t(rows) || t.shape[1] != size_t(cols))
-        throw std::runtime_error("projection shape: "+path);
-    if (t.encoding == Encoding::fp8_block128 && !bias) {
-        Linear l{get<uint8_t>(name,DType::F8_E4M3,rows*cols),bf(t.scale,(rows/128)*(cols/128)),rows,cols};
-        fp8_linear(l,x,y,r.k,r.s);
-    } else {
-        bf_linear(bf(name,rows*cols),x,y,rows,cols,r.k,r.s,bias ? bf(path+".bias",rows) : nullptr);
-    }
+    linear_impl(*this,r,path,x,y,rows,cols,bias,nullptr);
 }
 
 namespace {
@@ -103,14 +109,24 @@ struct Stage {
     Routing& routing;
     bool graphs = false;
     struct Tile { Segment input, output; };
+    struct Full : Tile { Segment shared, finish; };
     Tile swa[layers][batch];
+    Full full[layers];
+    // RouterTap can update its frame and owner map between launches.
+    const bool static_router = !std::getenv("HY4_PROMOTE_VII") &&
+                               !std::getenv("HY4_COLD_RANK") && !std::getenv("HY4_SKETCH");
+    bool matrix = false;
 
     Stage(Weights weights, int n, Config cfg, int lo, int hi, Routing& routes,
           const std::shared_ptr<runtime::Engram>& io)
         : w(weights), first(lo), end(hi), queue(w.device),
           cache(w.c,n,cfg.chunk,cfg.format,lo,hi), scores(cache.groups),
           ids(n > 2048 ? (hi-lo)*batch*2048 : 1),
-          memory(w,batch,lo,hi,io), routing(routes) {}
+          memory(w,batch,lo,hi,io), routing(routes) {
+        hipDeviceProp_t prop{};
+        HY4_HIP(hipGetDeviceProperties(&prop,w.device));
+        matrix = !w.device && end == layers && !std::strncmp(prop.gcnArchName,"gfx1201",7);
+    }
 
     HC hyper(const Run& r, const string& base, bool final = false) {
         int rows = final ? 4 : 8;
@@ -140,6 +156,24 @@ struct Stage {
         if (r.trace && i < 3) r.dump(tag(i)+"index_q",a.index_q.p,2048);
     }
 
+    bool matrix_profile() const {
+        auto scope = DecodeScope::current;
+        const auto& profile = w.m.placement().expert_profile;
+        return matrix && !cache.image.height && scope && scope->policy.fast &&
+               (profile == "code" || profile == "math");
+    }
+
+    bool use_matrix(const Run& r) const {
+        return r.k >= 5 && !r.profile && !r.trace && matrix_profile();
+    }
+
+    void wide_linear(const Run& r, const string& path, const float* x, float* y, int rows, int cols) {
+        // Split MLA storage is idle on either side of attend(). At most
+        // 128 packed groups plus 16 partial output tiles, all stage-local.
+        static_assert(128*520+16*batch*wide <= batch*64*32*514);
+        linear_impl(w,r,path,x,y,rows,cols,false,use_matrix(r) ? a.splits.p : nullptr);
+    }
+
     void project(const Run& r, int i, bool dynamic) {
         auto& state = *cache.layer[i];
         bool sparse = state.dsa;
@@ -151,17 +185,17 @@ struct Stage {
         r.timed(proj,[&] {
             w.linear(r,p+"q_a_proj",a.mix.p,a.qa.p,1024,width);
             rms(a.qa.p,w.bf(p+"q_a_layernorm.weight",1024),1024,1024,r.k,r.s);
-            w.linear(r,p+"q_b_proj",a.qa.p,a.q.p,size,1024);
+            wide_linear(r,p+"q_b_proj",a.qa.p,a.q.p,size,1024);
             if (!dynamic) rotate(a.q.p,256,h,rot,r.k,r.s);
             w.linear(r,p+"kv_a_proj_with_mqa",a.mix.p,kv,576,width);
             rms(kv,w.bf(p+"kv_a_layernorm.weight",512),512,576,r.k,r.s);
-            if (dynamic) swa_rope(a.q.p,kv,state.data.p,state.format,state.rows,
+            if (dynamic && !sparse) swa_rope(a.q.p,kv,state.data.p,state.format,state.rows,
                                   cache.swa.p,a.position.p,r.k,r.s);
-            else {
+            else if (!dynamic) {
                 rotate(kv,576,1,rot,r.k,r.s);
                 state.publish(r,kv);
             }
-            w.linear(r,p+"linear_gate",a.mix.p,a.gate.p,size,width);
+            wide_linear(r,p+"linear_gate",a.mix.p,a.gate.p,size,width);
         });
         if (r.trace && i < 3) {
             r.dump(tag(i)+"q",a.q.p,size);
@@ -203,7 +237,7 @@ struct Stage {
         int size = (sparse ? 32 : 64)*256;
         auto p = prefix(i)+"self_attn.";
         r.timed(sparse ? Profile::dsa_proj : Profile::swa_proj,[&] {
-            w.linear(r,p+"o_proj",a.attention.p,a.branch.p,width,size);
+            wide_linear(r,p+"o_proj",a.attention.p,a.branch.p,width,size);
             rms(a.branch.p,w.bf(p+"post_proj_norm.weight",width),width,width,r.k,r.s);
         });
         if (r.trace && i < 3) r.dump(tag(i)+"attn_out",a.branch.p,width);
@@ -215,9 +249,34 @@ struct Stage {
         return hc;
     }
 
-    void ffn(const Run& r, int i, bool screening) {
+    HC pre_attention(const Run& r, int i, bool dynamic) {
+        HC hc{};
+        r.timed(Profile::ihc,[&] {
+            auto p = prefix(i);
+            hc = hyper(r,p+"hc_attn_layer.hc_pre.hc_");
+            rms(a.mix.p,w.bf(p+"input_layernorm.weight",width),width,width,r.k,r.s);
+        });
+        project(r,i,dynamic);
+        return hc;
+    }
+
+    HC attention(const Run& r, int i, bool dynamic, Tile* tile) {
+        auto input = [&] { return pre_attention(r,i,dynamic); };
+        auto attn = tile ? tile->input.run(r,input) : input();
+        auto& state = *cache.layer[i];
+        if (dynamic && state.dsa) {
+            auto rot = cache.dsa.p+r.pos*64;
+            rotate(a.q.p,256,32,rot,r.k,r.s);
+            rotate(a.kv_row.p,576,1,rot,r.k,r.s);
+            state.publish(r,a.kv_row.p);
+        }
+        attend(r,i);
+        return attn;
+    }
+
+    void ffn(const Run& r, int i, bool screening, HC hc, Full* tile) {
         auto p = prefix(i)+"mlp.";
-        auto shared = [&] {
+        auto projections = [&] {
             int size = i ? dim : dense_width;
             auto base = i ? p+"shared_experts." : p;
             w.linear(r,base+"gate_proj",a.mix.p,a.g.p,size,width);
@@ -226,9 +285,16 @@ struct Stage {
             w.linear(r,base+"down_proj",a.g.p,i ? a.shared.p : a.branch.p,width,size);
             if (!i) rms(a.branch.p,w.bf(p+"post_fc2_norm.weight",width),width,width,r.k,r.s);
         };
+        auto shared = [&] {
+            if (tile) tile->shared.run(r,[&] { projections(); return HC{}; });
+            else projections();
+        };
         // On the fast path hide shared-expert projection behind the CPU shard.
         if (!i || r.profile) r.timed(Profile::dense_shared,shared);
-        if (!i) return;
+        if (!i) {
+            r.timed(Profile::ihc,[&] { hc_post(hc,a.branch.p,a.streams.p,r.k,r.s); });
+            return;
+        }
         if (screening) {
             shared();
             routing.screen(r,i,a.packet.p,a.merged.p);
@@ -237,39 +303,46 @@ struct Stage {
             r.dump(tag(i)+"merged",a.merged.p,dim);
             r.dump(tag(i)+"shared",a.shared.p,width);
         }
-        r.timed(Profile::router_latent,[&] {
-            w.linear(r,p+"routed_expert_up_proj",a.merged.p,a.branch.p,width,dim);
-            rms(a.branch.p,w.bf(p+"combine_output_norm.weight",width),width,width,r.k,r.s,
-                1.e-5f,a.shared.p);
-        });
+        auto finish = [&] {
+            r.timed(Profile::router_latent,[&] {
+                w.linear(r,p+"routed_expert_up_proj",a.merged.p,a.branch.p,width,dim);
+                rms(a.branch.p,w.bf(p+"combine_output_norm.weight",width),width,width,r.k,r.s,
+                    1.e-5f,a.shared.p);
+            });
+            r.timed(Profile::ihc,[&] { hc_post(hc,a.branch.p,a.streams.p,r.k,r.s); });
+            return HC{};
+        };
+        if (tile && static_router) tile->finish.run(r,finish);
+        else finish();
     }
 
     void layer(const Run& r, int i, const vector<int>* history) {
         if (history) memory.add(r,i,*history,a.streams.p);
-        bool dynamic = history && !r.profile && !r.trace && !cache.layer[i]->dsa;
-        auto tile = dynamic && graphs ? &swa[i][r.k-1] : nullptr;
-        auto input = [&] {
-            HC hc{};
-            r.timed(Profile::ihc,[&] {
+        bool decode = history && !r.profile && !r.trace;
+        // Keep the FP32 and matrix captures disjoint across profile changes.
+        // A one-off partial verifier must not pay graph instantiation costs.
+        bool accelerated = matrix_profile();
+        auto fused = decode && graphs && accelerated && r.k == batch ? &full[i] : nullptr;
+        bool dynamic = decode && (fused || !cache.layer[i]->dsa);
+        Tile* tile = fused;
+        if (dynamic && graphs && !accelerated)
+            tile = &swa[i][r.k-1];
+        auto attn = attention(r,i,dynamic,tile);
+        auto route = [&] {
+            if (i) r.timed(Profile::router_latent,[&] {
                 auto p = prefix(i);
-                hc = hyper(r,p+"hc_attn_layer.hc_pre.hc_");
-                rms(a.mix.p,w.bf(p+"input_layernorm.weight",width),width,width,r.k,r.s);
+                w.linear(r,p+"mlp.gate",a.mix.p,a.packet.p,experts,width);
+                w.linear(r,p+"mlp.routed_expert_down_proj",a.mix.p,a.packet.p+r.k*experts,dim,width);
             });
-            project(r,i,dynamic);
+        };
+        auto output = [&] {
+            auto hc = post_attention(r,i,attn);
+            if (fused && static_router) route();
             return hc;
         };
-        auto attn = tile ? tile->input.run(r,input) : input();
-        attend(r,i);
-        auto output = [&] { return post_attention(r,i,attn); };
         auto hc = tile ? tile->output.run(r,output) : output();
-        // RouterTap can change its frame and owner map between replays.
-        if (i) r.timed(Profile::router_latent,[&] {
-            auto p = prefix(i);
-            w.linear(r,p+"mlp.gate",a.mix.p,a.packet.p,experts,width);
-            w.linear(r,p+"mlp.routed_expert_down_proj",a.mix.p,a.packet.p+r.k*experts,dim,width);
-        });
-        ffn(r,i,!history);
-        r.timed(Profile::ihc,[&] { hc_post(hc,a.branch.p,a.streams.p,r.k,r.s); });
+        if (!fused || !static_router) route();
+        ffn(r,i,!history,hc,fused);
         if (r.trace && i < 3) r.dump(tag(i)+"streams",a.streams.p,width*4);
     }
 

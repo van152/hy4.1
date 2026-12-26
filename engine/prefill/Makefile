@@ -14,6 +14,15 @@ all: build/prefill
 deps:
 	$(MAKE) -C ../target build/libtarget.a deps
 
+# Compatibility entry point: the normal target already includes turbo.
+.PHONY: turbo
+TURBO_BIN ?= target
+turbo:
+	$(MAKE) -C ../target build/target
+ifneq ($(TURBO_BIN),target)
+	cp ../target/build/target ../target/build/$(TURBO_BIN)
+endif
+
 build:
 	mkdir -p $@
 

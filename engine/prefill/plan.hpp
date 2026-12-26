@@ -40,10 +40,14 @@ struct Schedule {
     }
     Schedule(int k, const int* ids, int n0, int n1, Policy policy, bool cold_only = false)
         : Schedule(k,ids,prefix(n0,n1),policy,cold_only) {}
-    Schedule(int k, const int* ids, const Owners& owner, Policy policy, bool cold_only = false)
+    Schedule(int k, const int* ids, const Owners& owner, Policy policy, bool cold_only = false,
+             const float* gains = nullptr)
         : mask(k) {
+        int active = 0;
         std::array<std::vector<int>,experts> groups;
         for (int r = 0; r < k*routes; ++r) {
+            if (gains && !gains[r]) continue;
+            ++active;
             int e = ids[r];
             if (e < 0 || e >= experts) throw std::invalid_argument("route ID");
             auto& g = groups[e];
@@ -96,7 +100,7 @@ struct Schedule {
                 for (int r : g) mask[r/routes] |= uint16_t(1u<<(r%routes));
             }
         }
-        if (!cold_only && local.hits+peer.hits+cpu.hits != k*routes)
+        if (!cold_only && local.hits+peer.hits+cpu.hits != active)
             throw std::logic_error("lost routes");
     }
 };

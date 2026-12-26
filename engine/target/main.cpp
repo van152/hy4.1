@@ -345,7 +345,7 @@ DecodePolicy policy_for(const string& profile, bool oak_text = false, size_t loc
         // experts during verification without biasing bulk prefill.
         bool narrow = local_slots < 1024;
         if (profile == "code") return {.32f,.38f,4,narrow ? .15f : .12f,narrow ? .01f : .035f,true};
-        if (profile == "math") return {.32f,.36f,4,.14f,.035f,true,false,10,.018f};
+        if (profile == "math") return {.30f,.34f,3,.13f,.035f,true,false,9,.02f};
         if (profile == "zh") return {.27f,.30f,5,narrow ? .15f : .12f,narrow ? .01f : .035f,true,true,10,.012f};
         if (profile == "en") return {.30f,.32f,4,.13f,.04f,true,true,10,.02f};
     }
@@ -554,18 +554,30 @@ int main(int argc, char** argv) try {
                           !budget.expert_profile.empty() && cfg.format == KVFormat::q8_0_v1;
     const char* graph = std::getenv("HY4_GRAPH");
     const bool graphs = graph ? string(graph) == "1" : oak_text && stack;
+    const bool auto_slots = !std::getenv("HY4_BASE_SLOTS");
+    const bool long_text = auto_slots && cap > 32768 && threads == 12 &&
+                           (text_worker || mode == "spec") &&
+                           cfg.format == KVFormat::q8_0_v1 && reclaim(budget);
+    const char* turbo = std::getenv("HY4_PP_TURBO");
+    if (long_text && cap > 128*1024 && stack && !std::getenv("HY4_CHUNK") &&
+        (!turbo || string(turbo) == "1"))
+        cfg.chunk = 512;
     Layout layout{cap,cfg.chunk,cfg.format};
-    if (!std::getenv("HY4_BASE_SLOTS")) {
+    if (auto_slots) {
         if (oak_text && cap == 4096) budget.base_slots = {1400,4150};
         if (oak_text && cap == 32768) budget.base_slots = {1280,4150};
-        if (cap > 32768 && threads == 12 && (text_worker || mode == "spec") &&
-            cfg.format == KVFormat::q8_0_v1 && reclaim(budget)) {
+        if (long_text) {
             // The full A0 cache grows on GPU0 only. Preserve the 32K
             // driver margin and use the headless VII for 205 more panels.
             Layout base{32768,cfg.chunk,cfg.format};
             size_t extra = layout.cache()-base.cache();
             size_t panels = (extra+expert_bytes-1)/expert_bytes;
-            budget.base_slots = {1280-std::min<size_t>(1280,panels),4355};
+            // Pay for the wider prefill workspace on GPU0. The VII has
+            // room for a few displaced panels even with the larger tile.
+            if (cfg.chunk == 256) panels += 16;
+            if (cfg.chunk == 512) panels += 64;
+            budget.base_slots = {1280-std::min<size_t>(1280,panels),
+                                 cfg.chunk == 512 ? 4370u : 4355u};
         }
     }
     layout.reserve(budget,worker,text_worker);
