@@ -102,3 +102,8 @@ Record disproven hypotheses and dead ends here with exact measurements so nobody
 
 - The older loader verdict rejected a valid seven-slot code profile and a dense HYCB arena with final page padding, yet accepted logs missing current load fields. Bind the ring to profile selection, round HYCB once to 4 KiB, and require the actual format, slack, overlap, greedy and head-return counters. A five-row prefill is not an eight-row head transfer.
 - The old mixed-kernel marker failed despite exit 0 and eight exact F32/QDQ comparisons. Require the current line for **each** multiplicity and the byte ratio, not just a generic PASS. Keep fixed HYCB separate from A70R; a no-shadow cold arena cannot supply a lossless W4 promotion.
+
+## L31 — queue waits and split-tail cost (oak-direct, ROCm 10.2)
+
+- Replacing the overlap host event wait with a wait on its recording stream did **not** recover K1 (5.87 → 6.03 tok/s vs A0 12.96). No cross-device stream joins in the trace. With the original events and `GPU_MAX_HW_QUEUES=1`, median GPU0 router wait fell from 2814 to 704 µs (14.15 tok/s). Retest that process-local workaround, not a global default.
+- Retire **B25 as a K8 speed optimization on this pair**, not as a capacity option. With global W4, no graphs and device greedy, A0/B25 delivered 37.55/28.54 pos/s. Of B25's 225.17 ms host wait over two tiles, just 1.55 ms was in explicit bridge waits; 137.61 ms was at VII routers. Fencing every VII launch moved the time out of the wait counter without improving throughput (27.90 pos/s, slightly different slot caps). See the [L31 ledger](control/ledger/L31-live-server-vit-and-b25-diag.json) for attribution, spill experiment and limits.

@@ -1,6 +1,7 @@
 """Set HY4_VIT and HY4_VIT_REPLAY for the bit-exact host schedule test.
 HY4_REPLAY_MATH=fp16x2 additionally models operand rounding instead of exact
 FP32. For device math use run.sh under gpu_lock. All modes keep L11 gates.
+HY4_VIT_TIMING=1 adds encode_ms to parity results outside strict recovery.
 """
 import ctypes as c
 import hashlib
@@ -286,6 +287,7 @@ class Native(unittest.TestCase):
             self.skipTest("set HY4_VIT to real checkpoint")
         pixels = torch.from_numpy(np.linspace(-1, 1, h*w*3, dtype=np.float32).reshape(h, w, 3))
         read = reader(os.environ["HY4_VIT"])
+        plan = Plan(h, w)
         ref, got, counts = {}, {}, {}
 
         def tracked(name):
@@ -302,25 +304,41 @@ class Native(unittest.TestCase):
                 info = json.loads(data["metadata"].item())
                 self.assertIsNone(info["hip_device"])
                 self.assertEqual(info["layers"], 27)
+                self.assertEqual(info["profile"], "f32")
+                self.assertEqual(info["shape"], [plan.rows, 3072])
                 ref.update((key, torch.from_numpy(data[key])) for key in data.files if key != "metadata")
+                expected = ref["image_features"]
+                self.assertEqual(expected.dtype, torch.float32)
+                self.assertEqual(list(expected.shape), info["shape"])
+                self.assertEqual(hashlib.sha256(expected.numpy()).hexdigest(), info["sha256"])
         else:
+            if h*w > 1024*16**2:
+                self.fail("prepare large CPU fixture before taking GPU lock")
             Tower(read).encode(pixels, trace=ref)
-        features = self.encoder.encode(pixels, trace=got)
+        trace = got if h*w <= 1024*16**2 else None
+        start = perf_counter()
+        features = self.encoder.encode(pixels, trace=trace)
+        encode_ms = (perf_counter()-start)*1000
+        got["image_features"] = features
         self.assertEqual((len(counts), sum(counts.values())), (441, 933258720))
         self.assertEqual(ref.keys(), got.keys())
-        plan = Plan(h, w)
         self.assertEqual(features.shape, (plan.rows, 3072))
         cols = plan.merged[1]
         newline = read("vit.perceive.image_newline").float()
         self.assertTrue((features[cols-1::cols] == newline).all())
         stats = {}
         for key, expected in ref.items():
+            self.assertEqual(got[key].shape, expected.shape, key)
             diff = got[key].double()-expected
             rel = diff.norm(dim=-1) / expected.double().norm(dim=-1).clamp_min(1e-12)
             stats[key] = [diff.abs().max().item(), rel.max().item()]
-        print(json.dumps(dict(size=[h, w], backend=type(self.encoder).__name__,
-                              precision=self.encoder.precision, errors=stats,
-                              sha256=hashlib.sha256(features.numpy()).hexdigest())), flush=True)
+        # Recovery validates the exact set of receipt fields.
+        result = dict(size=[h, w], backend=type(self.encoder).__name__,
+                      precision=self.encoder.precision, errors=stats,
+                      sha256=hashlib.sha256(features.numpy()).hexdigest())
+        if os.environ.get("HY4_VIT_TIMING") == "1":
+            result["encode_ms"] = encode_ms
+        print(json.dumps(result), flush=True)
         for key, (maximum, relative) in stats.items():
             if ((isinstance(self.encoder, Replay) and self.encoder.precision == "fp32")
                     or os.environ.get("HY4_VIT_EXACT") == "1"
@@ -334,3 +352,10 @@ class Native(unittest.TestCase):
 
     def test_rect(self):
         self.compare(256, 288)
+
+    @unittest.skipUnless("HY4_VIT_DEVICE" in os.environ and "HY4_VIT_SIZE" in os.environ,
+                         "prepare a matching large CPU reference outside the GPU lease")
+    def test_large(self):
+        size = int(os.environ["HY4_VIT_SIZE"])
+        self.assertIn(size, (1024, 2048))
+        self.compare(size, size)
