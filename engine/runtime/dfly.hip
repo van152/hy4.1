@@ -25,16 +25,37 @@ const std::string prefix = "model.dfly_layers.";
 using Output = DraftResult;
 using Views = std::array<mla::History,shared_layers.size()>;
 
-__global__ void cast_hidden(const float* x, BF* y) {
-    int i = blockIdx.x*blockDim.x+threadIdx.x;
-    y[i] = bf(x[i]);
-}
-
-__global__ void normalize(const BF* x, const BF* gamma, BF* out, int n, int stride) {
-    x += blockIdx.x*stride;
-    out += blockIdx.x*stride;
+__device__ void norm_row(const BF* x, const BF* gamma, BF* out, int n) {
     float inv = inv_rms(x,n,1.e-5f);
     for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = bf(fp(x[i])*inv*fp(gamma[i]));
+}
+
+__global__ void normalize(const BF* x, const BF* gamma, BF* out) {
+    int offset = blockIdx.x*width;
+    norm_row(x+offset,gamma,out+offset,width);
+}
+
+// Two independent input rows. Round the live FP32 tap before the RMS,
+// exactly like the standalone BF16 path, without a separate cast launch.
+__global__ void fusion_norm(const BF* embed, const BF* en, const BF* target,
+                            const float* tap, const BF* hn, BF* out) {
+    if (!blockIdx.x) {
+        norm_row(embed,en,out,width);
+        return;
+    }
+    if (tap) {
+        for (int i = threadIdx.x; i < width; i += blockDim.x)
+            out[width+i] = bf(tap[i]);
+        target = out+width;  // same lane reads its own elements
+    }
+    norm_row(target,hn,out+width,width);
+}
+
+__global__ void qkv_norm(BF* q, const BF* qn, BF* kv, const BF* kn) {
+    int i = blockIdx.x;
+    bool key = i >= queries;
+    auto row = key ? kv+(i-queries)*kv_dim : q+i*1024;
+    norm_row(row,key ? kn : qn,row,key ? 512 : 1024);
 }
 
 // BF16 boundaries between the two norms and the residual are part of
@@ -63,9 +84,23 @@ __global__ void post_norm(BF* h, BF* x, const BF* proj, const BF* post) {
         x[i+j*256] = bf(a[j]*inv*fp(post[threadIdx.x+j*256]));
 }
 
-__global__ void add(BF* x, const BF* y) {
-    int i = blockIdx.x*blockDim.x+threadIdx.x;
-    x[i] = bf(fp(x[i])+fp(y[i]));
+// The last residual feeds final_norm instead of another decoder.
+__global__ void add_norm(BF* h, BF* x, const BF* gamma, bool last) {
+    int i = blockIdx.x*width+threadIdx.x;
+    float v[width/256], sum = 0;
+    #pragma unroll
+    for (int j = 0; j < width/256; ++j) {
+        int d = i+j*256;
+        BF y = bf(fp(h[d])+fp(x[d]));
+        if (!last) h[d] = y;
+        v[j] = fp(y);
+        sum += v[j]*v[j];
+    }
+    float inv = __fdiv_rn(1.f,__fsqrt_rn(reduce(sum)/width+1.e-5f));
+    BF* out = last ? h : x;
+    #pragma unroll
+    for (int j = 0; j < width/256; ++j)
+        out[i+j*256] = bf(v[j]*inv*fp(gamma[threadIdx.x+j*256]));
 }
 
 __global__ void fuse(int anchor, const BF* embedding, const BF* f, const BF* gate0,
@@ -98,8 +133,13 @@ __global__ void scale_low(BF* low, const BF* scale, int slot) {
     low[i] = bf(fp(low[i])*fp(scale[slot]));
 }
 
+template<bool Batch = false>
 __global__ void confidence(const BF* h, const BF* low, const BF* w, const BF* bias,
                            Output* result, int slot, lc::Children* children) {
+    if constexpr (Batch) {
+        slot = blockIdx.x;
+        h += slot*width;
+    }
     low += blockIdx.x*rank;
     float sum = 0;
     for (int i = threadIdx.x; i < width+rank; i += blockDim.x)
@@ -109,7 +149,7 @@ __global__ void confidence(const BF* h, const BF* low, const BF* w, const BF* bi
         float score = round_bf(s+fp(*bias));
         float p = sigmoid(score);
         if (!isfinite(score) || !isfinite(p)) atomicExch(&result->invalid,1);
-        if (blockIdx.x+1 == gridDim.x) result->proposals.confidence[slot] = p;
+        if (Batch || blockIdx.x+1 == gridDim.x) result->proposals.confidence[slot] = p;
         if (children && (!slot || blockIdx.x+1 < gridDim.x))
             children[blockIdx.x].confidence = p;
     }
@@ -137,6 +177,77 @@ __global__ void select_id(const BF* logits, const int* indices, Output* result, 
     float x = fp(logits[id]), peak = reduce<true>(x);
     float neg = reduce<true>(x == peak ? -float(id) : -float(vocab));
     if (!threadIdx.x) result->proposals.ids[slot] = neg == -float(vocab) ? 0 : int(-neg);
+}
+
+// Broadcast seven probabilities per key through LDS. All complete chunks
+// share a branch-free FP32 dot; mask only the tile containing the tail.
+__global__ __launch_bounds__(128) void fast_mix(const BF* rows, const mla::Selection* sel,
+                                                const float* prob, float* partial) {
+    using namespace mla;
+    int h = blockIdx.y, t = threadIdx.x, d = (blockIdx.x*128+t)*2;
+    int count = sel->n;
+    int parts = count <= chunk ? 1 : (count+queries+chunk-1)/chunk;
+    __shared__ float p[queries][chunk];
+    // Repeated IDs may give more chunks than predicted by history.end.
+    for (int part = blockIdx.z; part < parts; part += gridDim.z) {
+        int start = part*chunk;
+        int n = min(chunk,max(count-start,0));
+        if (part != int(blockIdx.z)) __syncthreads();
+        #pragma unroll
+        for (int i = t; i < queries*chunk; i += 128) {
+            int m = i/chunk, j = i%chunk;
+            if (j < n) p[m][j] = prob[(m*nh+h)*stride+start+j];
+        }
+        __syncthreads();
+        float2 y[queries]{};
+        #pragma unroll 4
+        for (int j = 0; j < n; ++j) {
+            auto v = *reinterpret_cast<const ushort2*>(rows+(start+j)*kv_dim+d);
+            #pragma unroll
+            for (int m = 0; m < queries; ++m) {
+                y[m].x += p[m][j]*fp(v.x);
+                y[m].y += p[m][j]*fp(v.y);
+            }
+        }
+        int end = min(count+queries,parts == 1 ? chunk+queries : start+chunk);
+        for (int i = start+n; i < end; ++i) {
+            auto v = *reinterpret_cast<const ushort2*>(rows+i*kv_dim+d);
+            #pragma unroll
+            for (int m = 0; m < queries; ++m)
+                if (i <= count+m) {
+                    float w = prob[(m*nh+h)*stride+i];
+                    y[m].x += w*fp(v.x);
+                    y[m].y += w*fp(v.y);
+                }
+        }
+        #pragma unroll
+        for (int m = 0; m < queries; ++m)
+            *reinterpret_cast<float2*>(partial+part*states+(m*nh+h)*latent+d) = y[m];
+    }
+}
+
+// The greedy path uses a single activation row. Reuse each H8 across
+// two outputs, with the same nibble decode, lane dots and BF16 boundaries.
+__global__ __launch_bounds__(128) void greedy_gate(Linear gate, Linear up, const H8* x,
+                                                  const float* scale, BF* mid) {
+    constexpr int k = 2*width;
+    int row = (blockIdx.x*4+threadIdx.x/32)*2;
+    float g[2]{}, u[2]{};
+    #pragma unroll 2
+    for (int i = threadIdx.x%32; i < k/8; i += 32) {
+        H8 v = x[i];
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            g[r] += load_group<k>(gate,row+r,i).dot(v);
+            u[r] += load_group<k>(up,row+r,i).dot(v);
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        float a = round_bf(sum0(g[r])*scale[0]);
+        float b = round_bf(sum0(u[r])*scale[0]);
+        if (!(threadIdx.x%32)) mid[row+r] = bf(a*sigmoid(a)*b);
+    }
 }
 
 struct Decoder {
@@ -230,21 +341,39 @@ struct DFly::Impl {
         head = fp8(w,prefix+"lm_head",vocab,width);
     }
 
-    void decode(Quant q, const Decoder& l, mla::History history, int pos, Marker mark) {
+    void decode(Quant q, int i, mla::History history, int pos, Marker mark) {
         auto s = q.stream;
-        normalize<<<queries,256,0,s>>>(hidden.ptr,l.input,x.ptr,width,width);
+        const auto& l = layers[i];
         if (q.native && q.buf) {
             mm16<8><<<(l.q_a.n+l.kv_a.n)/16,256,0,s>>>(l.q_a,l.kv_a,x.ptr,a.ptr,kv.ptr);
         } else {
             tile_mm<1,true><<<l.q_a.n/4,128,0,s>>>(l.q_a,x.ptr,a.ptr,nullptr);
             tile_mm<1,true><<<l.kv_a.n/4,128,0,s>>>(l.kv_a,x.ptr,kv.ptr,nullptr);
         }
-        normalize<<<queries,256,0,s>>>(a.ptr,l.q_norm,a.ptr,1024,1024);
+        qkv_norm<<<2*queries,256,0,s>>>(a.ptr,l.q_norm,kv.ptr,l.kv_norm);
         q.draft(l.q_b,a.ptr,b.ptr);
-        normalize<<<queries,256,0,s>>>(kv.ptr,l.kv_norm,kv.ptr,512,kv_dim);
         q.draft(l.gate,x.ptr,a.ptr);
         if (mark) mark("QKV+gate",s);
-        scratch.attend(s,history,pos,b.ptr,kv.ptr,l.kv_b,l.sink,a.ptr,&output.ptr->invalid,mark);
+        using namespace mla;
+        auto* state = scratch.latent_state.ptr;
+        auto* sel = scratch.sel.ptr;
+        auto* rows = scratch.rows.ptr;
+        auto* prob = scratch.prob.ptr;
+        auto* partial = scratch.partial.ptr;
+        auto* error = &output.ptr->invalid;
+        compact<<<1,256,0,s>>>(history.selected,history.end,sel,error);
+        rotate<<<queries*(nh+1),32,0,s>>>(b.ptr,kv.ptr,pos);
+        absorb<<<dim3(latent/128,nh),128,0,s>>>(b.ptr,l.kv_b,state);
+        gather<<<stride,128,0,s>>>(history,kv.ptr,sel,rows);
+        if (mark) mark("absorb",s);
+        attend_dot<false,4><<<dim3((stride+15)/16,nh),128,0,s>>>(rows,state,b.ptr,sel,prob,nullptr);
+        softmax<<<queries*nh,256,0,s>>>(prob,l.sink,sel,error);
+        if (mark) mark("score",s);
+        int tiles = history.end <= chunk ? 1 : std::min(splits,(history.end+queries+chunk-1)/chunk);
+        fast_mix<<<dim3(latent/256,nh,tiles),128,0,s>>>(rows,sel,prob,partial);
+        merge<<<states/256,256,0,s>>>(sel,partial,state);
+        if (mark) mark("mix",s);
+        attend_dot<true,2><<<dim3(mla::head/8,nh),128,0,s>>>(l.kv_b,state,nullptr,nullptr,nullptr,a.ptr);
         if (mark) mark("values",s);
         q.draft(l.o,a.ptr,x.ptr);
         post_norm<<<queries,256,0,s>>>(hidden.ptr,x.ptr,l.attn_norm,l.post);
@@ -253,7 +382,8 @@ struct DFly::Impl {
         q.draft(l.up,x.ptr,b.ptr,false,true);
         swiglu<<<queries*ff/256,256,0,s>>>(a.ptr,b.ptr);
         q.draft(l.down,a.ptr,x.ptr);
-        add<<<dim/256,256,0,s>>>(hidden.ptr,x.ptr);
+        bool last = i+1 == int(shared_layers.size());
+        add_norm<<<queries,256,0,s>>>(hidden.ptr,x.ptr,last ? final_norm : layers[i+1].input,last);
         if (mark) mark("FFN",s);
     }
 
@@ -272,15 +402,23 @@ struct DFly::Impl {
         auto branches = M == 1 ? nullptr : candidates->ptr;
         auto parents = M == 1 ? nullptr : work->paths[1-i%2];
         pack_lc<<<M,256,0,s>>>(b.ptr+i*width,embed,lc.en,anchor,output.ptr,i,packed,scale,parents);
-        lc_gate<M><<<width/4,128,0,s>>>(lc.gate,lc.up,vec,scale,a.ptr);
+        if (B == 1 && q.native)
+            greedy_gate<<<width/8,128,0,s>>>(lc.gate,lc.up,vec,scale,a.ptr);
+        else
+            lc_gate<M><<<width/4,128,0,s>>>(lc.gate,lc.up,vec,scale,a.ptr);
         if (mark) mark("LC_gate",s);
         pack_mid<width,512><<<M,512,0,s>>>(a.ptr,packed,scale,invalid);
-        lc_down<M><<<rank,128,0,s>>>(lc.down,vec,scale,x.ptr,lc.scales,i);
+        // Greedy selection doesn't consume confidence. Keep all seven
+        // low-rank vectors in the dead decoder buffer and score together.
+        auto* low = x.ptr+(B == 1 ? i*rank : 0);
+        lc_down<M><<<rank,128,0,s>>>(lc.down,vec,scale,low,lc.scales,i);
         if (mark) mark("LC_down",s);
-        pack_mid<rank,128><<<M,128,0,s>>>(x.ptr,packed,scale,invalid);
+        pack_mid<rank,128><<<M,128,0,s>>>(low,packed,scale,invalid);
         lc_out<M><<<vocab/32,128,0,s>>>(lc.out,vec,scale,base,winners.ptr,invalid,branches);
-        confidence<<<M,256,0,s>>>(hidden.ptr+i*width,x.ptr,lc.w_conf,lc.bias,output.ptr,i,
-                                  work ? work->row : nullptr);
+        if constexpr (B > 1)
+            confidence<<<M,256,0,s>>>(hidden.ptr+i*width,low,lc.w_conf,lc.bias,output.ptr,i,work->row);
+        else if (i+1 == queries)
+            confidence<true><<<queries,256,0,s>>>(hidden.ptr,x.ptr,lc.w_conf,lc.bias,output.ptr,0,nullptr);
         best_id<<<1,256,0,s>>>(winners.ptr,output.ptr,i);
         if constexpr (B > 1) {
             constexpr int n = M == 1 ? 1 : B;
@@ -297,24 +435,18 @@ struct DFly::Impl {
         if (anchor < 0 || anchor >= vocab || (!target && !fp32) || current != device ||
             pos < 0 || pos > 1048576-queries)
             throw std::invalid_argument("draft input");
-        if (fp32) {
-            // Reuse dead input space: fuse overwrites it only after hnorm.
-            cast_hidden<<<width/256,256,0,s>>>(fp32,hidden.ptr);
-            target = hidden.ptr;
-        }
         Quant q{s,act == Activations::dynamic_fp8 ? qdq_buf.ptr : nullptr,device == 0,scratch.partial.ptr,&output.ptr->invalid};
         HY4_HIP(hipMemsetAsync(output.ptr,0,sizeof(Output),s));
-        normalize<<<1,256,0,s>>>(embed+anchor*width,enorm,x.ptr,width,width);
-        normalize<<<1,256,0,s>>>(target,hnorm,x.ptr+width,width,width);
+        fusion_norm<<<2,256,0,s>>>(embed+anchor*width,enorm,target,fp32,hnorm,x.ptr);
         fusion_mm<<<width/4,128,0,s>>>(eh,x.ptr,a.ptr);
         fuse<<<dim/256,256,0,s>>>(anchor,embed,a.ptr,gate[0],gate[1],gate[2],hidden.ptr);
         if (mark) mark("fusion",s);
-        for (int i = 0; i < 5; ++i)
-            decode(q,layers[i],views[i],pos,mark);
-        normalize<<<queries,256,0,s>>>(hidden.ptr,final_norm,hidden.ptr,width,width);
+        normalize<<<queries,256,0,s>>>(hidden.ptr,layers[0].input,x.ptr);
+        for (int i = 0; i < int(views.size()); ++i)
+            decode(q,i,views[i],pos,mark);
         q.draft(head,hidden.ptr,logits.ptr,true);
         if (mark) mark("head",s);
-        if (q.buf) normalize<<<queries,256,0,s>>>(hidden.ptr,lc.hn,b.ptr,width,width);
+        if (q.buf) normalize<<<queries,256,0,s>>>(hidden.ptr,lc.hn,b.ptr);
         for (int i = 0; i < queries; ++i) {
             auto* h = hidden.ptr+i*width;
             if (q.buf) {
@@ -327,7 +459,7 @@ struct DFly::Impl {
                     else correction<4,5>(q,anchor,i,four->ptr,mark);
                 }
             } else {
-                normalize<<<1,256,0,s>>>(h,lc.hn,x.ptr,width,width);
+                normalize<<<1,256,0,s>>>(h,lc.hn,x.ptr);
                 previous_embed<<<1,256,0,s>>>(embed,lc.en,x.ptr+width,anchor,output.ptr,i);
                 q.lc_bf16(lc.gate,x.ptr,a.ptr);
                 q.lc_bf16(lc.up,x.ptr,b.ptr);
