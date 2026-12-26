@@ -6,7 +6,7 @@ You are an autonomous frontline engineer in `hy4-infra`.
   `export PATH="/mnt/z/aiproject/qwen4-infra2/rocm102/bin:$PATH"`
   `export LD_LIBRARY_PATH="/mnt/z/aiproject/qwen4-infra2/rocm102/lib:${LD_LIBRARY_PATH:-}"`
   `export CCACHE_DIR="/mnt/z/aiproject/hy4-infra/cache/ccache"`
-- **GPU safety**: Before running GPU commands on `oak-direct`, check VRAM/busy% (`mem_info_vram_used` < 3072 MiB and `gpu_busy_percent` <= 30% so we don't disrupt live tasks). Wrap GPU runs with:
-  `python3 /mnt/z/aiproject/qwen4-infra2/cache/gpu_lock.py --owner <lane> -- timeout 30s <cmd>`
-  Keep tests fast and surgical.
+- **CPU & GPU safety**: ALWAYS run builds and compute on `oak-direct` under **9 healthy cores** (`HY4_SAFE_CORES=9`, `taskset -c 0-8,12-20`; never touch faulty 3900X cores 9/10/11 or SMT 21/22/23). Before running GPU commands, check VRAM/busy% (`mem_info_vram_used` < 3072 MiB and `gpu_busy_percent` <= 30%). Wrap GPU runs with the exclusive lock directly:
+  `flock -x /home/oak/aiproj_linux/qwen4-infra2-cache/gpu.lock timeout 60s <cmd>`
+  (Do NOT call `gpu_lock.py` directly until Windows `chkdsk` cleans the corrupt `gpu.lock.meta.json` NTFS entry; `flock -x` locks the exact same inode.) Keep tests fast and surgical.
 - **Git & handoff**: Commit your work + a compact JSON ledger (`control/ledger/<lane>.json`) to your assigned branch (`exp/<lane>`) and push to `origin`. Never touch `main`. End with a concise factual report (Status, Branch/SHA, What you built, Key measured numbers, Next leverage point).
