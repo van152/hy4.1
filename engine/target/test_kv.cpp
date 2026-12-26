@@ -118,8 +118,10 @@ void geometry() {
     // A tighter user cap and a larger host floor must survive text planning.
     cli.host_limit = 56*GiB;
     cli.host_reserve = 3*GiB;
+    cli.gpu_reserve[0] = 2*GiB;
     short_text.reserve(cli);
-    check(cli.host_limit == 56*GiB && cli.host_reserve == 3*GiB,"weakened caller limit");
+    check(cli.host_limit == 56*GiB && cli.host_reserve == 3*GiB &&
+          cli.gpu_reserve[0] == 2*GiB,"weakened caller limit");
     for (int n : {32768,131072}) {
         Layout bf{n,128,KVFormat::bf16}, q8{n,128,KVFormat::q8_0_v1};
         Budget a,b;

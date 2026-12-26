@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # spec: adaptive generation. check/check8: paired serial reference vs adaptive/full.
+# check-width: compare both adaptive policies (HY4_VEFF first) with one serial run.
+# check-beam: compare B=1/2/4 then B=4 with leaf swap at the selected width policy.
+# Both accept N ID... like check; each JSON trial marker overrides startup settings.
 # HY4_TOPOLOGY=A0 (default) | B25 (single tail E, CPU cold, prompt tiles <=8).
 # HY4_VRAM_CASCADE=1: full DFly -> local hot screen -> exact surviving prefix.
 # Example: HY4_TOPOLOGY=B25 HY4_KV=bf16 HY4_VRAM_CASCADE=1 bash run.sh check8 12 802 8778
@@ -56,8 +59,8 @@ case ${1:-} in
     parity|beam|greedy-test) [[ $# == 1 ]] ;;
     bench|speed) if [[ $# == 1 ]]; then set -- "$1" 1; fi ;;
     serve) [[ $# -le 2 ]] ;;
-    decode|spec|check|check8|audit) [[ $# -ge 3 ]] ;;
-    *) echo 'usage: bash run.sh parity | beam | greedy-test | bench [blocks] | speed [blocks] | serve [capacity] | {decode|spec|check|check8|audit} N ID...' >&2; exit 2 ;;
+    decode|spec|check|check8|check-width|check-beam|audit) [[ $# -ge 3 ]] ;;
+    *) echo 'usage: bash run.sh parity | beam | greedy-test | bench [blocks] | speed [blocks] | serve [capacity] | {decode|spec|check|check8|check-width|check-beam|audit} N ID...' >&2; exit 2 ;;
 esac
 if [[ $1 == beam ]]; then
     make -s build/safe >&2

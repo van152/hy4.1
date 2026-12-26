@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iomanip>
 #include <numeric>
+#include <optional>
 #include "../core/cpu_affinity.hpp"
 
 namespace {
@@ -265,10 +266,11 @@ int main(int argc, char** argv) try {
     using namespace hy4::target;
     cout << std::unitbuf << std::setprecision(12);
     const char* selected = profile_option(argc,argv);
-    if (argc < 4) throw std::invalid_argument("target [--profile NAME] MODEL parity DIR | bench BLOCKS | speed BLOCKS | serve CAP | {decode|spec|check|check8|audit} N ID...");
+    if (argc < 4) throw std::invalid_argument("target [--profile NAME] MODEL parity DIR | bench BLOCKS | speed BLOCKS | serve CAP | {decode|spec|check|check8|check-width|check-beam|audit} N ID...");
     string mode = argv[2];
     bool worker = mode == "serve";
-    bool speculative = worker || mode == "spec" || mode == "check" || mode == "check8" || mode == "audit";
+    const bool compare = mode == "check-width" || mode == "check-beam";
+    bool speculative = worker || compare || mode == "spec" || mode == "check" || mode == "check8" || mode == "audit";
     Trace trace;
     int count = 1;
     vector<int> prompt{802,8778,299,12749,341};
@@ -342,6 +344,8 @@ int main(int argc, char** argv) try {
     int leaf = swap ? number(swap) : 0;
     if ((beam != 1 && beam != 2 && beam != 4) || (leaf && (leaf != 1 || beam == 1)))
         throw std::invalid_argument("HY4_LC_BEAM=1|2|4; HY4_LC_LEAF_SWAP=1 requires beam 2/4");
+    if (compare && (screening || (mode == "check-beam" && (beam != 1 || leaf))))
+        throw std::invalid_argument("comparisons require unscreened verification; check-beam starts at B=1");
     const auto cores = affinity::startup();
     const char* requested = std::getenv("HY4_SAFE_CORES");
     if ((requested && string(requested) != "9" && string(requested) != "10") ||
@@ -411,14 +415,15 @@ int main(int argc, char** argv) try {
     if (speculative) {
         HY4_HIP(hipSetDevice(target.tail()));
         hy4::runtime::Weights w(catalog,&model);
-        hy4::runtime::DFly draft(w,hy4::runtime::Activations::dynamic_fp8,beam);
+        std::optional<hy4::runtime::DFly> draft;
+        draft.emplace(w,hy4::runtime::Activations::dynamic_fp8,beam);
         ready(budget,p);
         if (worker) {
             hy4::server::serve(target,cap,[&](const vector<int>& ids, int n, Options opt) {
                 opt.online_width = online;
                 opt.cascade = screening;
                 opt.leaf_swap = leaf;
-                return generate(target,ids,n,&draft,opt);
+                return generate(target,ids,n,&*draft,opt);
             },std::cin,cout,[&](const string& name) { return target.morph(model,name); });
             return 0;
         }
@@ -431,7 +436,7 @@ int main(int argc, char** argv) try {
         opt.audit = mode == "audit";
         if (const char* input = std::getenv("HY4_PRE_NORM")) opt.pre_norm = string(input) == "1";
         if (opt.audit) {
-            report(generate(target,prompt,count,&draft,opt),"audit");
+            report(generate(target,prompt,count,&*draft,opt),"audit");
             monitor.report();
             return 0;
         }
@@ -440,14 +445,34 @@ int main(int argc, char** argv) try {
         if (mode != "spec") {
             reference = generate(target,prompt,count);
             report(reference,"serial");
-            target.rewind(0);
         }
-        auto result = generate(target,prompt,count,&draft,opt);
-        report(result,screening ? "cascade" : mode == "check8" ? "full" : "adaptive");
-        if (mode != "spec") {
+        // Hold placement, serial labels and prompt constant. Rebuild history,
+        // KV and causal forecasts for every trial; never reuse a verified tip.
+        auto trial = [&] {
+            if (mode != "spec") target.rewind(0);
+            if (compare)
+                cout << R"({"trial":true,"lc_beam":)" << beam << R"(,"leaf_swap":)" << opt.leaf_swap
+                     << R"(,"veff":")" << (opt.online_width ? "online" : "legacy") << "\"}\n";
+            auto result = generate(target,prompt,count,&*draft,opt);
+            report(result,screening ? "cascade" : mode == "check8" ? "full" : "adaptive");
+            if (mode == "spec") return;
             if (reference.tokens != result.tokens)
                 throw std::runtime_error("speculative greedy mismatch");
             cout << R"({"matched":)" << result.tokens.size() << "}\n";
+        };
+        trial();
+        if (mode == "check-width") {
+            opt.online_width = !opt.online_width;
+            trial();
+        } else if (mode == "check-beam") {
+            for (int size : {2,4}) {
+                beam = size;
+                draft.emplace(w,hy4::runtime::Activations::dynamic_fp8,beam);
+                ready(budget,p);
+                trial();
+            }
+            opt.leaf_swap = true;
+            trial();
         }
     } else if (mode == "decode") {
         int id = generate(target,prompt,1).tokens.front();

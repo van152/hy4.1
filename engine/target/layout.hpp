@@ -99,7 +99,8 @@ struct Layout {
         // target and resident draft share GPU0; leave room for HIP's lazy
         // allocations in addition to the loader's planning overhead.
         const bool text = !server && b.omit_vision;
-        b.gpu_reserve[0] = (text ? 896 : 448)*MiB+bulk+cache(b.first_layer,b.end_layer);
+        const size_t required = (text ? 896 : 448)*MiB+bulk+cache(b.first_layer,b.end_layer);
+        b.gpu_reserve[0] = text ? std::max(b.gpu_reserve[0],required) : required;
         b.gpu_reserve[1] = std::max(b.gpu_reserve[1],384*MiB+chunk*224*KiB);
         b.host_reserve = std::max(b.host_reserve,(server || text ? 2 : 4)*GiB+
                                   (chunk ? 128*MiB+chunk*320*KiB : 0));
