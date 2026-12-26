@@ -2,6 +2,7 @@
 #include "runtime.hpp"
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 
 namespace hy4::target {
 
@@ -44,6 +45,17 @@ Generation generate(Target& target, const vector<int>& prompt, int count,
         if (string(span) == "1") opt.prompt_span = true;
         else if (string(span) != "0") throw std::invalid_argument("HY4_SPAN: 0 | 1");
     }
+    // Optional one-byte-per-text-ID class table, prepared offline with
+    // the model tokenizer. It can influence proposals, never acceptance.
+    string tags;
+    if (const char* file = std::getenv("HY4_SPAN_LEXICON"); file && opt.prompt_span) {
+        std::ifstream input(file,std::ios::binary);
+        tags.resize(runtime::SuffixIndex::text_ids);
+        if (!input.read(tags.data(),tags.size()) || input.peek() != EOF ||
+            tags.find_first_not_of(".DHT(R") != string::npos)
+            throw std::invalid_argument("invalid HY4_SPAN_LEXICON");
+        opt.span_tags = tags;
+    }
     vector<runtime::Frontier> rows;
     auto result = drive(target,prompt,count,[&](int anchor, const runtime::TargetPrefix& p, double* us) {
         auto d = draft->propose(anchor,p,queue.s,us);
@@ -55,8 +67,8 @@ Generation generate(Target& target, const vector<int>& prompt, int count,
             auto x = r.injection;
             if (x.count)
                 std::fprintf(stderr,
-                    R"({"pos":%d,"copy_row":%d,"count":%d,"order":%d,"accepted":%d})" "\n",
-                    r.position,x.first,x.count,x.order,std::max(0,r.committed-x.first));
+                    R"({"pos":%d,"copy_row":%d,"count":%d,"order":%d,"name_tokens":%d,"accepted":%d})" "\n",
+                    r.position,x.first,x.count,x.order,x.name_tokens,std::max(0,r.committed-x.first));
         }
     if (!rows.empty()) shadow(result,rows);
     return result;

@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <stdexcept>
+#include <string_view>
 
 namespace hy4::runtime {
 
@@ -23,7 +24,8 @@ public:
     static constexpr int capacity = 1 << bits;
     // Conservative text-only boundary: exclude all added IDs, including
     // pad, media, draft mask and EOS. Stops are always emitted by target.
-    static bool text(int id) { return unsigned(id) < 120000; }
+    static constexpr int text_ids = 120000;
+    static bool text(int id) { return unsigned(id) < text_ids; }
     int size() const { return size_; }  // committed count, like Cache::size()
 
     void reset(const int* prompt, int n) {
@@ -61,16 +63,43 @@ public:
             if (at(end-1) != prefix[n-1] || !text(at(end))) continue;
             int k = 0;
             while (k < n && end-k > first && at(end-1-k) == prefix[n-1-k]) ++k;
-            if (k < 2 || k <= m.order) continue;
+            if (k < 2 || k < m.order) continue;
+            if (k == m.order) {
+                // Repeated field names often precede changing values.
+                // Don't extrapolate beyond the common continuation.
+                int shared = 0;
+                while (shared < m.n && end+shared < size_ && at(end+shared) == m.ids[shared])
+                    ++shared;
+                m.n = shared;
+                continue;
+            }
             m.order = k;
             m.n = 0;
             while (m.n < queries && end+m.n < size_ && text(at(end+m.n))) {
                 m.ids[m.n] = at(end+m.n);
                 ++m.n;
             }
-            if (k == n) break;
         }
         return m;
+    }
+
+    // Optional ByteLevel token classes: D declaration, H space-prefixed
+    // name, T name fragment, ( opening paren, R return. Copy the entire
+    // most recent declared name or nothing. No prompt or token-ID rules.
+    int declaration(std::string_view tags, int* dst, int room) const {
+        if (tags.size() != text_ids || !dst || room <= 0) return 0;
+        auto tag = [&](int pos) { return text(at(pos)) ? tags[at(pos)] : '.'; };
+        int first = std::max(0,size_-512);
+        for (int i = size_-1; i >= first; --i) {
+            if (tag(i) != 'D') continue;
+            if (i+2 >= size_ || tag(i+1) != 'H') return 0;
+            int n = 1;
+            while (i+n+1 < size_ && tag(i+n+1) == 'T') ++n;
+            if (n > room || i+n+1 == size_ || tag(i+n+1) != '(') return 0;
+            for (int j = 0; j < n; ++j) dst[j] = at(i+1+j);
+            return n;
+        }
+        return 0;
     }
 
     // The already-emitted anchor participates in the key, NOT the source.
@@ -237,27 +266,28 @@ struct HybridPlan {
 
 struct Injection {
     int first = 0, count = 0, order = 0; // order zero denotes an in-draft echo
+    int name_tokens = 0;
 };
 
 // B1 only. An injected suffix is a new candidate, never an extension
 // scored by LC after changing its predecessor. Keep greedy intact for
 // calibration and stop the candidate at the end of the copied text.
 inline Injection inject_span(HybridPlan& plan, const SuffixIndex& history,
-                             const Proposal& d, int cap) {
+                             const Proposal& d, int cap, std::string_view tags = {}) {
     if (!plan.drafted || d.beam > 1 || plan.rows < 2) return {};
     if (plan.rows > cap || cap > block) throw std::invalid_argument("span budget");
     const int last = std::min(plan.rows,cap-1);
     for (int i = 2; i <= last; ++i) {
         if (!SuffixIndex::text(d.ids[i-1])) break;
-        auto m = history.span(plan.ids,i);
-        if (m.n && (i == plan.rows || d.confidence[i-1] < .65f)) {
+        if (i == plan.rows || d.confidence[i-1] < .65f) {
+            auto m = history.span(plan.ids,i);
             // Don't overwrite a confident disagreement. Charge at most
             // three extra rows, and only one for a weak (two-ID) seed.
             int budget = std::min(cap,plan.rows+(m.order == 2 ? 1 : 3));
             int n = std::min(m.n,budget-i);
             int same = 0;
             while (same < n && m.ids[same] == d.ids[i-1+same]) ++same;
-            if (same < n && (!SuffixIndex::text(d.ids[i-1+same]) ||
+            if (same < n && (m.order < 3 || !SuffixIndex::text(d.ids[i-1+same]) ||
                              d.confidence[i-1+same] >= .65f)) n = same;
             if (i+n > plan.rows || same < n) {
                 std::copy_n(m.ids,n,plan.ids+i);
@@ -275,8 +305,14 @@ inline Injection inject_span(HybridPlan& plan, const SuffixIndex& history,
             if (plan.ids[j+1] == d.ids[i] && plan.ids[j] != d.ids[i-1] &&
                 d.confidence[j-1] >= .95f && d.confidence[j] >= .95f) {
                 plan.ids[i] = plan.ids[j];
-                plan.rows = i+1;
-                return {i,1,0};
+                // At a repeated return, a recursive call is another
+                // candidate. Never substitute for a target prediction.
+                int name = 0;
+                if (tags.size() == SuffixIndex::text_ids && SuffixIndex::text(plan.ids[i]) &&
+                    tags[plan.ids[i]] == 'R')
+                    name = history.declaration(tags,plan.ids+i+1,cap-i-1);
+                plan.rows = i+1+name;
+                return {i,1+name,0,name};
             }
         }
     }

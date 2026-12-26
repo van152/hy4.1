@@ -53,6 +53,7 @@ struct Options {
     bool trace_appends = false;
     bool online_width = false;
     bool prompt_span = false;
+    std::string_view span_tags{};
 };
 
 inline runtime::TargetPrefix prefix(const Capture& c, bool pre_norm = false) {
@@ -248,7 +249,7 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
             plan = opt.online_width
                 ? runtime::hybrid(history,r.anchor,cost,propose,cap,forecast.prior)
                 : runtime::hybrid(history,r.anchor,cost,propose,cap);
-            if (opt.prompt_span) r.injection = runtime::inject_span(plan,history,proposal,cap);
+            if (opt.prompt_span) r.injection = runtime::inject_span(plan,history,proposal,cap,opt.span_tags);
         } else if (draft && cap > 1) {
             auto d = propose(r.anchor);
             for (int i = 0; i < cap-1; ++i) {
