@@ -337,13 +337,16 @@ std::vector<uint8_t> phrase_groups(const string& model) {
 
 // Only regular A0 W4 generation opts into approximate routing. Controls,
 // custom maps, check modes and mixedbit retain their original contract.
-DecodePolicy policy_for(const string& profile, bool oak_text = false) {
+DecodePolicy policy_for(const string& profile, bool oak_text = false, size_t local_slots = SIZE_MAX) {
     // Tune both prompt and verification routes for the resident text worker.
     // In particular, too much local bias loses short code identifiers.
     if (oak_text) {
-        if (profile == "code") return {.32f,.38f,4,.12f,.035f,true};
+        // Long Q8 trades local panels for KV. Favor the remaining GPU0
+        // experts during verification without biasing bulk prefill.
+        bool narrow = local_slots < 1024;
+        if (profile == "code") return {.32f,.38f,4,narrow ? .15f : .12f,narrow ? .01f : .035f,true};
         if (profile == "math") return {.32f,.36f,4,.14f,.035f,true,false,10,.018f};
-        if (profile == "zh") return {.27f,.30f,5,.12f,.035f,true,true,10,.012f};
+        if (profile == "zh") return {.27f,.30f,5,narrow ? .15f : .12f,narrow ? .01f : .035f,true,true,10,.012f};
         if (profile == "en") return {.30f,.32f,4,.13f,.04f,true,true,10,.02f};
     }
     if (profile == "code") return {.35f,.42f,4,.15f,.045f,true};
@@ -365,11 +368,16 @@ int main(int argc, char** argv) try {
     using namespace hy4;
     using namespace hy4::target;
     cout << std::unitbuf << std::setprecision(12);
-    const char* selected = profile_option(argc,argv);
-    if (argc < 4) throw std::invalid_argument("target [--profile NAME] MODEL parity DIR | bench BLOCKS | speed BLOCKS | {serve|serve-text} CAP | {decode|spec|check|check8|check-width|check-bypass|check-beam|audit} N ID...");
+    const char* max_ctx = nullptr;
+    const char* selected = target_options(argc,argv,max_ctx);
+    if (argc < 3) throw std::invalid_argument("target [--profile NAME] [--max-ctx N] MODEL parity DIR | bench BLOCKS | speed BLOCKS | {serve|serve-text} [CAP] | {decode|spec|check|check8|check-width|check-bypass|check-beam|audit} N ID...");
     string mode = argv[2];
     const bool text_worker = mode == "serve-text";
     const bool worker = text_worker || mode == "serve";
+    if (worker && argc == 4 && max_ctx)
+        throw std::invalid_argument("use positional capacity or --max-ctx, not both");
+    if (!max_ctx) max_ctx = std::getenv("HY4_MAX_CTX");
+    if (!max_ctx) max_ctx = std::getenv("HY4_CAPACITY");
     const bool serving_defaults = worker || mode == "check-bypass";
     const bool compare = mode == "check-width" || mode == "check-beam" || mode == "check-bypass";
     bool speculative = worker || compare || mode == "spec" || mode == "check" || mode == "check8" || mode == "audit";
@@ -387,9 +395,10 @@ int main(int argc, char** argv) try {
     } else if ((mode == "bench" || mode == "speed") && argc == 4) {
         count = number(argv[3]);
         if (count < 1 || count > 8) throw std::invalid_argument("expected 1..8 blocks");
-    } else if (worker && argc == 4) {
-        count = number(argv[3]);
-        if (count < 2 || count > 131072) throw std::invalid_argument("expected capacity 2..131072");
+    } else if (worker && (argc == 4 || (argc == 3 && max_ctx))) {
+        count = number(argc == 4 ? argv[3] : max_ctx);
+        if (count < 2 || count > max_context)
+            throw std::invalid_argument("expected capacity 2.."+to_string(max_context));
     } else if (!worker && (mode == "decode" || speculative) && argc >= 5) {
         count = number(argv[3]);
         prompt.clear();
@@ -399,17 +408,14 @@ int main(int argc, char** argv) try {
                 throw std::invalid_argument("invalid unpadded text token");
             prompt.push_back(id);
         }
-        if (count <= 0 || count > 131072 || prompt.size()+count > 131072)
+        if (count <= 0 || prompt.size()+count > max_context)
             throw std::invalid_argument("invalid decode length");
     } else throw std::invalid_argument("bad target arguments");
     int cap = worker ? count : std::max(512,int(prompt.size())+count);
-    if (!worker && (speculative || mode == "decode")) {
-        // Size a short decode at deployment capacity for paired slot A/B.
-        if (auto arg = std::getenv("HY4_CAPACITY")) {
-            cap = number(arg);
-            if (cap < int(prompt.size())+count || cap > 131072)
-                throw std::invalid_argument("HY4_CAPACITY must cover prompt + output and be <=131072");
-        }
+    if (!worker && max_ctx && (speculative || mode == "decode")) {
+        cap = number(max_ctx);
+        if (cap < int(prompt.size())+count || cap > max_context)
+            throw std::invalid_argument("capacity must cover prompt + output and be <="+to_string(max_context));
     }
     auto topo = topology(std::getenv("HY4_TOPOLOGY"));
     bool screening = cascade(std::getenv("HY4_VRAM_CASCADE")) && speculative && mode != "audit";
@@ -519,8 +525,11 @@ int main(int argc, char** argv) try {
     Monitor monitor;
     auto start = Clock::now();
     budget.topology = topo;
-    static_assert(host_ceiling == 57*GiB);
-    budget.host_limit = 57*GiB;
+    // Long Q8 sessions move W4 experts out of VRAM. Keep the live RAM
+    // floor, but allow the extra GiB available on headless oak.
+    if (threads == 12 && (!worker || text_worker) && !mixed && topo == Topology::A0 &&
+        cfg.format == KVFormat::q8_0_v1 && cap > 128*1024)
+        budget.host_limit = host_ceiling;
     budget.host_reserve = 2*GiB;
     budget.extra_host_bytes = 192*MiB;
     budget.readers = cores.count;
@@ -545,11 +554,20 @@ int main(int argc, char** argv) try {
                           !budget.expert_profile.empty() && cfg.format == KVFormat::q8_0_v1;
     const char* graph = std::getenv("HY4_GRAPH");
     const bool graphs = graph ? string(graph) == "1" : oak_text && stack;
-    if (oak_text && !std::getenv("HY4_BASE_SLOTS")) {
-        if (cap == 4096) budget.base_slots = {1400,4150};
-        if (cap == 32768) budget.base_slots = {1280,4150};
-    }
     Layout layout{cap,cfg.chunk,cfg.format};
+    if (!std::getenv("HY4_BASE_SLOTS")) {
+        if (oak_text && cap == 4096) budget.base_slots = {1400,4150};
+        if (oak_text && cap == 32768) budget.base_slots = {1280,4150};
+        if (cap > 32768 && threads == 12 && (text_worker || mode == "spec") &&
+            cfg.format == KVFormat::q8_0_v1 && reclaim(budget)) {
+            // The full A0 cache grows on GPU0 only. Preserve the 32K
+            // driver margin and use the headless VII for 205 more panels.
+            Layout base{32768,cfg.chunk,cfg.format};
+            size_t extra = layout.cache()-base.cache();
+            size_t panels = (extra+expert_bytes-1)/expert_bytes;
+            budget.base_slots = {1280-std::min<size_t>(1280,panels),4355};
+        }
+    }
     layout.reserve(budget,worker,text_worker);
     Model model(catalog,budget);
     auto& p = model.placement();
@@ -627,7 +645,7 @@ int main(int argc, char** argv) try {
                 opt.online_width = online;
                 opt.span = online && span;
                 if (const char* input = std::getenv("HY4_PRE_NORM")) opt.pre_norm = string(input) == "1";
-                if (stack) opt.policy = policy_for(p.expert_profile,oak_text);
+                if (stack) opt.policy = policy_for(p.expert_profile,oak_text,p.gpu_slots[0]);
                 opt.margin = margin;
                 opt.words = words.data();
                 opt.groups = groups.empty() ? nullptr : groups.data();
@@ -674,6 +692,24 @@ int main(int argc, char** argv) try {
             },std::cin,cout,[&](const string& name) { return target.morph(model,name); },
                !text_worker,reference);
             return 0;
+        }
+        // CLI only: advance a long prompt across watchdog windows. Never
+        // expose a file path to the HTTP worker or alter its reuse policy.
+        if (mode == "spec") {
+            if (auto path = std::getenv("HY4_PREFILL_IN"))
+                target.prefix_file(path,prompt,false);
+            if (auto path = std::getenv("HY4_PREFILL_OUT")) {
+                int base = target.length(), n = int(prompt.size());
+                if (!cfg.chunk || n%cfg.chunk) throw std::invalid_argument("save whole prefill chunks");
+                auto begin = Clock::now();
+                for (int i = base; i < n; i += cfg.chunk)
+                    target.prefill({prompt.begin()+i,prompt.begin()+i+cfg.chunk},false);
+                double us = elapsed(begin);
+                target.prefix_file(path,prompt,true);
+                cout << R"({"prefix":)" << n << R"(,"bulk_rows":)" << n-base
+                     << R"(,"prefill_us":)" << us << "}\n";
+                return 0;
+            }
         }
         Options opt;
         if (stack) opt.policy = policy_for(p.expert_profile);

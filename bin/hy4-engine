@@ -12,9 +12,11 @@ Usage: hy4-engine [--profile NAME] MODEL {decode|spec|check|check8|check-width|c
 Optional leading --profile global|code|math|zh|en|chat|code_zh applies to all modes.
 Prebuilt oak smoke only: 9 safe cores, shared GPU lock, 30s including load.
 HY4_GREEDY=host|check|device   HY4_OVERLAP=0|1   HY4_TOPOLOGY=A0|B25
-HY4_KV=q8_0|bf16|fp32   HY4_REINVEST=1|0   HY4_CAPACITY=32768 (decode/check modes)
+HY4_KV=q8_0|bf16|fp32   HY4_REINVEST=1|0   HY4_MAX_CTX=204800 (HY4_CAPACITY also accepted in decode/check modes)
 check-bypass: same-load serial vs online DFly with/without causal draft bypass.
-Defaults like serve-text: Q8_0 KV, device greedy. Set HY4_CAPACITY for slot A/B.
+Native target spec: HY4_PREFILL_OUT writes a new, whole-chunk Q8 prefix and exits.
+Continue with HY4_PREFILL_IN and the full extended prompt (same model/build/settings;
+use a private directory, files contain token IDs and KV). Not used by HTTP.
 HELP
         exit 0 ;;
     --version) exec git -C "$root" rev-parse HEAD ;;
@@ -28,9 +30,9 @@ validate_profile
 case $2 in
     parity) [[ $# == 3 && -d $3 && -w $3 ]] || usage_error 'expected writable trace directory' ;;
     bench|speed) [[ $# == 3 ]] && number "$3" 8 || usage_error 'expected 1..8 blocks' ;;
-    serve|serve-text) [[ $# == 3 ]] && number "$3" 131072 && (( $3 >= 2 )) || usage_error 'bad capacity' ;;
+    serve|serve-text) [[ $# == 3 ]] && number "$3" "$max_context" && (( $3 >= 2 )) || usage_error 'bad capacity' ;;
     decode|spec|check|check8|check-width|check-bypass|audit)
-        (( $# >= 4 )) && number "$3" 131072 && (( $3 + $# - 3 <= 131072 )) ||
+        (( $# >= 4 )) && number "$3" "$max_context" && (( $3 + $# - 3 <= max_context )) ||
             usage_error 'expected positive count and unpadded token IDs'
         for id in "${@:4}"; do
             [[ $id == 0 ]] || { number "$id" 120831 && (( id != 120002 && id != 120120 && id != 120124 )); } ||

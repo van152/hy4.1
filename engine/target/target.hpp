@@ -65,6 +65,8 @@ public:
     void set_image(Image image);
     // A final chunk returns one logits row and installs the matching capture.
     std::vector<float> prefill(const std::vector<int>& ids, bool final);
+    // Trusted, same-build A0 Q8 text prefix between bounded CLI runs.
+    void prefix_file(const char* path, const std::vector<int>& prompt, bool save);
     bool reusable(int length) const;
     int length() const;
     // Keeping a nonempty prefix of the last append also trims its capture.

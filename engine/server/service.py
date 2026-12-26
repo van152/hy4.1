@@ -37,7 +37,7 @@ class HTTP:
         self.started = self.sse = self.messages = False
         self.last = 0
 
-    async def read(self):
+    async def read(self, max_body=MAX_BODY):
         body = bytearray()
         request = None
         while True:
@@ -53,12 +53,12 @@ class HTTP:
                 headers = dict(event.headers)
                 if len(event.target)+sum(len(k)+len(v)+4 for k, v in event.headers) > MAX_HEAD:
                     raise TooLarge
-                if int(headers.get(b"content-length", 0)) > MAX_BODY:
+                if int(headers.get(b"content-length", 0)) > max_body:
                     raise TooLarge
                 require(b"content-encoding" not in headers and b"expect" not in headers,
                         "Unsupported encoding or Expect header")
             elif isinstance(event, h11.Data):
-                if len(event.data)+len(body) > MAX_BODY:
+                if len(event.data)+len(body) > max_body:
                     raise TooLarge
                 body.extend(event.data)
             elif isinstance(event, h11.EndOfMessage):
@@ -195,7 +195,10 @@ class Service:
         self.clients = set()
 
     async def route(self, http):
-        request, body = await asyncio.wait_for(http.read(), 10)
+        # 200K text can exceed 1 MiB even before JSON escaping. Keep the
+        # image and short-context limits unchanged; token count is checked below.
+        long_text = not self.worker.vision and self.worker.capacity > 128*1024
+        request, body = await asyncio.wait_for(http.read(2*MAX_BODY if long_text else MAX_BODY), 10)
         path = request.target.split(b"?", 1)[0]
         if request.method == b"GET" and path == b"/v1/models":
             model = {"id": self.model, "object": "model", "owned_by": "tencent", "created": 0}

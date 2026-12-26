@@ -82,7 +82,7 @@ struct Layout {
     // The text-only worker rejects the image protocol. Charge Python,
     // tokenizer and bounded HTTP buffers without the ViT and image pipe.
     void reserve(Budget& b, bool server = false, bool text_only = false) const {
-        if (capacity < 1 || capacity > 131072 || chunk < 0 || chunk > 1024)
+        if (capacity < 1 || capacity > max_context || chunk < 0 || chunk > 1024)
             throw std::invalid_argument("invalid session geometry");
         b.host_limit = std::min(b.host_limit,host_ceiling);
         if (server) {
@@ -145,8 +145,8 @@ inline ColdFormat cold_format(const char* arg) {
     throw std::invalid_argument("HY4_COLD_FORMAT: w4 | mixedbit");
 }
 
-// Strip an optional switch without changing the positional mode/ID grammar.
-inline const char* profile_option(int& argc, char** argv) {
+// Leave the positional mode/ID grammar intact.
+inline const char* target_options(int& argc, char** argv, const char*& max_ctx) {
     const char* selected = nullptr;
     int n = 1;
     for (int i = 1; i < argc; ++i) {
@@ -156,6 +156,10 @@ inline const char* profile_option(int& argc, char** argv) {
             if (arg == "--profile" && ++i == argc) throw std::invalid_argument("missing --profile");
             selected = arg == "--profile" ? argv[i] : argv[i]+10;
             profile_index(selected);
+        } else if (arg == "--max-ctx" || arg.substr(0,10) == "--max-ctx=") {
+            if (max_ctx) throw std::invalid_argument("duplicate --max-ctx");
+            if (arg == "--max-ctx" && ++i == argc) throw std::invalid_argument("missing --max-ctx");
+            max_ctx = arg == "--max-ctx" ? argv[i] : argv[i]+10;
         } else argv[n++] = argv[i];
     }
     argc = n;

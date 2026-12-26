@@ -4,7 +4,7 @@ root=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 source "$root/engine/server/launch.sh"
 model=${MODEL:-/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4}
 port=8080
-capacity=4096
+capacity=${HY4_MAX_CTX:-4096}
 morph=()
 text_args=()
 if [[ $HY4_SAFE_CORES == 12 ]]; then text_args=(--text-only); fi
@@ -12,8 +12,9 @@ while (( $# )); do
     case $1 in
         -h|--help)
             cat <<'HELP'
-Usage: hy4-server [--model DIR] [--port 8080] [--capacity 4096] [--text-only|--vision]
+Usage: hy4-server [--model DIR] [--port 8080] [--max-ctx 4096] [--text-only|--vision]
                   [--profile global|code|math|zh|en|chat|code_zh] [--allow-profile-morph]
+--max-ctx N (alias --capacity) overrides HY4_MAX_CTX; 2..204800 including output.
 12-core default: --text-only --profile code. Use --profile math, zh or en
 for other workloads, or --vision for the image-capable worker.
 Profiled W4 text: Q8_0 KV, device greedy, span DFly, SWA graphs (HY4_GRAPH=0 opts out).
@@ -24,7 +25,8 @@ HY4_SERVER_STATS=1 logs per-turn decode counters to stderr (no token IDs).
 Profile changes via POST /v1/expert-profile require explicit opt-in.
 Loopback Chat and Messages on oak-direct. One sequence, no authentication.
 Prebuilt smoke: HY4_SAFE_CORES=12 (CPU 0-11), shared GPU lock, 120s including load.
-A0 W4 text Q8_0 GPU slot caps: 4K 1400,4150; 32K 1280,4150 (HY4_BASE_SLOTS overrides).
+A0 W4 text Q8_0 slot caps: 4K 1400,4150; 32K 1280,4150; headless 200K 800,4355.
+HY4_BASE_SLOTS overrides; live VRAM/RAM checks still apply.
 HY4_SAFE_CORES=9 or 10 selects the legacy 30s launcher.
 MODEL defaults to /mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4; PYTHON to .venv/bin/python or python3.
 HELP
@@ -37,11 +39,13 @@ HELP
         --allow-profile-morph) morph=(--allow-profile-morph); shift; continue ;;
         --model) model=${2:-}; [[ -n $model ]] || usage_error 'missing model' ;;
         --port) port=${2:-}; number "$port" 65535 || usage_error 'bad port' ;;
-        --capacity) capacity=${2:-}; number "$capacity" 131072 && (( capacity >= 2 )) || usage_error 'bad capacity' ;;
+        --capacity|--max-ctx) capacity=${2:-}; [[ -n $capacity ]] || usage_error 'missing capacity' ;;
+        --capacity=*|--max-ctx=*) capacity=${1#*=}; shift; continue ;;
         *) usage_error "unknown option: $1" ;;
     esac
     shift 2
 done
+number "$capacity" "$max_context" && (( capacity >= 2 )) || usage_error "expected capacity 2..$max_context"
 validate_profile
 if (( ${#text_args[@]} && ! ${#profile_args[@]} )) &&
    [[ $HY4_SAFE_CORES == 12 && ${HY4_TOPOLOGY:-A0} == A0 && ${HY4_COLD_FORMAT:-w4} == w4 &&

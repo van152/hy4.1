@@ -4,6 +4,7 @@ source "$root/engine/core/gpu_idle.sh"
 
 usage_error() { echo "${0##*/}: $* (see --help)" >&2; exit 2; }
 blocked() { echo "${0##*/}: $*" >&2; exit 78; }
+max_context=204800
 number() { [[ $1 =~ ^[1-9][0-9]{0,5}$ ]] && (( $1 <= $2 )); }
 
 profile_args=()

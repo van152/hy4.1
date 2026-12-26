@@ -24,7 +24,7 @@ void run(Weights weights, const vector<int>& ids, int batch, int lo, int hi, Pol
     if (lo) {
         in.exceptions(std::ios::failbit|std::ios::badbit);
         in.open(dir+"/in.bin",std::ios::binary|std::ios::ate);
-        if (in.tellg() != std::streamoff(n*4*width*sizeof(float)))
+        if (in.tellg() != std::streamoff(size_t(n)*4*width*sizeof(float)))
             throw std::runtime_error("wrong iHC checkpoint size");
         in.seekg(0);
     }
@@ -97,7 +97,7 @@ int main(int argc, char** argv) try {
     vector<int> ids;
     int id;
     while (f>>id) {
-        if (id<0 || id>=vocab || id==120002 || id==120120 || id==120124 || ids.size()>=131072)
+        if (id<0 || id>=vocab || id==120002 || id==120120 || id==120124 || ids.size()>=max_context)
             throw std::invalid_argument("invalid ID or length");
         ids.push_back(id);
     }
