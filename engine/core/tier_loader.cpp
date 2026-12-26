@@ -8,6 +8,7 @@
 #endif
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -210,15 +211,54 @@ struct Arena {
 
     void allocate() {
         if (device == host) {
-            void* p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            size_t span = size;
+            int advice = MADV_HUGEPAGE;
+#ifndef HY4_LOADER_TEST
+            constexpr size_t huge = 2*MiB;
+            if (const char* mode = std::getenv("HY4_THP")) {
+                if (!std::strcmp(mode,"0")) advice = MADV_NOHUGEPAGE;
+                else if (std::strcmp(mode,"1")) throw std::invalid_argument("HY4_THP: 0 | 1");
+            }
+            // Only virtual padding. Trim before first touch; keep the exact
+            // page-rounded charge and slice offsets from preflight.
+            span = plus(size,huge-page);
+#endif
+            void* p = mmap(nullptr, span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (p == MAP_FAILED) throw std::bad_alloc();
             ptr = static_cast<std::byte*>(p);
-            (void)madvise(ptr, size, MADV_HUGEPAGE);
+#ifndef HY4_LOADER_TEST
+            const size_t head = (-uintptr_t(ptr)) & (huge-1);
+            const size_t tail = span-size-head;
+            if (head) munmap(ptr,head);
+            ptr += head;
+            if (tail) munmap(ptr+size,tail);
+#endif
+            if (madvise(ptr,size,advice))
+                std::fprintf(stderr,"hy4_load: arena madvise failed: %s\n",std::strerror(errno));
         } else {
             HY4_HIP(hipSetDevice(device));
             HY4_HIP(hipMalloc(reinterpret_cast<void**>(&ptr), size));
         }
     }
+#ifndef HY4_LOADER_TEST
+    void trace_pages() const {
+        // Never attribute a neighbouring mapping's huge pages to this arena.
+        std::ifstream maps("/proc/self/smaps");
+        bool match = false;
+        std::string line;
+        size_t begin, end, kib;
+        while (std::getline(maps,line)) {
+            if (std::sscanf(line.c_str(),"%zx-%zx",&begin,&end) == 2)
+                match = begin == uintptr_t(ptr) && end-begin == size;
+            else if (match && std::sscanf(line.c_str(),"AnonHugePages: %zu kB",&kib) == 1) {
+                std::fprintf(stderr,"hy4_arena bytes=%zu offset_2m=%zu AnonHugePages_KiB=%zu\n",
+                             size,uintptr_t(ptr)%(2*MiB),kib);
+                return;
+            }
+        }
+        std::fprintf(stderr,"hy4_arena smaps unavailable or non-exclusive VMA\n");
+    }
+#endif
     ~Arena() {
         if (!ptr) return;
         if (device == host) {
@@ -864,6 +904,9 @@ Model::Model(const Catalog& catalog, Budget budget)
     if (trace && !std::strcmp(trace,"1")) {
         const auto& p = impl_->layout;
         const auto& s = p.load;
+#ifndef HY4_LOADER_TEST
+        if (p.host_arena) impl_->arenas.at({host,""}).trace_pages();
+#endif
         std::fprintf(stderr,
             "hy4_load async=%d host_charge=%zu staging=%zu slots=%u jobs=%zu spans=%zu "
             "aligned_request=%zu completed=%zu,%zu,%zu peak_pending=%u,%u,%u "
