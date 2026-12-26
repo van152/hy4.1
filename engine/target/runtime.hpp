@@ -171,7 +171,8 @@ class Memory {
     };
     std::map<int,Site> sites;
     int capacity;
-    Floats features, key, value, delta;
+    Floats storage;
+    float* scratch;
     Pinned stage;
     // One consumer of the four-site AIO round, even with a B25 tail.
     std::future<void> producer;
@@ -180,8 +181,9 @@ class Memory {
 public:
     void prefetch(const Run&, const vector<int>& history, Memory* tail = nullptr);
     void drain() noexcept { if (producer.valid()) producer.wait(); }
+    static constexpr int row_floats = dim+6*width;
     explicit Memory(Weights, int batch = max_batch, int first = 0, int end = layers,
-                    std::shared_ptr<runtime::Engram> = {});
+                    std::shared_ptr<runtime::Engram> = {}, float* workspace = nullptr);
     // One outstanding producer per reader. apply() releases host staging
     // after H2D; subsequent projections only reference device features.
     size_t prepare(const Run&, int layer, const vector<int>& history);

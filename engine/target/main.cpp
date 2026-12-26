@@ -546,7 +546,8 @@ int main(int argc, char** argv) try {
     }
     // Match the A0 CLI's load concurrency for short text. Keep the
     // smaller ring when charging bulk prefill or the vision server.
-    const bool fast_load = !worker || (text_worker && !cfg.chunk && cap <= 4096);
+    const bool fast_load = (!worker && cfg.chunk <= prefill::device_rows) ||
+                           (text_worker && !cfg.chunk && cap <= 4096);
     budget.ring_slots = fast_load && topo == Topology::A0 ? 32 : target_ring(budget);
     // Leave space for lazy ROCm allocations on oak. Both launchers use
     // serve-text; the loader still clips these ceilings to live VRAM.
@@ -565,6 +566,13 @@ int main(int argc, char** argv) try {
             Layout base{32768,cfg.chunk,cfg.format};
             size_t extra = layout.cache()-base.cache();
             size_t panels = (extra+expert_bytes-1)/expert_bytes;
+            // The calibrated oak cap includes a 512-row turbo workspace.
+            // Above it, trade only the incremental scratch for panels.
+            if (cap > 128*1024 && cfg.chunk > 512) {
+                auto tile = std::min(cfg.chunk,prefill::device_rows);
+                size_t scratch = ((tile-512)*192+(cfg.chunk-512)*132)*KiB;
+                panels += (scratch+expert_bytes-1)/expert_bytes+3;
+            }
             budget.base_slots = {1280-std::min<size_t>(1280,panels),4355};
         }
     }

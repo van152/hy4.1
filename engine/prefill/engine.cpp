@@ -23,6 +23,13 @@ bool use_turbo(Weights w, const Context& c, int first, int end, bool audit) {
     return enabled && !audit && !first && end == layers && c.format == KVFormat::q8_0_v1 &&
            w.m.placement().cold_format == ColdFormat::w4;
 }
+int sparse_keys() {
+    const char* arg = std::getenv("HY4_PP_DSA");
+    if (!arg || !std::strcmp(arg,"2048")) return 2048;
+    if (!std::strcmp(arg,"1024")) return 1024;
+    if (!std::strcmp(arg,"512")) return 512;
+    throw std::invalid_argument("HY4_PP_DSA: 512 | 1024 | 2048");
+}
 string prefix(int i) { return "model.layers."+to_string(i)+"."; }
 
 // Check the actual live score rows, not a synthetic distribution. CPU partial
@@ -51,18 +58,28 @@ struct Engine::Impl {
     Weights w;
     int capacity, batch, first, end;
     bool audit, turbo;
+    int sparse = sparse_keys();
+    bool profile = std::getenv("HY4_PP_PROFILE");
+    double projections = 0, swa = 0, dsa = 0, indexer = 0, ffn = 0;
+
+    void split(const Run& r, Clock::time_point& start, double& bucket) {
+        if (!profile) return;
+        sync(r.s);
+        bucket += elapsed(start);
+        start = Clock::now();
+    }
     Stats& stats;
     Queue owner{0};
     Context& cache;
     Floats staged, keys, scores;
     Buffer<std::byte> window_stage;
     Buffer<int> selected{Q*2048}, replay_ids{2048};
-    Floats streams, mix, branch, post, partial, qa, q, gate, attention, index_q, factors;
+    Floats streams, mix, branch, post, partial, qa, index_q, factors;
     Floats absorbed{Q*64*576}, splits{16*2048*(576+512)/2}, context{Q*64*512}, single{size_t(std::max(wide,(capacity+3)/4))};
-    Floats g, up, shared, router, down, merged, logits{max_batch*vocab};
+    Floats shared, router, down, merged, logits{max_batch*vocab};
     vector<float> shadow[layers];
-    Memory memory;
     Dispatch dispatch;
+    Memory memory;
     vector<int>& history;
     bool failed = false;
 
@@ -73,10 +90,14 @@ struct Engine::Impl {
           scores(Q*session.groups),
           window_stage(k > max_batch ? (window+k)*kv_stride(layer_format(session.format,false)) : 1),
           streams(k*4*width), mix(k*width), branch(k*width), post(k*4),
-          partial(k*9*32), qa(k*1024), q(k*wide), gate(k*wide), attention(k*wide),
-          index_q(k*2048), factors(k*16), g(k*dense), up(k*dense), shared(k*width),
-          router(k*experts), down(k*dim), merged(k*dim), memory(w,k,lo,hi),
-          dispatch(w,k,lo,hi,mode,stats,turbo), history(session.history) {}
+          partial(k*9*32), qa(k*1024), index_q(k*2048), factors(k*16), shared(k*width),
+          router(k*experts), down(k*dim), merged(k*dim), dispatch(w,k,lo,hi,mode,stats,turbo),
+          memory(w,k,lo,hi,{},dispatch.scratch()), history(session.history) {
+        // Only apply() uses device scratch, in order before attention on r.s.
+        static_assert(2*Memory::row_floats <= 2*routes*dim);
+        if (k > device_rows && (!turbo || mode == Policy::stream))
+            throw std::invalid_argument("large chunks require turbo W4/Q8 with CPU cold");
+    }
 
     HC hyper(const Run& r, const string& base, bool final = false) {
         int rows = final ? 4 : 8;
@@ -105,12 +126,12 @@ struct Engine::Impl {
         w.linear(r,path,x,y,rows,cols);
     }
 
-    void index(const Run& r, LayerState& c, const string& p) {
-        c.index(r,w,p,mix.p,cache.group.p,keys.p);
+    void index(const Run& r, LayerState& c, const string& p, const float* input) {
+        c.index(r,w,p,input,cache.group.p,keys.p);
         if (r.pos+r.k <= 2048) return;
         linear(r,p+"query_projection",qa.p,index_q.p,2048,1024);
         rotate(index_q.p,128,16,cache.dsa.p+r.pos*64,r.k,r.s);
-        linear(r,p+"head_weight_projection",mix.p,factors.p,16,width);
+        linear(r,p+"head_weight_projection",input,factors.p,16,width);
     }
 
     void verify(const Run& r, MLA job, int base, int count, const LayerState& c) {
@@ -149,17 +170,25 @@ struct Engine::Impl {
         }
     }
 
-    void attend(const Run& r, int i, LastRow* last) {
+    void attend(const Run& r, int i, LastRow* last, int off) {
+        auto input = mix.p+off*width;
+        auto output = branch.p+off*width;
+        if (profile) sync(r.s);
+        auto tick = Clock::now();
+        static_assert(3*wide <= 2*routes*dim && dense <= wide);
+        float* q = dispatch.scratch();
+        float* gate = q+r.k*wide;
+        float* attention = gate+r.k*wide;
         auto& c = *cache.layer[i];
         int h = c.dsa ? 32 : 64, size = h*256;
         auto kv = c.project(r,staged.p);
         auto p = prefix(i)+"self_attn.";
         auto rot = (c.dsa ? cache.dsa.p : cache.swa.p)+r.pos*64;
-        linear(r,p+"q_a_proj",mix.p,qa.p,1024,width);
+        linear(r,p+"q_a_proj",input,qa.p,1024,width);
         rms(qa.p,w.bf(p+"q_a_layernorm.weight",1024),1024,1024,r.k,r.s);
-        linear(r,p+"q_b_proj",qa.p,q.p,size,1024);
-        rotate(q.p,256,h,rot,r.k,r.s);
-        linear(r,p+"kv_a_proj_with_mqa",mix.p,kv,576,width);
+        linear(r,p+"q_b_proj",qa.p,q,size,1024);
+        rotate(q,256,h,rot,r.k,r.s);
+        linear(r,p+"kv_a_proj_with_mqa",input,kv,576,width);
         rms(kv,w.bf(p+"kv_a_layernorm.weight",512),512,576,r.k,r.s);
         rotate(kv,576,1,rot,r.k,r.s);
         auto view = c.view();
@@ -178,33 +207,46 @@ struct Engine::Impl {
             move(c.data.p,c.rows,window_stage.p,view.capacity,r.pos-old,old);
             store_kv(window_stage.p,c.format,view.capacity,r.pos,kv,r.k,r.s);
         } else c.publish(r,kv);
-        linear(r,p+"linear_gate",mix.p,gate.p,size,width);
-        if (c.dsa) index(r,c,p+"compressed_indexer.");
+        linear(r,p+"linear_gate",input,gate,size,width);
+        if (c.dsa) index(r,c,p+"compressed_indexer.",input);
         auto kv_b = w.bf(p+"kv_b_proj.weight",448*h*512);
         auto sink = w.fp(p+"learnable_sink_param",h);
+        split(r,tick,projections);
         for (int b = 0; b < r.k;) {
             int pos = r.pos+b, count = query_tile(pos,r.k-b,c.dsa);
             bool prune = c.dsa && pos >= 2048;
+            int keep = c.dsa ? 2048 : window;
             if (prune) {
-                select_tile(index_q.p+b*2048,factors.p+b*16,c.pooled.p,pos+1,count,
-                            scores.p,selected.p,r.s);
+#ifdef HY4_TURBO_HIP
+                if (turbo && r.k >= 128) {
+                    // Preserve the full 2048-ID handoff for speculative decode.
+                    if (!last || b+count != r.k) keep = sparse;
+                    matrix_index(index_q.p+b*2048,factors.p+b*16,c.pooled.p,pos+1,count,
+                                 scores.p,selected.p,keep,r.s);
+                } else
+#endif
+                    select_tile(index_q.p+b*2048,factors.p+b*16,c.pooled.p,pos+1,count,
+                                scores.p,selected.p,r.s);
                 if (last && b+count == r.k)
                     r.copy(last->selected[i],selected.p+(count-1)*2048,2048*sizeof(int),
                            hipMemcpyDeviceToDevice,r.s);
                 stats.sparse += count;
+                split(r,tick,indexer);
             }
-            MLA job{kv_b,view,q.p+b*size,gate.p+b*size,sink,prune ? selected.p : nullptr,
+            MLA job{kv_b,view,q+b*size,gate+b*size,sink,prune ? selected.p : nullptr,
                     h,pos+1,
-                    absorbed.p,splits.p,context.p,attention.p+b*size,c.dsa ? 2048 : window};
+                    absorbed.p,splits.p,context.p,attention+b*size,keep};
 #ifdef HY4_TURBO_HIP
             if (turbo && r.k >= 128)
                 matrix_attention(job,count,r.s);
             else
 #endif
                 mla_tile(job,count,r.s);
+            if (prune) split(r,tick,dsa);
             if (audit) verify(r,job,b,count,c);
             b += count;
         }
+        split(r,tick,c.dsa ? dsa : swa);
         if (stage) {
             int keep = std::min(c.rows,r.k);
             move(window_stage.p,view.capacity,c.data.p,c.rows,r.pos+r.k-keep,keep);
@@ -231,8 +273,9 @@ struct Engine::Impl {
                 }
             }
         }
-        linear(r,p+"o_proj",attention.p,branch.p,width,size);
-        rms(branch.p,w.bf(p+"post_proj_norm.weight",width),width,width,r.k,r.s);
+        linear(r,p+"o_proj",attention,output,width,size);
+        rms(output,w.bf(p+"post_proj_norm.weight",width),width,width,r.k,r.s);
+        split(r,tick,projections);
     }
 
     void layer(const Run& r, int i, bool sweep, LastRow* last) {
@@ -241,31 +284,55 @@ struct Engine::Impl {
         rms(mix.p,w.bf(p+"input_layernorm.weight",width),width,width,r.k,r.s);
         if (audit) sync(r.s);
         auto start = Clock::now();
-        attend(r,i,last);
+        for (int off = 0; off < r.k; off += device_rows) {
+            Run tile = r;
+            tile.k = std::min(device_rows,r.k-off);
+            tile.pos += off;
+            attend(tile,i,off+tile.k == r.k ? last : nullptr,off);
+        }
         if (audit) {
             sync(r.s);
             stats.attention_us += elapsed(start);
         }
+        start = Clock::now();
         hc_post(hc,branch.p,streams.p,r.k,r.s);
         hc = hyper(r,p+"hc_mlp_layer.hc_pre.hc_");
         rms(mix.p,w.bf(p+"post_attention_layernorm.weight",width),width,width,r.k,r.s);
         p += "mlp.";
         int size = i ? dim : dense;
         auto base = i ? p+"shared_experts." : p;
-        linear(r,base+"gate_proj",mix.p,g.p,size,width);
-        linear(r,base+"up_proj",mix.p,up.p,size,width);
-        swiglu(g.p,up.p,r.k*size,r.s);
-        linear(r,base+"down_proj",g.p,i ? shared.p : branch.p,width,size);
-        if (!i) rms(branch.p,w.bf(p+"post_fc2_norm.weight",width),width,width,r.k,r.s);
-        else {
+        auto shared_mlp = [&] {
+            // branch is dead until the routed up-projection. The dense first
+            // layer has no dispatch and can borrow the larger attention space.
+            static_assert(2*dim <= width);
+            for (int off = 0; off < r.k; off += device_rows) {
+                Run tile = r;
+                tile.k = std::min(device_rows,r.k-off);
+                tile.pos += off;
+                float* g = i ? branch.p : dispatch.scratch();
+                float* up = g+tile.k*size;
+                auto input = mix.p+off*width;
+                linear(tile,base+"gate_proj",input,g,size,width);
+                linear(tile,base+"up_proj",input,up,size,width);
+                swiglu(g,up,tile.k*size,r.s);
+                linear(tile,base+"down_proj",g,(i ? shared.p : branch.p)+off*width,width,size);
+            }
+        };
+        if (!i) {
+            shared_mlp();
+            rms(branch.p,w.bf(p+"post_fc2_norm.weight",width),width,width,r.k,r.s);
+        } else {
             linear(r,p+"gate",mix.p,router.p,experts,width);
             linear(r,p+"routed_expert_down_proj",mix.p,down.p,dim,width);
-            dispatch.run(r,i,router.p,down.p,merged.p,sweep && i==1);
+            split(r,start,ffn);
+            dispatch.run(r,i,router.p,down.p,merged.p,sweep && i==1,shared_mlp);
+            start = Clock::now();
             linear(r,p+"routed_expert_up_proj",merged.p,branch.p,width,dim);
             rms(branch.p,w.bf(p+"combine_output_norm.weight",width),width,width,r.k,r.s,
                 1.e-5f,shared.p);
         }
         hc_post(hc,branch.p,streams.p,r.k,r.s);
+        split(r,start,ffn);
     }
 
     vector<float> append(const vector<int>& ids, const float* input, float* output,
@@ -331,7 +398,13 @@ struct Engine::Impl {
         sync(r.s);
         cache.high_water = std::max(cache.high_water,int(history.size()));
         failed = false;
-        if (std::getenv("HY4_PP_TRACE")) {
+        if (profile) {
+            std::cerr << "proj=" << projections/k << " swa=" << swa/k << " dsa=" << dsa/k
+                      << " index=" << indexer/k << " ffn=" << ffn/k
+                      << " io=" << (stats.wait_io_us-before.wait_io_us)/k << " us/tok ";
+            projections = swa = dsa = indexer = ffn = 0;
+        }
+        if (profile || std::getenv("HY4_PP_TRACE")) {
             std::cerr << "ready=" << (stats.ready_us-before.ready_us)/k
                       << " moe=" << (stats.moe_us-before.moe_us)/k
                       << " total=" << elapsed(t0)/k << "us; panels="
@@ -344,8 +417,11 @@ struct Engine::Impl {
 };
 
 Engine::Engine(Weights w, Context& session, int b, int first, int end, Policy mode, bool audit, Stats& stats) {
-    if (b<1 || b>1024 || first<0 || end>layers || first>=end)
+    if (b<1 || b>2*device_rows || first<0 || end>layers || first>=end)
         throw std::invalid_argument("engine dimensions");
+#ifndef HY4_TURBO_HIP
+    if (b > device_rows) throw std::invalid_argument("large chunks need make -C engine/prefill turbo");
+#endif
     DeviceGuard guard;
     p = std::make_unique<Impl>(w,session,b,first,end,mode,audit,stats);
 }

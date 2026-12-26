@@ -66,10 +66,11 @@ void feature(const Row& raw, const float* norm, float* out) {
 }
 } // namespace
 
-Memory::Memory(Weights weights, int batch, int first, int end, std::shared_ptr<runtime::Engram> shared)
+Memory::Memory(Weights weights, int batch, int first, int end, std::shared_ptr<runtime::Engram> shared,
+               float* workspace)
     : w(weights), io(shared ? std::move(shared) : std::make_shared<runtime::Engram>(w.c)),
-      capacity(batch), features(batch*dim), key(batch*width),
-      value(batch*width), delta(batch*4*width), stage(batch*dim*sizeof(float)*
+      capacity(batch), storage(workspace ? 1 : batch*row_floats),
+      scratch(workspace ? workspace : storage.p), stage(batch*dim*sizeof(float)*
           (batch == max_batch ? runtime::engram_layers.size() : 1)) {
     for (const auto& [layer,table] : w.c.tables()) {
         if (layer < first || layer >= end) continue;
@@ -274,21 +275,25 @@ size_t Memory::prepare(const Run& r, int layer, const vector<int>& history) {
 void Memory::apply(const Run& r, int layer, float* streams, bool release) {
     if (r.k < 1 || r.k > capacity || !sites.count(layer)) throw std::invalid_argument("Engram site");
     auto z = staging(capacity == max_batch && pipeline(r),layer);
-    r.copy(features.p,z,r.k*dim*sizeof(float),hipMemcpyHostToDevice,r.s);
+    auto features = scratch;
+    auto key = features+capacity*dim;
+    auto value = key+capacity*width;
+    auto delta = value+capacity*width;
+    r.copy(features,z,r.k*dim*sizeof(float),hipMemcpyHostToDevice,r.s);
     if (release) r.wait(r.s); // Let the next chunk producer reuse stage.
     r.timed(Profile::engram_compute,[&] {
         auto p = "model.layers."+to_string(layer)+".engram_layer.";
-        w.linear(r,p+"value_proj",features.p,value.p,width,dim,true);
-        rms(value.p,w.bf(p+"unified_pre_gamma",width),width,width,r.k,r.s,FLT_EPSILON);
+        w.linear(r,p+"value_proj",features,value,width,dim,true);
+        rms(value,w.bf(p+"unified_pre_gamma",width),width,width,r.k,r.s,FLT_EPSILON);
         for (int i = 0; i < 4; ++i) {
             auto j = to_string(i);
-            w.linear(r,p+"key_projs."+j,features.p,key.p,width,dim,true);
-            rms(key.p,w.bf(p+"norm_key."+j+".weight",width),width,width,r.k,r.s,FLT_EPSILON);
-            inject(streams,delta.p,key.p,value.p,w.bf(p+"norm_query."+j+".weight",width),
+            w.linear(r,p+"key_projs."+j,features,key,width,dim,true);
+            rms(key,w.bf(p+"norm_key."+j+".weight",width),width,width,r.k,r.s,FLT_EPSILON);
+            inject(streams,delta,key,value,w.bf(p+"norm_query."+j+".weight",width),
                    w.bf(p+"unified_per_hc_scales."+j,width),i,r.k,r.s,
                    r.image_start-r.pos,r.image_end-r.pos);
         }
     });
-    if (layer == 1) r.dump("L1.engram_delta",delta.p,4*width);
+    if (layer == 1) r.dump("L1.engram_delta",delta,4*width);
 }
 } // namespace hy4::target

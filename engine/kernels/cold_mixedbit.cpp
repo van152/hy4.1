@@ -195,6 +195,17 @@ inline void quantize(const float* x, QBlock& q) {
     q.correction = _mm256_add_epi16(partial(eight,eight,q.x),partial(eight,eight,q.x+2));
 }
 
+// Sum four accumulators together without scalar lane extracts. Preserve
+// horizontal()'s (low+high), (0+2), (0+1) summation order.
+inline __m128 horizontal4(const __m256* acc) {
+    auto fold = [](__m256 x) {
+        return _mm_add_ps(_mm256_castps256_ps128(x),_mm256_extractf128_ps(x,1));
+    };
+    auto a = fold(acc[0]), b = fold(acc[1]), c = fold(acc[2]), d = fold(acc[3]);
+    _MM_TRANSPOSE4_PS(a,b,c,d);
+    return _mm_add_ps(_mm_add_ps(a,c),_mm_add_ps(b,d));
+}
+
 // Eight YMM accumulators at most. Full jobs fan one W4 cache line out
 // to eight tokens, narrow tails reuse the Q8 input on two output rows.
 template<int M, bool Sparse = false, int N = 1>
@@ -227,7 +238,10 @@ inline void w4dot(const uint32_t (*w)[dim/8], const uint16_t (*scales)[groups],
             }
         }
     }
-    for (int i = 0; i < N*M; ++i) out[i] = horizontal(acc[i]);
+    if constexpr (N*M == 8) {
+        _mm_storeu_ps(out,horizontal4(acc));
+        _mm_storeu_ps(out+4,horizontal4(acc+4));
+    } else for (int i = 0; i < N*M; ++i) out[i] = horizontal(acc[i]);
 }
 
 struct Energy { float tile[groups]; };
@@ -282,14 +296,14 @@ void up_tile(MoE p, const Job& job, int g, int keep, const QRow* input, QRow* mi
     for (int i = 0; i < M; ++i) quantize(values[i],mid[job.route[i]].block[g]);
 }
 
-template<int M, int N = 1>
+template<int M, int N = 1, bool Dense = false>
 void down_tile(MoE p, const Job& job, int g, unsigned mask, const QRow* mid) {
     auto e = p.expert(job.expert);
     const QRow* xs[M];
     for (int i = 0; i < M; ++i) xs[i] = mid+job.route[i];
     for (int row = g*128; row < (g+1)*128; row += N) {
         float y[N*M];
-        w4dot<M,true,N>(e.down+row,e.down_scale+row,xs,y,mask);
+        w4dot<M,!Dense,N>(e.down+row,e.down_scale+row,xs,y,mask);
         for (int n = 0; n < N; ++n)
             for (int i = 0; i < M; ++i) p.part[job.route[i]*dim+row+n] = y[n*M+i];
     }
@@ -350,6 +364,10 @@ void gate_grouped(MoE p, const std::vector<int>& offsets, const uint16_t* active
                                            up_tile<5>,up_tile<6>,up_tile<7>,up_tile<8>};
     static constexpr auto down = std::array{down_tile<1,2>,down_tile<2,2>,down_tile<3,2>,down_tile<4,2>,
                                              down_tile<5>,down_tile<6>,down_tile<7>,down_tile<8>};
+    static constexpr auto dense = std::array{down_tile<1,2,true>,down_tile<2,2,true>,
+        down_tile<3,2,true>,down_tile<4,2,true>,down_tile<5,1,true>,down_tile<6,1,true>,
+        down_tile<7,1,true>,down_tile<8,1,true>};
+    const auto& project_down = policy.down_groups == groups ? dense : down;
     int tasks = (int(offsets.size())-1)*groups, jobs = offsets.back();
     std::unique_ptr<QRow[]> buffer(new QRow[batch*(1+routes)]);
     QRow *input = buffer.get(), *mid = input+batch;
@@ -390,7 +408,7 @@ void gate_grouped(MoE p, const std::vector<int>& offsets, const uint16_t* active
             int e = i/groups;
             for (int n = offsets[e]; n < offsets[e+1]; ++n) {
                 const auto& j = p.jobs[n];
-                down[j.count-1](p,j,i%groups,masks[n],mid);
+                project_down[j.count-1](p,j,i%groups,masks[n],mid);
             }
         }
         combine(batch,active,p);

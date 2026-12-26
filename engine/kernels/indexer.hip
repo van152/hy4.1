@@ -137,7 +137,7 @@ __device__ unsigned ordered(float x) {
 // in group order (including deterministic low-index tie breaking), not
 // score order. No device-to-host synchronization or global sort workspace.
 enum Stage { Direct, Chunk, Merge };
-template<Stage stage>
+template<Stage stage, int budget = 511>
 __global__ void choose(const float* scores, int tokens, int* ids, Selection* tmp, int chunks) {
     if constexpr (stage == Direct) {
         scores += blockIdx.y*chunks;
@@ -147,7 +147,6 @@ __global__ void choose(const float* scores, int tokens, int* ids, Selection* tmp
     __shared__ unsigned bins[256], prefix;
     __shared__ int remaining;
     int t = threadIdx.x, groups = (tokens-1)/4;
-    constexpr int budget = 511;
     if (stage != Chunk && t < 4) {
         int own = groups*4+t;
         ids[budget*4+t] = own < tokens ? own : -1;
@@ -228,7 +227,18 @@ void select_tile(const float* q, const float* heads, const float* pooled, int to
         return;
     }
     short_score<<<dim3(stride,queries),256,0,stream>>>(q,heads,pooled,scores);
-    choose<Direct><<<dim3(1,queries),256,0,stream>>>(scores,tokens,ids,nullptr,stride);
+    select_scored(scores,tokens,queries,ids,2048,stream);
+}
+
+void select_scored(const float* scores, int tokens, int queries, int* ids, int keep, hipStream_t stream) {
+    int stride = (tokens+queries-2)/4;
+    dim3 grid(1,queries);
+    switch (keep) {
+    case 512: choose<Direct,127><<<grid,256,0,stream>>>(scores,tokens,ids,nullptr,stride); break;
+    case 1024: choose<Direct,255><<<grid,256,0,stream>>>(scores,tokens,ids,nullptr,stride); break;
+    case 2048: choose<Direct><<<grid,256,0,stream>>>(scores,tokens,ids,nullptr,stride); break;
+    default: throw std::invalid_argument("IndexPool selection width");
+    }
 }
 
 void pool_keys(Pool p, int groups, hipStream_t stream) {

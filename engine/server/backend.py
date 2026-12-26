@@ -41,7 +41,7 @@ class Worker:
             self.chunk = info.get("chunk", 0)
             self.vision = info.get("vision") is True
             self.full_prefill = info.get("full_prefill") is True
-            if type(self.chunk) is not int or not 0 <= self.chunk <= 1024:
+            if type(self.chunk) is not int or not 0 <= self.chunk <= 2048:
                 raise RuntimeError("Bad prefill chunk")
             self.healthy = True
             return self

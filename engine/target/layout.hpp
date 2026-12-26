@@ -1,5 +1,6 @@
 #pragma once
 #include "../kv.hpp"
+#include "../prefill/plan.hpp"
 #include "../core/expert_plan.hpp"
 #include "../runtime/cache.hpp"
 #include <algorithm>
@@ -82,7 +83,7 @@ struct Layout {
     // The text-only worker rejects the image protocol. Charge Python,
     // tokenizer and bounded HTTP buffers without the ViT and image pipe.
     void reserve(Budget& b, bool server = false, bool text_only = false) const {
-        if (capacity < 1 || capacity > max_context || chunk < 0 || chunk > 1024)
+        if (capacity < 1 || capacity > max_context || chunk < 0 || chunk > 2048)
             throw std::invalid_argument("invalid session geometry");
         b.host_limit = std::min(b.host_limit,host_ceiling);
         if (server) {
@@ -94,7 +95,10 @@ struct Layout {
         if (b.topology == Topology::B25) return reserve_split(b);
         const size_t staging = chunk > runtime::block ?
             (runtime::window+chunk)*kv_stride(layer_format(format,false)) : 0;
-        const size_t bulk = chunk ? 112*MiB+chunk*768*KiB+staging : 0;
+        // Per row: 192 KiB shared attention/MoE/Engram arena,
+        // <130 KiB streams, projections, staging, jobs and routing.
+        auto tile = std::min(chunk,prefill::device_rows);
+        const size_t bulk = chunk ? 112*MiB+tile*192*KiB+chunk*132*KiB+staging : 0;
         // Keep the same safety and workspace above both formats. The credit
         // is a partition of GPU0's real free space, never added to free VRAM.
         // The CLI has neither the HTTP/ViT process nor the FP32 image pipe.
@@ -104,9 +108,14 @@ struct Layout {
         const bool text = (!server || text_only) && b.omit_vision;
         const size_t required = (text ? 896 : 448)*MiB+bulk+cache(b.first_layer,b.end_layer);
         b.gpu_reserve[0] = text ? std::max(b.gpu_reserve[0],required) : required;
-        b.gpu_reserve[1] = std::max(b.gpu_reserve[1],384*MiB+chunk*224*KiB);
+        b.gpu_reserve[1] = std::max(b.gpu_reserve[1],384*MiB+tile*192*KiB+chunk*32*KiB);
+        // Above one device tile the turbo grouped pass reuses its 96 KiB
+        // FP32 part row for gate, plus 39 KiB Q8 and host routing/Engram.
+        auto gate = std::getenv("HY4_PP_GATE");
+        bool compact = chunk > prefill::device_rows && (!gate || (*gate && std::string_view(gate) != "0"));
+        size_t per_row = (compact ? 184 : 256)*KiB;
         b.host_reserve = std::max(b.host_reserve,(server || text ? 2 : 4)*GiB+
-                                  (chunk ? 128*MiB+chunk*320*KiB : 0));
+                                  (chunk ? 128*MiB+chunk*per_row : 0));
         b.kv_credit = 0;
         if (format == KVFormat::q8_0_v1) {
             // Available only to the marginal allocator; fixed maps cannot grow.

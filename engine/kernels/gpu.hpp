@@ -52,6 +52,8 @@ void mla(MLA p, hipStream_t stream, int batch = 1);
 void mla_tile(MLA p, int queries, hipStream_t stream);
 void select_tile(const float* q, const float* heads, const float* pooled, int tokens,
                  int queries, float* scores, int* ids, hipStream_t stream);
+// Apply the same causal radix selector to precomputed batched scores.
+void select_scored(const float* scores, int tokens, int queries, int* ids, int keep, hipStream_t stream);
 void gpu_tiles(MoE, int count, hipStream_t);
 void gpu_reduce(MoE, int batch, hipStream_t);
 
