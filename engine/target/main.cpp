@@ -162,7 +162,7 @@ void report(const Generation& g, const string& mode) {
     size_t cold = 0, copies = 0, waits = 0, screened = 0, pruned = 0, legs = 0;
     double screen_us = 0;
     double cpu = 0, sync = 0, aio = 0, draft = 0, verify = 0;
-    size_t heads = 0, drafts = 0, rows = 0, bypasses = 0;
+    size_t heads = 0, drafts = 0, rows = 0, bypasses = 0, injected = 0, relaxed = 0;
     for (const auto& r : g.rounds) {
         cold += r.stats.cold_jobs*g.panel_bytes;
         copies += r.stats.bytes;
@@ -178,12 +178,15 @@ void report(const Generation& g, const string& mode) {
         verify += r.verify_us;
         drafts += r.drafted;
         bypasses += r.bypassed;
+        injected += r.injected;
+        relaxed += r.relaxed;
         heads += r.stats.head_bytes;
         rows += r.predictions.size();
         if (mode == "serial") continue;
         cout << R"({"pos":)" << r.position << R"(,"anchor":)" << r.anchor
              << R"(,"width":)" << r.predictions.size() << R"(,"commit":)" << r.committed
              << R"(,"bypassed":)" << r.bypassed
+             << R"(,"injected":)" << r.injected << R"(,"relaxed":)" << r.relaxed
              << R"(,"proposed_rows":)" << r.proposed_rows << R"(,"screen_us":)" << r.screen_us
              << R"(,"pruned_rows":)" << r.pruned_rows
              << R"(,"data_legs":)" << r.stats.data_legs << R"(,"copies":)" << r.stats.copies
@@ -226,6 +229,8 @@ void report(const Generation& g, const string& mode) {
             }
             cout << R"(,"draft":)";
             Measurement::print(vector<int>(std::begin(r.draft.ids),std::end(r.draft.ids)));
+            cout << R"(,"lc_logp":)";
+            Measurement::print(r.logp);
             cout << R"(,"confidence":)";
             Measurement::print(vector<float>(std::begin(r.draft.confidence),std::end(r.draft.confidence)));
         } else if (r.budget > 1) {
@@ -243,6 +248,7 @@ void report(const Generation& g, const string& mode) {
          << R"(,"host_wait_us":)" << sync << R"(,"aio_wait_us":)" << aio
          << R"(,"draft_us":)" << draft << R"(,"draft_calls":)" << drafts
          << R"(,"bypasses":)" << bypasses
+         << R"(,"injected":)" << injected << R"(,"relaxed":)" << relaxed
          << R"(,"verify_us":)" << verify << R"(,"verify_rows":)" << rows
          << R"(,"head_bytes":)" << heads
          << R"(,"cold_bytes":)" << cold << R"(,"copy_bytes":)" << copies
@@ -347,11 +353,12 @@ int main(int argc, char** argv) try {
         else if (policy == "stream") cfg.policy = prefill::Policy::stream;
         else if (policy != "split") throw std::invalid_argument("HY4_COLD: cpu | split | stream");
     }
-    bool online = serving_defaults;
+    bool online = serving_defaults, span = false;
     if (const char* arg = std::getenv("HY4_VEFF")) {
         if (string(arg) == "online") online = true;
         else if (string(arg) == "legacy") online = false;
-        else throw std::invalid_argument("HY4_VEFF: online | legacy");
+        else if (string(arg) == "span") online = span = true;
+        else throw std::invalid_argument("HY4_VEFF: span | online | legacy");
     }
     if (mode == "check-bypass" && !online)
         throw std::invalid_argument("check-bypass requires online width");
@@ -365,6 +372,19 @@ int main(int argc, char** argv) try {
             throw std::invalid_argument("HY4_DRAFT: auto | always | off (worker) | check (serve-text)");
     }
     if (worker && (screening || serial)) online = false;
+    float margin = 0;
+    vector<runtime::Piece> words;
+    if (const char* arg = std::getenv("HY4_ACCEPT_MARGIN")) {
+        size_t end;
+        margin = std::stof(arg,&end);
+        if (arg[end] || !(margin >= 0 && margin <= 1))
+            throw std::invalid_argument("HY4_ACCEPT_MARGIN: 0..1 logit");
+        if (margin > 0) {
+            if (!(mode == "spec" || mode == "check" || (worker && !check_worker && !serial)))
+                throw std::invalid_argument("margin requires spec, check or speculative serve");
+        }
+    }
+    if (margin > 0 || (speculative && span)) words = word_classes(argv[1]);
     const char* size = std::getenv("HY4_LC_BEAM");
     const char* swap = std::getenv("HY4_LC_LEAF_SWAP");
     int beam = size ? number(size) : 1;
@@ -373,11 +393,20 @@ int main(int argc, char** argv) try {
         throw std::invalid_argument("HY4_LC_BEAM=1|2|4; HY4_LC_LEAF_SWAP=1 requires beam 2/4");
     if (compare && (screening || (mode == "check-beam" && (beam != 1 || leaf))))
         throw std::invalid_argument("comparisons require unscreened verification; check-beam starts at B=1");
-    const auto cores = affinity::startup();
     const char* requested = std::getenv("HY4_SAFE_CORES");
-    if ((requested && string(requested) != "9" && string(requested) != "10") ||
-        cores.count != (requested && string(requested) == "9" ? 9u : 10u))
-        throw std::runtime_error("target requires all 9 or 10 safe cores");
+    const unsigned threads = requested ? number(requested) : 10;
+    if (threads != 9 && threads != 10 && threads != 12)
+        throw std::invalid_argument("HY4_SAFE_CORES: 9 | 10 | 12");
+    // The shared loader has only ten reader slots. Keep its affinity policy
+    // separate from the physical decode team, including recovered cores 9/11.
+    if (threads == 12) {
+        if ((affinity::effective() & 0xfff) != 0xfff)
+            throw std::runtime_error("12-core decode requires taskset -c 0-11");
+        if (setenv("HY4_SAFE_CORES","10",1)) throw std::runtime_error("loader affinity");
+    }
+    const auto cores = affinity::startup();
+    if (cores.count != std::min(threads,10u))
+        throw std::runtime_error("incomplete loader CPU mask");
     Catalog catalog(argv[1]);
     Monitor monitor;
     auto start = Clock::now();
@@ -429,10 +458,11 @@ int main(int argc, char** argv) try {
          << R"(,"host_arena":)" << p.host_arena
          << R"(,"async_load":)" << budget.async_load << R"(,"ring_slots":)" << budget.ring_slots
          << R"(,"load_jobs":)" << p.load.jobs << R"(,"load_spans":)" << p.load.spans
-         << R"(,"cores":)" << cores.count << R"(,"lc_beam":)" << beam
+         << R"(,"cores":)" << threads << R"(,"load_cores":)" << cores.count << R"(,"lc_beam":)" << beam
          << R"(,"leaf_swap":)" << leaf << R"(,"capacity":)" << cap << R"(,"chunk":)" << cfg.chunk
          << R"(,"full_prefill":true,"vision":)" << (worker && !text_worker ? "true" : "false")
-         << R"(,"veff":")" << (online ? "online" : "legacy") << '"'
+         << R"(,"veff":")" << (online ? (span ? "span" : "online") : "legacy") << '"'
+         << R"(,"accept_margin":)" << margin
          << R"(,"resident_draft":)" << (budget.omit_draft ? "false" : "true")
          << R"(,"reinvest":)" << budget.reinvest;
     if (worker)
@@ -445,7 +475,23 @@ int main(int argc, char** argv) try {
     if (const char* graphs = std::getenv("HY4_GRAPH")) target.enable_graphs(string(graphs) == "1");
     // The loader is built without OpenMP and inherits this thread's mask.
     // Verify/bind singleton OpenMP workers only after its reader pool exits.
-    affinity::verify_openmp(cores);
+    if (threads == 12) {
+        if (setenv("HY4_SAFE_CORES","12",1)) throw std::runtime_error("decode affinity");
+        omp_set_dynamic(0);
+        omp_set_num_threads(12);
+        int bad = 0;
+        #pragma omp parallel reduction(+:bad)
+        {
+            int cpu = omp_get_thread_num();
+            cpu_set_t mask;
+            CPU_ZERO(&mask);
+            CPU_SET(cpu,&mask);
+            if (omp_get_num_threads() != 12 || sched_setaffinity(0,sizeof(mask),&mask) ||
+                affinity::effective() != affinity::bit(cpu) || !affinity::probe(1).correct())
+                ++bad;
+        }
+        if (bad) throw std::runtime_error("12-core OpenMP pin/probe failed");
+    } else affinity::verify_openmp(cores);
     if (!speculative) ready(budget,p);
     if (speculative) {
         HY4_HIP(hipSetDevice(target.tail()));
@@ -461,15 +507,22 @@ int main(int argc, char** argv) try {
             const bool stats = log && string(log) == "1";
             hy4::server::serve(target,cap,[&](const vector<int>& ids, int n, Options opt) {
                 opt.online_width = online;
+                opt.span = online && span;
+                if (const char* input = std::getenv("HY4_PRE_NORM")) opt.pre_norm = string(input) == "1";
+                opt.margin = margin;
+                opt.words = words.data();
                 opt.bypass = bypass;
                 opt.cascade = screening;
                 opt.leaf_swap = leaf;
                 auto result = generate(target,ids,n,serial ? nullptr : &*draft,opt);
                 if (stats && !result.cancelled) {
-                    size_t calls = 0, skipped = 0, rows = 0;
+                    size_t calls = 0, skipped = 0, rows = 0, injected = 0, relaxed = 0, wide = 0;
                     for (const auto& r : result.rounds) {
                         calls += r.drafted;
                         skipped += r.bypassed;
+                        injected += r.injected;
+                        relaxed += r.relaxed;
+                        wide += r.predictions.size() == max_batch;
                         rows += r.predictions.size();
                     }
                     // Includes pipe ACK time. Never print tokens or send
@@ -478,6 +531,8 @@ int main(int argc, char** argv) try {
                               << R"(,"serial_checked":)" << (check_worker ? result.tokens.size() : 0)
                               << R"(,"rounds":)" << result.rounds.size() << R"(,"verify_rows":)" << rows
                               << R"(,"draft_calls":)" << calls << R"(,"bypasses":)" << skipped
+                              << R"(,"injected":)" << injected << R"(,"relaxed":)" << relaxed
+                              << R"(,"k8":)" << wide << R"(,"prefill_us":)" << result.prefill_us
                               << R"(,"decode_us":)" << result.decode_us << "}\n";
                 }
                 return result;
@@ -492,6 +547,9 @@ int main(int argc, char** argv) try {
         opt.adaptive = mode != "check8";
         opt.online_width = online && opt.adaptive && !screening && mode != "audit";
         opt.bypass = bypass;
+        opt.span = span && opt.online_width;
+        opt.words = words.data();
+        opt.margin = mode == "spec" ? margin : 0;
         opt.audit = mode == "audit";
         if (const char* input = std::getenv("HY4_PRE_NORM")) opt.pre_norm = string(input) == "1";
         if (opt.audit) {
@@ -512,17 +570,22 @@ int main(int argc, char** argv) try {
             if (compare)
                 cout << R"({"trial":true,"lc_beam":)" << beam << R"(,"leaf_swap":)" << opt.leaf_swap
                      << R"(,"bypass":)" << (opt.bypass && opt.online_width)
-                     << R"(,"veff":")" << (opt.online_width ? "online" : "legacy") << "\"}\n";
+                     << R"(,"veff":")" << (opt.span ? "span" : opt.online_width ? "online" : "legacy") << "\"}\n";
             auto result = generate(target,prompt,count,&*draft,opt);
-            report(result,screening ? "cascade" : mode == "check8" ? "full" : "adaptive");
-            if (mode == "spec") return;
+            report(result,opt.margin ? "relaxed" : screening ? "cascade" :
+                          mode == "check8" ? "full" : opt.span ? "span" : "adaptive");
+            if (mode == "spec" || opt.margin) return;
             if (reference.tokens != result.tokens)
                 throw std::runtime_error("speculative greedy mismatch");
             cout << R"({"matched":)" << result.tokens.size() << "}\n";
         };
         trial();
-        if (mode == "check-width") {
+        if (mode == "check" && margin > 0) {
+            opt.margin = margin;
+            trial();
+        } else if (mode == "check-width") {
             opt.online_width = !opt.online_width;
+            opt.span = span && opt.online_width;
             trial();
         } else if (mode == "check-bypass") {
             opt.bypass = !opt.bypass;

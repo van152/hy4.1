@@ -473,6 +473,12 @@ struct DFly::Impl {
             }
             if (mark) mark("LC_out",s);
         }
+        if (beam == 1) {
+            // The QDQ scratch is dead. No extra allocation or host sync.
+            static_assert(mass_tiles*queries <= queries*ff);
+            lc_mass<<<dim3(mass_tiles,queries),256,0,s>>>(logits.ptr,output.ptr,qdq_buf.ptr);
+            lc_prefix<<<queries,mass_tiles,0,s>>>(qdq_buf.ptr,output.ptr);
+        }
         HY4_HIP(hipGetLastError());
     }
 

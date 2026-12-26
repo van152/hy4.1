@@ -26,7 +26,8 @@ struct Round {
     bool leaf_hit = false;
     bool drafted = false, audited = false, bypassed = false;
     int suffix_order = 0, shared = 0, agreement = 0;
-    int proposed_rows = 1, pruned_rows = 0;
+    int proposed_rows = 1, pruned_rows = 0, injected = 0, relaxed = 0;
+    std::array<float,runtime::queries> logp{};
     double screen_us = 0;
     std::vector<int> predictions;
     std::vector<AppendTrace> appends;
@@ -43,6 +44,8 @@ struct Generation {
     bool cancelled = false;
 };
 
+std::vector<runtime::Piece> word_classes(const std::string& model);
+
 using Draft = std::function<runtime::Proposal(int,const runtime::TargetPrefix&,double*)>;
 struct Options {
     bool adaptive = true, pre_norm = false, audit = false, cascade = false, leaf_swap = false;
@@ -50,6 +53,9 @@ struct Options {
     // checkpoint. Return false to drain without publishing this request's tip.
     std::function<bool(const int*,int)> progress;
     bool trace_appends = false;
+    bool span = false;
+    float margin = 0;
+    const runtime::Piece* words = nullptr;
     bool online_width = false;
     bool bypass = false;
 };
@@ -84,7 +90,7 @@ struct OnlinePrior {
         return agrees ? std::max(p,.9) : p;
     }
     void observe(const Round& r) {
-        if (!r.drafted) return;
+        if (!r.drafted || r.injected || r.relaxed) return;
         // The final committed prediction is a valid label even when width
         // was clipped. Never train on predictions after the first mismatch.
         for (int i = 0; i < std::min(r.committed,runtime::queries); ++i) {
@@ -170,7 +176,7 @@ template<class Backend>
 Generation drive(Backend& target, const std::vector<int>& prompt, int count,
                  const Draft& draft, const Options& opt) try {
     if (prompt.empty() || count <= 0 || size_t(target.length()) >= prompt.size() ||
-        (opt.audit && !draft))
+        (opt.audit && !draft) || (opt.margin > 0 && !opt.words))
         throw std::invalid_argument("expected uncached prompt tail and positive count");
     using Clock = std::chrono::steady_clock;
     auto us = [](Clock::time_point start) {
@@ -186,7 +192,24 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
     int append_id = 0;
     auto greedy = [&](const std::vector<int>& ids, StepStats& stats, Round* round = nullptr,
                       bool sibling = false) {
-        auto top = target.greedy(ids,&stats);
+        std::vector<int> top;
+        if (round && !sibling && opt.margin > 0 && round->drafted && ids.size() > 1 &&
+            std::any_of(ids.begin()+1,ids.end(),[&](int id){ return runtime::prose(opt.words[id]); })) {
+            // One target pass. Keep true argmax for traces, separate from
+            // a single optional near-tie on the live path.
+            auto logits = target.append(ids,nullptr,{},&stats);
+            top.assign(stats.top1.begin(),stats.top1.begin()+ids.size());
+            int j = 0;
+            while (j+1 < int(ids.size()) && ids[j+1] == top[j]) ++j;
+            if (j+1 < int(ids.size())) {
+                int id = ids[j+1], best = top[j];
+                const float* row = logits.data()+j*runtime::vocab;
+                if (runtime::prose(opt.words[id]) && opt.words[id] == opt.words[best] &&
+                    row[best]-row[id] <= opt.margin &&
+                    std::count_if(row,row+runtime::vocab,[&](float x){ return x > row[id]; }) <= 1)
+                    round->relaxed = 1;
+            }
+        } else top = target.greedy(ids,&stats);
         if (top.size() != ids.size() || std::any_of(top.begin(),top.end(),
                 [](int id){ return unsigned(id) >= runtime::vocab; }))
             throw std::runtime_error("invalid target predictions");
@@ -254,6 +277,7 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
             proposal = draft(anchor,prefix(target.capture(),!opt.audit && opt.pre_norm),&r.readback_us);
             r.greedy = r.draft = proposal;
             r.beam = std::max(1,proposal.beam);
+            for (int i = 0; i < runtime::queries; ++i) r.logp[i] = proposal.winner[i].logp;
             r.draft_us = us(t);
             return proposal;
         };
@@ -270,6 +294,11 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
                 r.pre_norm = pre.winner[runtime::queries-1];
             }
             r.audited = true;
+        } else if (draft && opt.span && opt.adaptive && !opt.cascade) {
+            plan = runtime::span_plan(history,r.anchor,cost,propose,cap,opt.bypass,opt.words,
+                                      forecast.prior);
+            r.injected = plan.injected;
+            r.bypassed = r.injected && !r.drafted;
         } else if (draft && opt.adaptive && !opt.cascade) {
             r.bypassed = opt.online_width && opt.bypass && cap > 1 && gate.skip(history,r.anchor);
             if (!r.bypassed) {
@@ -290,7 +319,7 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         r.budget = plan.rows;
         if (!r.drafted && plan.rows > 1)
             std::copy(plan.ids+1,plan.ids+plan.rows,r.draft.ids);
-        if (plan.rows > 1 && r.beam > 1) {
+        if (plan.rows > 1 && r.beam > 1 && !r.injected) {
             r.draft = proposal.winner[plan.rows-2];
             if (opt.leaf_swap) r.leaf_slot = plan.swap_leaf(proposal);
             if (r.leaf_slot >= 0) {
@@ -321,6 +350,11 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         // Proposals exclude EOS. The last emitted argmax (correction or
         // bonus) is the next pending anchor, not a cached input this round.
         r.committed = 1+plan.accepted(r.predictions.data());
+        if (r.relaxed) {
+            ++r.committed;
+            while (r.committed < plan.rows && plan.ids[r.committed] == r.predictions[r.committed-1])
+                ++r.committed;
+        }
         if (r.committed < plan.rows) target.rewind(r.position+r.committed);
         // Lazy, ancestor-only verification: never present a sibling to
         // linear SWA, DSA or Engram as a descendant of the rejected branch.
@@ -335,7 +369,8 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         }
         r.verify_us = us(verify);
         history.append(plan.ids,r.committed);
-        output.insert(output.end(),r.predictions.begin(),r.predictions.begin()+r.committed);
+        output.insert(output.end(),plan.ids+1,plan.ids+r.committed);
+        output.push_back(r.predictions[r.committed-1]);
         if (target.length() != int(prompt.size()+output.size()-1) || target.length() != history.size())
             throw std::logic_error("broken speculative prefix");
         r.wall_us = us(begin);
