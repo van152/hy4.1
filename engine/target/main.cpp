@@ -337,7 +337,15 @@ std::vector<uint8_t> phrase_groups(const string& model) {
 
 // Only regular A0 W4 generation opts into approximate routing. Controls,
 // custom maps, check modes and mixedbit retain their original contract.
-DecodePolicy policy_for(const string& profile) {
+DecodePolicy policy_for(const string& profile, bool oak_text = false) {
+    // Tune both prompt and verification routes for the resident text worker.
+    // In particular, too much local bias loses short code identifiers.
+    if (oak_text) {
+        if (profile == "code") return {.32f,.38f,4,.12f,.035f,true};
+        if (profile == "math") return {.32f,.36f,4,.14f,.035f,true,false,10,.018f};
+        if (profile == "zh") return {.27f,.30f,5,.12f,.035f,true,true,10,.012f};
+        if (profile == "en") return {.30f,.32f,4,.13f,.04f,true,true,10,.02f};
+    }
     if (profile == "code") return {.35f,.42f,4,.15f,.045f,true};
     if (profile == "math") return {.28f,.32f,4,.14f,.035f,true,false,10,.018f};
     if (profile == "zh") return {.25f,.30f,5,.12f,.035f,true,true};
@@ -531,6 +539,16 @@ int main(int argc, char** argv) try {
     // smaller ring when charging bulk prefill or the vision server.
     const bool fast_load = !worker || (text_worker && !cfg.chunk && cap <= 4096);
     budget.ring_slots = fast_load && topo == Topology::A0 ? 32 : target_ring(budget);
+    // Leave space for lazy ROCm allocations on oak. Both launchers use
+    // serve-text; the loader still clips these ceilings to live VRAM.
+    const bool oak_text = text_worker && threads == 12 && topo == Topology::A0 && !mixed &&
+                          !budget.expert_profile.empty() && cfg.format == KVFormat::q8_0_v1;
+    const char* graph = std::getenv("HY4_GRAPH");
+    const bool graphs = graph ? string(graph) == "1" : oak_text && stack;
+    if (oak_text && !std::getenv("HY4_BASE_SLOTS")) {
+        if (cap == 4096) budget.base_slots = {1400,4150};
+        if (cap == 32768) budget.base_slots = {1280,4150};
+    }
     Layout layout{cap,cfg.chunk,cfg.format};
     layout.reserve(budget,worker,text_worker);
     Model model(catalog,budget);
@@ -554,7 +572,7 @@ int main(int argc, char** argv) try {
          << R"(,"host_slack":)" << budget.host_limit-p.host_charge
          << R"(,"greedy":")" << (cfg.greedy == GreedyMode::host ? "host" :
                                   cfg.greedy == GreedyMode::device ? "device" : "check")
-         << R"(","overlap":)" << cfg.overlap
+         << R"(","overlap":)" << cfg.overlap << R"(,"graph":)" << graphs
          << R"(,"host_arena":)" << p.host_arena
          << R"(,"async_load":)" << budget.async_load << R"(,"ring_slots":)" << budget.ring_slots
          << R"(,"load_jobs":)" << p.load.jobs << R"(,"load_spans":)" << p.load.spans
@@ -572,7 +590,7 @@ int main(int argc, char** argv) try {
     cout << R"(,"kv":")" << name(cfg.format)
          << R"(","mla_bytes":)" << layout.mla() << R"(,"kv_credit":)" << budget.kv_credit << "}\n";
     Target target(catalog,model,cap,{},{},cfg);
-    if (const char* graphs = std::getenv("HY4_GRAPH")) target.enable_graphs(string(graphs) == "1");
+    target.enable_graphs(graphs);
     // The loader is built without OpenMP and inherits this thread's mask.
     // Verify/bind singleton OpenMP workers only after its reader pool exits.
     if (threads == 12) {
@@ -609,7 +627,7 @@ int main(int argc, char** argv) try {
                 opt.online_width = online;
                 opt.span = online && span;
                 if (const char* input = std::getenv("HY4_PRE_NORM")) opt.pre_norm = string(input) == "1";
-                if (stack) opt.policy = policy_for(p.expert_profile);
+                if (stack) opt.policy = policy_for(p.expert_profile,oak_text);
                 opt.margin = margin;
                 opt.words = words.data();
                 opt.groups = groups.empty() ? nullptr : groups.data();
