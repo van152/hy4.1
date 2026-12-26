@@ -764,12 +764,170 @@ void Pinned::upload(View src, int device, void* dst) const {
 namespace {
 std::mutex tap_mutex;
 std::map<const void*,RouterTap> taps;
+
+// One reader (the Engram producer), one writer (the idle profile command).
+// Neither side ever writes a live panel. Even an abandoned batch or failed
+// rebind leaves both copies of the original model intact.
+struct ViiShadow {
+    static constexpr size_t count = moe_layers*experts;
+    static constexpr size_t sample_bytes = count*sizeof(unsigned);
+    const Placement& live;
+    const std::vector<Panel>& panels;
+    const PartBytes sizes;
+    const Arena& counters;
+    Arena cpu, gpu;
+    std::vector<Panel> saved, incoming;
+    Pinned packet{sample_bytes+2*vii_batch*expert_bytes};
+    hipEvent_t sampled{};
+    hipStream_t dma{};
+    std::vector<int> order;
+    std::vector<Exchange> pairs;
+    std::array<bool,count> used{};
+    size_t retired = 0;
+    bool sampling = false;
+
+    ViiShadow(const Placement& p, const std::vector<Panel>& src, PartBytes bytes,
+              const Arena& stats, size_t n, const Budget& b)
+        : live(p), panels(src), sizes(bytes), counters(stats), saved(n), incoming(n) {
+        DeviceGuard guard;
+        cpu.size = gpu.size = n*expert_bytes;
+        gpu.device = 1;
+        cpu.allocate();
+        gpu.allocate();
+        size_t offset = 0;
+        for (size_t i = 0; i < n; ++i)
+            for (size_t j = 0; j < sizes.size(); ++j) {
+                saved[i][j] = cpu.ptr+offset;
+                incoming[i][j] = gpu.ptr+offset;
+                offset += sizes[j];
+            }
+        if (offset != cpu.size) throw std::logic_error("VII shadow geometry");
+        auto seed = profile_order(b.profile_file,b.expert_profile);
+        for (int i; seed >> i;) order.push_back(i);
+        pairs.reserve(n);
+        HY4_HIP(hipSetDevice(0));
+        HY4_HIP(hipEventCreateWithFlags(&sampled,hipEventDisableTiming));
+        try {
+            HY4_HIP(hipSetDevice(1));
+            HY4_HIP(hipStreamCreateWithFlags(&dma,hipStreamNonBlocking));
+        } catch (...) {
+            (void)hipSetDevice(0);
+            (void)hipEventDestroy(sampled);
+            throw;
+        }
+    }
+
+    ~ViiShadow() {
+        (void)hipSetDevice(1);
+        (void)hipStreamSynchronize(dma);
+        (void)hipStreamDestroy(dma);
+        (void)hipSetDevice(0);
+        (void)hipEventSynchronize(sampled);
+        (void)hipEventDestroy(sampled);
+    }
+
+    // Price the exchange in W4 panel reads: two host gathers (read +
+    // write), both DMA legs and one panel of headroom. Count distinct
+    // appends, not multiple routed rows sharing a single cold job.
+    static bool profitable(unsigned hot, unsigned cold) {
+        constexpr int cost = 2*2+2+1;
+        return !hot && __builtin_popcount(cold) > cost;
+    }
+
+    std::byte* download(size_t j) { return packet.data()+sample_bytes+j*expert_bytes; }
+    std::byte* upload(size_t j) { return download(vii_batch+j); }
+
+    bool retire() {
+        if (retired == pairs.size()) return true;
+        auto rc = hipStreamQuery(dma);
+        if (rc == hipErrorNotReady) return false;
+        HY4_HIP(rc);
+        for (size_t i = retired; i < pairs.size(); ++i) {
+            auto ptr = download(i-retired);
+            for (size_t j = 0; j < sizes.size(); ++j) {
+                std::memcpy(saved[i][j],ptr,sizes[j]);
+                ptr += sizes[j];
+            }
+        }
+        retired = pairs.size();
+        return true;
+    }
+
+    void pump() {
+        DeviceGuard guard;
+        HY4_HIP(hipSetDevice(0));
+        if (sampling) {
+            auto rc = hipEventQuery(sampled);
+            if (rc == hipErrorNotReady) return;
+            HY4_HIP(rc);
+            sampling = false;
+        }
+        HY4_HIP(hipSetDevice(1));
+        if (!retire() || pairs.size() == saved.size()) return;
+        auto hits = reinterpret_cast<const unsigned*>(packet.data());
+        std::vector<int> cold, idle;
+        for (int i : order) {
+            if (used[i]) continue;
+            int d = live.owner[i/experts][i%experts];
+            if (d == host && profitable(0,hits[i])) cold.push_back(i);
+            if (d == 1 && !hits[i]) idle.push_back(i);
+        }
+        size_t n = std::min({vii_batch,saved.size()-retired,cold.size(),idle.size()});
+        std::partial_sort(cold.begin(),cold.begin()+n,cold.end(),[&](int a,int b) {
+            return __builtin_popcount(hits[a]) > __builtin_popcount(hits[b]);
+        });
+        for (size_t k = 0; k < n; ++k) {
+            int a = idle[idle.size()-k-1], b = cold[k];
+            used[a] = used[b] = true;
+            auto dst = download(k), src = upload(k);
+            for (size_t j = 0; j < sizes.size(); ++j) {
+                HY4_HIP(hipMemcpyAsync(dst,panels[a][j],sizes[j],hipMemcpyDeviceToHost,dma));
+                dst += sizes[j];
+            }
+            for (size_t j = 0; j < sizes.size(); ++j) {
+                std::memcpy(src,panels[b][j],sizes[j]);
+                HY4_HIP(hipMemcpyAsync(incoming[retired+k][j],src,sizes[j],hipMemcpyHostToDevice,dma));
+                src += sizes[j];
+            }
+            pairs.push_back({a,b,1});
+        }
+    }
+
+    std::function<void()> prepare(hipStream_t stream) {
+        if (retired == saved.size()) return {};
+        if (!sampling) {
+            HY4_HIP(hipMemcpyAsync(packet.data(),counters.ptr,sample_bytes,hipMemcpyDeviceToHost,stream));
+            HY4_HIP(hipEventRecord(sampled,stream));
+            sampling = true;
+        }
+        return [this] { pump(); };
+    }
+
+    void reset() {
+        pairs.clear();
+        retired = 0;
+        used.fill(false);
+        sampling = false;
+    }
+};
+std::map<const Placement*,ViiShadow*> shadows;
+
 } // namespace
+
+std::function<void()> prepare_vii(const Placement& p, hipStream_t stream) {
+    std::lock_guard<std::mutex> lock(tap_mutex);
+    auto it = shadows.find(&p);
+    if (it == shadows.end()) return {};
+    return it->second->prepare(stream);
+}
 
 RouterTap router_tap(const void* weight) {
     std::lock_guard<std::mutex> lock(tap_mutex);
     auto it = taps.find(weight);
-    return it == taps.end() ? RouterTap{} : it->second;
+    if (it == taps.end()) return {};
+    auto tap = it->second;
+    if (tap.frame) it->second.frame = (tap.frame << 1) | (tap.frame >> 31);
+    return tap;
 }
 
 struct Model::Impl {
@@ -786,26 +944,126 @@ struct Model::Impl {
     void* registered = nullptr;
     const std::byte* mapped_embedding = nullptr;
 
-    std::unique_ptr<Arena> counters;
-    std::array<const void*,moe_layers> gate{};
+    std::unique_ptr<Arena> counters, owners;
+    std::unique_ptr<ViiShadow> shadow;
+    struct SketchStorage { Arena bank, indices, workspace; };
+    std::unique_ptr<SketchStorage> sketches;
+    std::array<const void*,moe_layers> gate{}, down{}, up{};
     size_t promotions = 0;
+
+    // Rank groups by a scale-only estimate of gate x up x down energy.
+    // Read the large packed arrays only for the winning 128 channels.
+    void pack_sketch(const Panel& src, Sketch& dst) const {
+        if (part_bytes != PartBytes{1536*768,1536*24,3072*768,3072*24})
+            throw std::logic_error("unexpected W4 sketch geometry");
+        auto down = reinterpret_cast<const uint16_t*>(src[1]);
+        auto gu = reinterpret_cast<const uint16_t*>(src[3]);
+        auto energy = [](uint16_t s) {
+            unsigned bits = unsigned(s)<<16;
+            float x;
+            std::memcpy(&x,&bits,sizeof(x));
+            return x*x;
+        };
+        float score[12]{}, scale[12]{};
+        for (int row = 0; row < 1536; ++row) {
+            float gate = 0, up = 0;
+            for (int j = 0; j < 12; ++j) {
+                gate += energy(gu[row*12+j]);
+                up += energy(gu[(row+1536)*12+j]);
+                scale[j] += energy(down[row*12+j]);
+            }
+            score[row/128] += gate*up;
+        }
+        for (int j = 0; j < 12; ++j) score[j] *= scale[j];
+        int group = std::max_element(score,score+12)-score;
+        for (int i : {0,1}) {
+            int row = group*128+i*1536;
+            std::memcpy(dst.gu[i*128],src[2]+row*768,sizeof(dst.gu)/2);
+            std::memcpy(dst.gu_scale[i*128],gu+row*12,sizeof(dst.gu_scale)/2);
+        }
+        for (int row = 0; row < 1536; ++row) {
+            std::memcpy(dst.down[row],src[0]+row*768+group*64,64);
+            dst.down_scale[row] = down[row*12+group];
+        }
+    }
+
+    void cache_sketches(size_t n) {
+        sketches = std::make_unique<SketchStorage>();
+        auto& [bank,indices,workspace] = *sketches;
+        auto order = profile_order(profile_budget.profile_file,layout.expert_profile);
+        std::vector<int> index(moe_layers*experts,-1);
+        auto allocate = [](Arena& a,size_t size) {
+            a.device = 0;
+            a.size = size;
+            a.allocate();
+        };
+        allocate(bank,n*sizeof(Sketch));
+        allocate(indices,index.size()*sizeof(int));
+        allocate(workspace,sizeof(SketchWork));
+        HY4_HIP(hipMemset(workspace.ptr,0,workspace.size));
+        auto sketch = std::make_unique<Sketch>();
+        size_t used = 0;
+        for (int i; used < n && order >> i;) {
+            if (layout.owner[i/experts][i%experts] != host) continue;
+            pack_sketch(panels[i],*sketch);
+            HY4_HIP(hipMemcpy(bank.ptr+used*sizeof(Sketch),sketch.get(),sizeof(Sketch),
+                              hipMemcpyHostToDevice));
+            index[i] = int(used++);
+        }
+        HY4_HIP(hipMemcpy(indices.ptr,index.data(),indices.size,hipMemcpyHostToDevice));
+        std::fprintf(stderr,"hy4 static W4 sketches=%zu bytes=%zu\n",used,bank.size);
+        resident_bias = true;
+    }
+
+    void seed_owners() {
+        // Tiny explicit deployment caps may leave fewer than 16 resident
+        // candidates. Do not zero the entire denominator in those layers.
+        auto seed = layout.owner;
+        for (auto& row : seed)
+            if (std::count(row.begin(),row.end(),host) > experts-16) row.fill(0);
+        HY4_HIP(hipSetDevice(0));
+        HY4_HIP(hipMemcpy(owners->ptr,seed.data(),owners->size,hipMemcpyHostToDevice));
+    }
 
     void start_tracking() {
         auto arg = std::getenv("HY4_PROMOTE_VII");
-        if (!arg) return;
         char* end = nullptr;
-        promotions = std::strtoul(arg,&end,10);
-        if (end == arg || *end || promotions > 1024)
-            throw std::invalid_argument("HY4_PROMOTE_VII: expected 0..1024");
-        if (!promotions) return;
+        if (arg) {
+            promotions = std::strtoul(arg,&end,10);
+            if (end == arg || *end || promotions > 1024)
+                throw std::invalid_argument("HY4_PROMOTE_VII: expected 0..1024");
+        }
+        int keep = 16;
+        if (auto rank = std::getenv("HY4_COLD_RANK")) {
+            auto value = std::strtoul(rank,&end,10);
+            if (end == rank || *end || value > 16)
+                throw std::invalid_argument("HY4_COLD_RANK: expected 0..16");
+            keep = int(value);
+        }
+        auto cache = sketch_slots();
+        if (!promotions && keep == 16 && !cache) return;
         if (layout.topology != Topology::A0 || layout.expert_profile.empty() ||
             layout.cold_format != ColdFormat::w4)
             throw std::invalid_argument("VII promotion requires an A0 W4 profile");
-        counters = std::make_unique<Arena>();
-        counters->device = 0;
-        counters->size = moe_layers*experts*sizeof(unsigned);
-        counters->allocate();
-        HY4_HIP(hipMemset(counters->ptr,0,counters->size));
+        if (promotions) {
+            counters = std::make_unique<Arena>();
+            counters->device = 0;
+            counters->size = moe_layers*experts*sizeof(unsigned);
+            counters->allocate();
+            HY4_HIP(hipMemset(counters->ptr,0,counters->size));
+        }
+        if (cache) cache_sketches(cache);
+        if (keep < 16 || cache) {
+            owners = std::make_unique<Arena>();
+            owners->device = 0;
+            owners->size = sizeof(layout.owner);
+            owners->allocate();
+            seed_owners();
+            std::fprintf(stderr,"hy4 approximate cold rank=%d\n",keep);
+        }
+        if (auto n = vii_shadows()) {
+            shadow = std::make_unique<ViiShadow>(layout,panels,part_bytes,*counters,n,profile_budget);
+        }
         auto local = [&](const std::string& name) {
             const auto& slices = entries.at(name).slices;
             if (slices.size() != 1 || slices[0].arena->device != 0)
@@ -813,11 +1071,25 @@ struct Model::Impl {
             return slices[0].arena->ptr+slices[0].start;
         };
         std::lock_guard<std::mutex> lock(tap_mutex);
+        if (shadow) shadows.emplace(&layout,shadow.get());
         for (int i = 0; i < moe_layers; ++i) {
             auto prefix = "model.layers."+std::to_string(i+1)+".mlp.gate.";
             gate[i] = local(prefix+"weight");
             taps[gate[i]] = {reinterpret_cast<const float*>(local(prefix+"e_score_correction_bias")),
-                             reinterpret_cast<unsigned*>(counters->ptr)+i*experts};
+                             counters ? reinterpret_cast<unsigned*>(counters->ptr)+i*experts : nullptr,
+                             owners ? reinterpret_cast<int8_t*>(owners->ptr)+i*experts : nullptr,
+                             keep,shadow ? 1u : 0u};
+            if (cache) {
+                auto& [bank,indices,workspace] = *sketches;
+                auto& tap = taps[gate[i]];
+                tap.index = reinterpret_cast<const int*>(indices.ptr)+i*experts;
+                tap.bank = reinterpret_cast<const Sketch*>(bank.ptr);
+                tap.work = reinterpret_cast<SketchWork*>(workspace.ptr);
+                auto layer = "model.layers."+std::to_string(i+1)+".mlp.routed_expert_";
+                down[i] = local(layer+"down_proj.weight");
+                up[i] = local(layer+"up_proj.weight");
+                taps[down[i]] = taps[up[i]] = tap;
+            }
         }
     }
 
@@ -872,6 +1144,62 @@ struct Model::Impl {
         }
         resident_bias = true;
         std::fprintf(stderr,"hy4 approximate hot margin=%g,%g\n",local,peer);
+    }
+
+    MorphResult publish(const std::function<void()>& rebind) {
+        auto& work = *shadow;
+        MorphResult result{layout.profile_epoch+1,{}};
+        HY4_HIP(hipSetDevice(1));
+        if (!work.retire()) {
+            // Keep the whole disjoint batch private until the next window.
+            layout.profile_epoch = result.epoch;
+            return result;
+        }
+        HY4_HIP(hipSetDevice(0));
+        std::vector<unsigned> hits(moe_layers*experts);
+        HY4_HIP(hipMemcpy(hits.data(),counters->ptr,counters->size,hipMemcpyDeviceToHost));
+        HY4_HIP(hipMemset(counters->ptr,0,counters->size));
+        size_t jobs = 0;
+        for (auto& x : work.pairs) {
+            if (!work.profitable(hits[x.hot],hits[x.cold])) x.device = host;
+            else {
+                ++result.swaps[1];
+                jobs += __builtin_popcount(hits[x.cold]);
+            }
+        }
+        // Swap the two idle buffers into service. The old physical panels
+        // become private scratch for the next epoch, not another copy pass.
+        auto flip = [&] {
+            for (size_t i = 0; i < work.pairs.size(); ++i) {
+                auto x = work.pairs[i];
+                if (x.device == host) continue;
+                std::swap(panels[x.hot],work.saved[i]);
+                std::swap(panels[x.cold],work.incoming[i]);
+                std::swap(layout.owner[x.hot/experts][x.hot%experts],
+                          layout.owner[x.cold/experts][x.cold%experts]);
+            }
+        };
+        if (result.swaps[1]) {
+            flip();
+            try { rebind(); }
+            catch (...) {
+                flip();
+                work.reset();
+                try { rebind(); }
+                catch (...) { throw ProfileFatal(); }
+                throw;
+            }
+            // After publication saved holds the old GPU slot and incoming
+            // the old CPU slot. Restore DMA direction *after* rollback is
+            // no longer possible; rejected pairs never changed direction.
+            for (size_t i = 0; i < work.pairs.size(); ++i)
+                if (work.pairs[i].device == 1) std::swap(work.saved[i],work.incoming[i]);
+        }
+        std::fprintf(stderr,"hy4 VII staged=%zu published=%zu prior_jobs=%zu\n",
+                     work.pairs.size(),result.swaps[1],jobs);
+        work.reset();
+        layout.profile_epoch = result.epoch;
+        return result;
     }
 
     void index_panels(const Budget& budget) {
@@ -944,23 +1272,39 @@ struct Model::Impl {
         Pipeline(work,budget,layout,cores).run();
         if (reclaim(budget)) map_embedding();
         prefer_resident();
-        start_tracking();
         if (!mixed && !layout.expert_profile.empty()) index_panels(budget);
+        start_tracking();
         check_ram(runtime,budget.host_reserve);
         for (int d : {0,1}) {
             auto g = gpu_info(d);
-            if (std::min(g.total-g.used,g.hip_free) < budget.gpu_reserve[d])
-                throw std::runtime_error("physical VRAM reserve exhausted on " + g.name);
+            auto free = std::min(g.total-g.used,g.hip_free);
+            if (free < budget.gpu_reserve[d])
+                throw std::runtime_error("physical VRAM reserve exhausted on " + g.name +
+                    ": free " + std::to_string(free/MiB) + " MiB, need " +
+                    std::to_string(budget.gpu_reserve[d]/MiB) + " MiB");
         }
     }
 
     ~Impl() {
         int previous;
         const bool saved = hipGetDevice(&previous) == hipSuccess;
-        if (counters) {
+        if (counters || owners) {
             std::lock_guard<std::mutex> lock(tap_mutex);
-            for (auto ptr : gate) if (ptr) taps.erase(ptr);
+            shadows.erase(&layout);
+            for (auto list : {&gate,&down,&up})
+                for (auto ptr : *list) if (ptr) taps.erase(ptr);
         }
+        if (sketches && sketches->workspace.ptr) {
+            auto& workspace = sketches->workspace;
+            unsigned used = 0;
+            (void)hipSetDevice(0);
+            if (hipMemcpy(&used,workspace.ptr+offsetof(SketchWork,uses),sizeof(used),
+                          hipMemcpyDeviceToHost) == hipSuccess)
+                std::fprintf(stderr,"hy4 sketch routes=%u\n",used);
+        }
+        sketches.reset();
+        shadow.reset();
+        owners.reset();
         counters.reset();
         if (registered) {
             (void)hipSetDevice(0);
@@ -1009,7 +1353,7 @@ MorphResult Model::morph(const std::string& name, const std::function<void()>& r
     if (refresh && !m.promotions) return {live.profile_epoch,{}};
     // Routing caches the bias once at construction, not at rebind.
     if (m.resident_bias && !refresh)
-        throw std::invalid_argument("HY4_HOT_MARGIN cannot change the seed profile");
+        throw std::invalid_argument("HY4_HOT_MARGIN or HY4_SKETCH fixes the seed profile");
     auto b = m.profile_budget;
     b.expert_profile = name;
     // No reallocation and no second spend of the Q8 credit. Re-plan with
@@ -1019,12 +1363,24 @@ MorphResult Model::morph(const std::string& name, const std::function<void()>& r
     check_ram(morph_workspace,b.host_reserve);
     if (live.host_charge > ram_limit(b)) throw std::runtime_error("profile RAM cap");
     std::vector<Exchange> pairs;
+    std::vector<int> next_order;
     if (!refresh) {
+        if (m.shadow) {
+            auto seed = profile_order(b.profile_file,name);
+            for (int i; seed >> i;) next_order.push_back(i);
+        }
         Placement desired;
         plan_profile(desired,b,{live.gpu_slots[0]*expert_bytes,live.gpu_slots[1]*expert_bytes});
         pairs = profile_delta(live,desired);
     }
     DeviceGuard guard;
+    if (refresh && m.shadow) {
+        try { return m.publish(rebind); }
+        catch (const ProfileFatal&) {
+            m.poisoned = true;
+            throw;
+        }
+    }
     auto drain = [] {
         for (int d : {0,1}) {
             HY4_HIP(hipSetDevice(d));
@@ -1036,6 +1392,7 @@ MorphResult Model::morph(const std::string& name, const std::function<void()>& r
         m.poisoned = true;
         throw ProfileFatal();
     }
+    if (m.shadow) m.shadow->reset();
     // A same-name refresh is an explicit idle boundary. Never read or
     // reset counters while a scoring kernel may still be updating them.
     if (m.promotions) {
@@ -1070,8 +1427,14 @@ MorphResult Model::morph(const std::string& name, const std::function<void()>& r
         HY4_HIP(status);
     };
     try {
-        return exchange_profile(live,m.panels,m.part_bytes,pairs,name,stage.data(),stage.size(),
-                                transfer,[&] { rebind(); drain(); });
+        auto result = exchange_profile(live,m.panels,m.part_bytes,pairs,name,stage.data(),stage.size(),
+                                       transfer,[&] {
+            if (!refresh && m.owners) m.seed_owners();
+            rebind();
+            drain();
+        });
+        if (!refresh && m.shadow) m.shadow->order.swap(next_order);
+        return result;
     } catch (const ProfileFatal&) {
         m.poisoned = true;
         throw;

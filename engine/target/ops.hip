@@ -75,18 +75,101 @@ __global__ void screen_rows(const float* logits, Tokens ids, unsigned* rejected)
     if (mask) atomicOr(rejected,mask);
 }
 
-// Advisory counts only: selection and combination still run through
-// the normal router. This stream writes no host memory during decode.
-__global__ void count_routes(const float* logits, RouterTap tap) {
-    __shared__ float scores[experts];
+// Keep the strongest routes irrespective of location. Fill the long tail
+// from the seed profile, without changing the gains of surviving logits.
+__global__ void route_budget(float* logits, RouterTap tap) {
+    __shared__ float scores[experts], prob[routes];
+    __shared__ unsigned pick;
     int e = threadIdx.x;
-    float s = sigmoid(logits[blockIdx.x*experts+e])+tap.bias[e];
+    if (tap.bank && !e) pick = routes*experts;
+    auto& x = logits[blockIdx.x*experts+e];
+    float s = sigmoid(x)+tap.bias[e];
     scores[e] = s;
     __syncthreads();
+    bool cold = tap.owner && tap.owner[e] == host;
+    int limit = cold && !tap.bank ? tap.keep : routes;
+    if (!cold && !tap.hits && !tap.bank) return;
     int rank = 0;
-    for (int i = 0; i < experts && rank < routes; ++i)
+    for (int i = 0; i < experts && rank < limit; ++i)
         rank += scores[i] > s || (scores[i] == s && i < e);
-    if (rank < routes) atomicAdd(tap.hits+e,1u);
+    bool drop = cold && rank >= tap.keep;
+    if (tap.bank) {
+        if (rank < routes) {
+            prob[rank] = sigmoid(x);
+            if (cold && rank >= 2 && tap.index[e] >= 0)
+                atomicMin(&pick,unsigned(rank*experts+e));
+        }
+        __syncthreads();
+        if (!e) {
+            auto& route = tap.work->routes[blockIdx.x];
+            route = {-1,0.f};
+            if (pick < routes*experts) {
+                float total = 0;
+                for (float p : prob) total += p;
+                route = {tap.index[pick%experts],prob[pick/experts]*3.998f/(total+1.e-20f)};
+                atomicAdd(&tap.work->uses,1u);
+            }
+        }
+        drop |= pick < routes*experts && pick%experts == unsigned(e);
+    }
+    if (drop && isfinite(x)) x = -FLT_MAX;
+    if (!tap.hits) return;
+    if (tap.owner) {
+        // Include promoted replacements in the eviction cost as well.
+        __syncthreads();
+        scores[e] = sigmoid(x)+tap.bias[e];
+        __syncthreads();
+        s = scores[e];
+        rank = 0;
+        for (int i = 0; i < experts && rank < routes; ++i)
+            rank += scores[i] > s || (scores[i] == s && i < e);
+        limit = routes;
+    }
+    if (rank < limit) {
+        // A multi-row cold job reads its panel only once. Distinct
+        // append bits give a lower bound even after the mask wraps.
+        if (tap.frame) atomicOr(tap.hits+e,tap.frame);
+        else atomicAdd(tap.hits+e,1u);
+    }
+}
+
+// A small residual from the cached W4 channels, computed on GPU0 while
+// dispatch is in flight. No read or conversion of a host panel on a hit.
+__device__ inline float dot8(uint32_t word, const float* x) {
+    float acc = 0;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i)
+        acc = fmaf(float(int((word>>(4*i))&15)-8),x[i],acc);
+    return acc;
+}
+
+__global__ void sketch_gate(RouterTap tap, const float* x) {
+    int b = blockIdx.y, slot = tap.work->routes[b].index;
+    if (slot < 0) return;
+    const auto& panel = tap.bank[slot];
+    int row = blockIdx.x*8+threadIdx.x/16, lane = threadIdx.x%16;
+    float gate = 0, up = 0;
+    for (int g = 0; g < 12; ++g) {
+        int i = g*16+lane;
+        auto v = x+b*dim+i*8;
+        gate = fmaf(dot8(panel.gu[row][i],v),bf(panel.gu_scale[row][g]),gate);
+        up = fmaf(dot8(panel.gu[row+128][i],v),bf(panel.gu_scale[row+128][g]),up);
+    }
+    gate = fminf(10.f,sum<16>(gate));
+    up = fminf(10.f,fmaxf(-10.f,sum<16>(up)));
+    if (!lane) tap.work->mid[b][row] = gate*sigmoid(gate)*up;
+}
+
+__global__ void sketch_merge(RouterTap tap, const float* x) {
+    int b = blockIdx.y, row = blockIdx.x*8+threadIdx.x/16, lane = threadIdx.x%16;
+    auto route = tap.work->routes[b];
+    float delta = 0;
+    if (route.index >= 0) {
+        const auto& panel = tap.bank[route.index];
+        float y = dot8(panel.down[row][lane],tap.work->mid[b]+lane*8);
+        delta = sum<16>(y)*bf(panel.down_scale[row])*route.gain;
+    }
+    if (!lane) tap.work->merged[b][row] = x[b*dim+row]+delta;
 }
 
 // Each subwave loads a full 128-channel stripe. Reuse it across verify slots.
@@ -226,6 +309,15 @@ void swa_rope(float* q, const float* kv, float* cache, const float* angles,
 }
 void bf_linear(BF w, const float* x, float* y, int rows, int cols, int k, Stream s, BF bias) {
     if (rows%8 || cols%128) throw std::invalid_argument("BF16 projection shape");
+    // Gate, routed down and routed up are identified by exact allocation.
+    // Bulk tiles wider than the decode scratch take the normal W4 path.
+    if (k <= max_batch && rows == width && cols == dim) {
+        auto tap = router_tap(w);
+        if (tap.bank) {
+            sketch_merge<<<dim3(dim/8,k),128,0,s>>>(tap,x);
+            x = &tap.work->merged[0][0];
+        }
+    }
     // Decode verification is never wider than eight. Specialize the
     // live width so short proposals do not reserve eight accumulators
     // and test the tail inside every 128-channel stripe.
@@ -242,7 +334,11 @@ void bf_linear(BF w, const float* x, float* y, int rows, int cols, int k, Stream
     }
     if (rows == experts && cols == width) {
         auto tap = router_tap(w);
-        if (tap.hits) count_routes<<<k,experts,0,s>>>(y,tap);
+        if (k > max_batch) tap.bank = nullptr;
+        if (tap.hits || tap.owner) route_budget<<<k,experts,0,s>>>(y,tap);
+    } else if (k <= max_batch && rows == dim && cols == width) {
+        auto tap = router_tap(w);
+        if (tap.bank) sketch_gate<<<dim3(16,k),128,0,s>>>(tap,y);
     }
 }
 void rms(float* data, BF w, int cols, int stride, int k, Stream s, float eps, const float* residual) {

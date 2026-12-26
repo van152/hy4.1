@@ -1,18 +1,30 @@
 #include "runtime.hpp"
+#include "../core/expert_morph.hpp"
 #include <cmath>
 #include <cfloat>
 #include <numeric>
+#include <sched.h>
 
 namespace hy4::target {
 namespace {
 // Keep decode on one compute stream per GPU. Engram needs only a host
 // producer and a distinct pinned slice per site, not extra HIP queues.
+bool site_pipeline() {
+    static const bool enabled = [] {
+        auto arg = std::getenv("HY4_SITE_ENGRAM");
+        if (arg && std::strcmp(arg,"0") && std::strcmp(arg,"1"))
+            throw std::invalid_argument("HY4_SITE_ENGRAM: 0 | 1");
+        return arg && *arg == '1';
+    }();
+    return enabled;
+}
+
 bool pipeline(const Run& r) {
     static const bool enabled = [] {
         auto arg = std::getenv("HY4_ASYNC_ENGRAM");
         if (arg && std::strcmp(arg,"0") && std::strcmp(arg,"1"))
             throw std::invalid_argument("HY4_ASYNC_ENGRAM: 0 | 1");
-        return arg && *arg == '1';
+        return (arg && *arg == '1') || site_pipeline() || vii_shadows() != 0;
     }();
     return r.overlap || (enabled && !r.profile);
 }
@@ -86,8 +98,8 @@ void Memory::prefetch(const Run& r, const vector<int>& history, Memory* tail) {
     if (r.image_start < r.pos+r.k && r.image_end > r.pos) return;
     auto h = runtime::before(history.data(),r.pos);
     if (pipeline(r)) {
-        // Keep L19's single submit and a single collector. Publish each
-        // prepared site independently; never wait for layer 31 at layer 1.
+        // Publish each prepared site independently. On a busy RAID,
+        // even submitting the last three sites can delay layer one.
         if (capacity != max_batch || r.k < 1 || r.k > capacity || (tail && tail->io != io))
             throw std::logic_error("invalid decode Engram owner");
         std::array<std::promise<void>,runtime::engram_layers.size()> done;
@@ -101,19 +113,42 @@ void Memory::prefetch(const Run& r, const vector<int>& history, Memory* tail) {
         // before the producer drains. Never borrow the caller's vector.
         std::array<int,max_batch> ids{};
         std::copy_n(history.data()+r.pos,r.k,ids.data());
-        producer = std::async(std::launch::async,[this,h,ids,k=r.k,owners,done=std::move(done)]() mutable {
+        auto swap = prepare_vii(w.m.placement(),r.s);
+        bool sites_first = site_pipeline();
+        producer = std::async(std::launch::async,[this,h,ids,k=r.k,owners,done=std::move(done),
+                                                  sites_first,swap=std::move(swap)]() mutable {
+            // std::async inherits the singleton decode leader's affinity.
+            // Let the producer submit while the leader launches layer zero.
+            if (auto cores = std::getenv("HY4_SAFE_CORES");
+                (sites_first || swap) && cores && !std::strcmp(cores,"12")) {
+                cpu_set_t mask;
+                CPU_ZERO(&mask);
+                for (int cpu = 1; cpu < 12; ++cpu) CPU_SET(cpu,&mask);
+                (void)sched_setaffinity(0,sizeof(mask),&mask);
+            }
             size_t i = 0;
             try {
-                io->prefetch(h,ids.data(),k);
+                // The hash only needs two predecessors. A private tile
+                // survives rewind/cancel; prepare() uses no device stream.
+                vector<int> tile;
+                Run site{2,k,nullptr,nullptr,{}};
+                site.overlap = true;
+                if (sites_first) {
+                    tile = {h.prev2,h.prev};
+                    tile.insert(tile.end(),ids.begin(),ids.begin()+k);
+                } else io->prefetch(h,ids.data(),k);
                 for (; i < owners.size(); ++i) {
                     int layer = runtime::engram_layers[i];
                     auto& owner = *owners[i];
-                    owner.features_for(io->rows(layer),owner.staging(true,layer));
+                    if (sites_first) owner.prepare(site,layer,tile);
+                    else owner.features_for(io->rows(layer),owner.staging(true,layer));
                     done[i].set_value();
                 }
             } catch (...) {
                 for (; i < done.size(); ++i) done[i].set_exception(std::current_exception());
+                return;
             }
+            if (swap) swap();
         });
         return;
     }
