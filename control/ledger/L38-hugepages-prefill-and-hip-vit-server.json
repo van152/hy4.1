@@ -2,7 +2,7 @@
   "lane": "L38-hugepages-prefill-and-hip-vit-server",
   "branch": "exp/L38-hugepages-prefill-and-hip-vit-server",
   "base": "56e285ad5f5e734320af88f72f5866e2728868dc",
-  "code_commit": "aac3173c5e133f5d2c6d3d086c152baf447b7521",
+  "code_commit": "57e76d6454800cf830349087d95314a7f339df28",
   "status": "PARTIAL: live HIP loopback passed on both APIs. Real W4 THP samples failed replay parity; no verified peak RSS for these runs. Incomplete 32K; no TTFT or recall claim.",
   "host": {
     "name": "oak-direct",
@@ -101,7 +101,8 @@
       "policies": ["split", "cpu"],
       "kv": "q8_0",
       "cold_format": "w4",
-      "per_layer_expert_limits": [32,96]
+      "per_layer_expert_limits": [32,96],
+      "format_evidence": "Captured [0,24) and pilot runs used split (mixedbit forbidden), 3649536 bytes per cold panel. Final CLI also checks explicit cold_format from native placement."
     },
     "fixture": {
       "source": "engine/prefill/bench.py make_prompt, model tokenizer, seed 917, depth 0.2; exactly one ' blue' (9629) outside final SWA window.",
@@ -150,12 +151,12 @@
       "conclusion": "cmp of pilot and candidate matched. Candidate slower with higher I/O wait. No causal speed claim. HY4_PREFILL_OVERLAP=1 opt-in only, default original order. Candidate measured before final opt-in switch."
     },
     "interruptions": ["16K/256 split [0,4) and [0,3) timed out (124), no accepted interval.", "4K/512 split baseline [0,8) timed out (124). No final 4K CLI or grid output recovered.", "Lost SSH session during [24,26) after one exit 75. No final logits, no greedy prediction. Required 32K totals: 368640 ranked and 967680 evicted."],
-    "replay": "HY4_KV=q8_0 HY4_CHUNK=512 HY4_COLD=split python engine/prefill/bench.py needle --length 32768 --segment 2 --control-word green. Select segment width for 60s leases; do not count timeouts or project partial layers."
+    "replay": "HY4_KV=q8_0 HY4_CHUNK=512 HY4_COLD_FORMAT=w4 HY4_COLD=split python engine/prefill/bench.py needle --length 32768 --segment 2 --control-word green. Select segment width for 60s leases; do not count timeouts or project partial layers. Final run.sh enforces control/oak_scope.sh scope_ok and therefore needs cpuset delegation not present during the earlier independent harness runs."
   },
   "vision": {
     "status": "PASS for the two measured inline samples, not a latency guarantee for other sizes or full HTTP generation.",
-    "source": "engine/vision/build/chat.log; python -m engine.server + native target_arena_only on 127.0.0.1:19338; ready health OK, SIGINT exit 0, listener closed. Not the bin launcher or external services.",
-    "backend": "HY4_VIT_BACKEND=auto, HipTower(device=0,precision=fp16x2), L35-identical libhy4_vit.so; native 768 MiB ViT reserve. HY4_SERVER_STATS=1.",
+    "source": "engine/vision/build/chat.log; 9003b4f Python integration via python -m engine.server + native target_arena_only on 127.0.0.1:19338; ready health OK, SIGINT exit 0, listener closed. Not the bin launcher or external services.",
+    "backend": "HY4_VIT_BACKEND=auto, HipTower(device=0,precision=fp16x2), L35-identical libhy4_vit.so; native 768 MiB ViT reserve. HY4_SERVER_STATS=1. Original logs identify the FP16x2 request and GPU 0 in oak's known order; no independent per-request architecture readback. fa90c76 adds HIP device-name verification for strict mode and a requested-only label if unconfirmed in auto.",
     "worker": {
       "capacity": 512,
       "kv": "q8_0",
@@ -205,8 +206,8 @@
     "fallback": "Real codec + red PNG with missing HIP library injected: auto CPU features exactly equal forced CPU. Strict HIP failed; cancelled HIP propagated without CPU retry."
   },
   "checks": {
-    "oak": "make -C engine/core cpu-check; make -C engine/prefill all check (pilot); 32 server tests with 1 optional skip. Final prefill option and launcher not live revalidated after loss of SSH.",
-    "offline": "Windows: 32 server tests with native CPU test_decode (5 optional skips), 44 handoffs and 28 rollback cases; 5 vision routing and 3 benchmark accounting tests passed. Zig 0.14.1 host history=10x32768, 162 schedules, AVX2 max_abs=0, 24576 exact m=1..8, L5 2122816 routes. Linux x86_64 objects compiled with local test HIP/OpenMP declarations, not a final ROCm link.",
+    "oak": "make -C engine/core cpu-check; make -C engine/prefill all check (pilot); 32 server tests with 1 optional skip. Final prefill option, cold-format readback, launcher and HIP device-name check not live revalidated after loss of SSH.",
+    "offline": "Windows: 32 server tests with native CPU test_decode (5 optional skips), 44 handoffs and 28 rollback cases; 6 vision routing and 4 benchmark accounting tests passed. Zig 0.14.1 host history=10x32768, 162 schedules, AVX2 max_abs=0, 24576 exact m=1..8, L5 2122816 routes. Linux x86_64 objects compiled with local test HIP/OpenMP declarations, not a final ROCm link.",
     "arena_boundaries": "Local ad hoc extracted allocation body with simulated OS calls: 512 possible 4 KiB offsets x 3 sizes x 5 modes x 4 fault cases = 30720. Includes prefix/suffix unmap failure cleanup (aac3173, after the live A/B). Not a Linux THP measurement."
   },
   "blocker": "SSH to oak-direct (192.168.137.63:22) timed out after local background tasks lost contact. Remote logs beyond last received outputs unknown; no restart or out-of-band intervention."
