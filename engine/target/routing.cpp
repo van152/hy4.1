@@ -1,6 +1,7 @@
 #include "runtime.hpp"
 #include "cold.hpp"
 #include <cmath>
+#include <cstdlib>
 #include <numeric>
 
 namespace hy4::target {
@@ -67,9 +68,41 @@ struct Device {
     }
 };
 
+float cold_prune() {
+    const char* text = std::getenv("HY4_COLD_PRUNE");
+    if (!text) return 0.f;
+    char* end;
+    float fraction = std::strtof(text,&end);
+    if (end == text || *end || !(fraction >= 0.f && fraction <= 1.f))
+        throw std::invalid_argument("HY4_COLD_PRUNE: fraction of total route mass to drop [0,1]");
+    return fraction;
+}
+
 struct Layer {
     float bias[experts];
     int slot[3][experts];
+
+    // choose() emits expert-ID order, not descending gain. Credit both GPUs
+    // first, then buy just enough CPU routes to meet this token's mass floor.
+    void prune(const int* ids, float* gains, float fraction) const {
+        int cold[routes], count = 0;
+        float total = 0, kept = 0;
+        for (int j = 0; j < routes; ++j) {
+            total += gains[j];
+            if (slot[cpu][ids[j]] < 0) kept += gains[j];
+            else cold[count++] = j;
+        }
+        std::sort(cold,cold+count,[&](int a, int b) {
+            return gains[a] == gains[b] ? a < b : gains[a] > gains[b];
+        });
+        const float floor = total*(1.f-fraction);
+        int i = 0;
+        while (i < count && (kept < floor || kept == 0.f)) kept += gains[cold[i++]];
+        if (i == count) return;
+        while (i < count) gains[cold[i++]] = 0.f;
+        const float scale = total/kept;
+        for (int j = 0; j < routes; ++j) gains[j] *= scale;
+    }
 };
 
 } // namespace
@@ -100,6 +133,7 @@ struct Routing::Impl {
     Weights weights;
     Topology topology;
     RouteFn observe;
+    const float prune = cold_prune();
     Layer map[layers];
     ColdDispatch cold[layers];
     vector<ExpertView> table;
@@ -203,9 +237,12 @@ struct Routing::Impl {
 
         const Layer& m = map[layer];
         auto start = Clock::now();
-        for (int b = 0; b < r.k; ++b)
+        for (int b = 0; b < r.k; ++b) {
             choose(router+b*experts,m.bias,ids+b*routes,gains+b*routes);
-        Plan a(r.k,ids,m.slot[0]), b(r.k,ids,m.slot[1]), c(r.k,ids,m.slot[cpu]);
+            if (prune) m.prune(ids+b*routes,gains+b*routes,prune);
+        }
+        Plan a(r.k,ids,m.slot[0]), b(r.k,ids,m.slot[1]);
+        Plan c(r.k,ids,m.slot[cpu],prune ? gains : nullptr);
         if (r.profile) {
             r.profile->us[Profile::dispatch] += elapsed(start);
             r.profile->jobs[0] += a.jobs.size();

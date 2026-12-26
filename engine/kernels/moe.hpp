@@ -30,7 +30,9 @@ struct Plan {
 
     bool partial = false;
     // Optional global ID -> local slot table (512 entries); -1 belongs to a peer.
-    Plan(int k, const int* ids, const int* slots = nullptr) : batch(k) {
+    // Optional per-route gains: omit zeroed routes before grouping shared jobs.
+    Plan(int k, const int* ids, const int* slots = nullptr, const float* gains = nullptr)
+        : batch(k) {
         if (k < 1 || k > max_batch) throw std::invalid_argument("batch");
         std::array<Job, experts> groups{};
         for (int i = 0; i < k * routes; ++i) {
@@ -41,6 +43,7 @@ struct Plan {
                 if (e == -1) { partial = true; continue; }
                 if (e < 0 || e >= experts) throw std::invalid_argument("local slot");
             }
+            if (gains && gains[i] == 0.f) { partial = true; continue; }
             auto& g = groups[e];
             if (g.count && g.route[g.count - 1] / routes == i / routes)
                 throw std::invalid_argument("repeated expert within token");
