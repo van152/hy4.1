@@ -364,9 +364,12 @@ struct DFly::Impl {
         compact<<<1,256,0,s>>>(history.selected,history.end,sel,error);
         rotate<<<queries*(nh+1),32,0,s>>>(b.ptr,kv.ptr,pos);
         absorb<<<dim3(latent/128,nh),128,0,s>>>(b.ptr,l.kv_b,state);
-        gather<<<stride,128,0,s>>>(history,kv.ptr,sel,rows);
+        // Dense history has a known cardinality. Explicit selections can
+        // repeat IDs, so only bound their launches by the full capacity.
+        int keys = history.selected ? stride : std::min(stride,(history.end+queries+3)/4*4);
+        gather<<<keys,128,0,s>>>(history,kv.ptr,sel,rows);
         if (mark) mark("absorb",s);
-        attend_dot<false,4><<<dim3((stride+15)/16,nh),128,0,s>>>(rows,state,b.ptr,sel,prob,nullptr);
+        attend_dot<false,4><<<dim3((keys+15)/16,nh),128,0,s>>>(rows,state,b.ptr,sel,prob,nullptr);
         softmax<<<queries*nh,256,0,s>>>(prob,l.sink,sel,error);
         if (mark) mark("score",s);
         int tiles = history.end <= chunk ? 1 : std::min(splits,(history.end+queries+chunk-1)/chunk);
