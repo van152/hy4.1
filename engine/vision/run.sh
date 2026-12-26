@@ -14,7 +14,7 @@ export PATH="$q/rocm102/bin:$PATH"
 export LD_LIBRARY_PATH="$q/rocm102/lib:${LD_LIBRARY_PATH:-}"
 export CCACHE_DIR=/mnt/z/aiproject/hy4-infra/cache/ccache
 export HY4_VIT="${MODEL:-/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4}"
-export HY4_VIT_DEVICE="$1" HY4_VIT_MATH="$3"
+export HY4_VIT_DEVICE="$1" HY4_VIT_MATH="$3" HY4_VIT_TIMING=1
 make -s -j4 -C engine/vision >&2
 test=full_device
 if [[ $2 != full ]]; then
