@@ -35,7 +35,11 @@ def weight(address, *shape):
 def mixed_mm(a, b, mode, weight=False):
     # Operand-rounding model, not an emulator of the WMMA summation tree.
     dtype = torch.bfloat16 if mode == "bf16" else torch.float16
-    ah, bh = a.to(dtype).float(), b.to(dtype).float()
+    ah = a.to(dtype).float()
+    if mode == "fp16x2" and weight:
+        bh = (b*256).half().float()/256
+    else:
+        bh = b.to(dtype).float()
     dot = ah @ bh
     if mode == "fp16x2":
         al = ((a-ah)*4096).half().float()
@@ -96,10 +100,10 @@ def cpu_kernel(grid, op, x, a, b, y, m, k, n, mode="fp32"):
             dst[i:i+256].copy_(out.transpose(0, 1))
     else:
         rows, matrix, bias = view(x, m, k), weight(a, n, k), weight(b, n)
-        if mode != "fp32":
-            result = mixed_mm(rows, matrix.T, mode, weight=True) + bias
-        elif k == 768:
+        if k == 768 and mode in ("fp32", "fp16x2"):
             result = F.conv2d(rows.view(m, 3, 16, 16), matrix.view(n, 3, 16, 16), bias, 16).flatten(1)
+        elif mode != "fp32":
+            result = mixed_mm(rows, matrix.T, mode, weight=True) + bias
         elif k == 4608:
             # Reconstruct the original NHWC-backed convolution geometry from
             # the native OIHW gather; batching windows changes CPU reductions.
@@ -146,6 +150,15 @@ class Replay(HipTower):
             raise errors[0] if errors else RuntimeError("host replay failed")
 
 
+class Compensation(unittest.TestCase):
+    def test_small_bf16_weights(self):
+        # These real BF16 exponents include a tie at half's smallest subnormal.
+        w = torch.tensor([[2.0**-25, -2.0**-26, 1.125]], dtype=torch.bfloat16).float()
+        x = torch.ones(1, 1)
+        self.assertFalse(torch.equal(x @ w.half().float(), w))
+        self.assertTrue(torch.equal(mixed_mm(x, w, "fp16x2", weight=True), w))
+
+
 class Native(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -181,6 +194,7 @@ class Native(unittest.TestCase):
         plan = Plan(2048, 2048)
         limit = self.encoder.workspace(plan)
         base, flops, tensors, payload, attention = None, 0, 0, 0, 0
+        residual, normalized, norms = None, None, 0
         patches = torch.zeros(16384, 768)
         features = torch.empty(4160, 3072)
         errors = []
@@ -200,10 +214,14 @@ class Native(unittest.TestCase):
 
         @_KERNEL
         def audit(op, x, a, b, y, m, k, n):
-            nonlocal base, flops, attention
+            nonlocal base, flops, attention, residual, normalized, norms
             if base is None:
                 base = a  # patch weights start at offset zero
             if op == b"sdpa":
+                # Q must come from the current residual tile, even when
+                # the first tile reuses the last K/V normalization.
+                if normalized != (residual+(attention%8)*2048*1152*4, y):
+                    errors.append(("stale query tile", attention))
                 attention += 1
                 flops += 4*m*k*1152
                 check(x, m*1152*4)
@@ -211,9 +229,12 @@ class Native(unittest.TestCase):
                 check(a, k*1152*4)
                 check(b, k*1152*4)
             elif op == b"pos":
+                residual = x
                 check(x, m*k*1152*4)
                 check(a, 16385*1152*2)
             elif op == b"norm":
+                normalized = (x, y)
+                norms += 1
                 check(x, m*k*4)
                 check(y, m*k*4)
                 check(a, k*2)
@@ -236,6 +257,7 @@ class Native(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual((tensors, payload), (441, 933258720))
         self.assertEqual((attention, flops), (27*8, 47186523979776))
+        self.assertEqual(norms, 27*(3*8-1)+1)
         rows = features.view(64, 65, 3072)
         self.assertTrue((rows[:, -1] == -1).all())
         self.assertTrue(torch.equal(rows[:, :-1, 0].reshape(-1), torch.arange(4096)))

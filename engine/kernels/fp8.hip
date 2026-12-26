@@ -41,41 +41,65 @@ __global__ void roundtrip(const float* x, float* y) {
     }
 }
 
+// Adjacent rows share both the 128-row scale block and every float4
+// activation. Keep single-token GEMV fully parallel for small projections.
+template<int B> constexpr int panel = B >= 4 ? 2 : 1;
+
 template<int B>
 __global__ void linear(Linear w, const float* __restrict__ x, float* y) {
+    constexpr int rows = panel<B>;
     int lane = threadIdx.x % 32;
-    int r = (blockIdx.x*blockDim.x+threadIdx.x)/32;
+    int r = (blockIdx.x*blockDim.x+threadIdx.x)/32*rows;
     x += size_t(blockIdx.y)*B*w.cols;
     y += size_t(blockIdx.y)*B*w.rows;
     auto words = reinterpret_cast<const uint32_t*>(w.weight) + r*(w.cols/4);
     auto s = w.scale + (r/128)*(w.cols/128);
-    float acc[B]{};
-    #pragma unroll 2
+    float acc[rows][B]{};
+    #pragma clang loop unroll_count(rows == 1 ? 2 : 1)
     for (int g = 0; g < w.cols/128; ++g) {
         int i = g*32 + lane;
-        unsigned packed = words[i];
-#if defined(__gfx1201__)
-        // gfx12 implements OCP E4M3 (not the older FNUZ encoding).
-        auto ab = __builtin_amdgcn_cvt_pk_f32_fp8(packed,false);
-        auto cd = __builtin_amdgcn_cvt_pk_f32_fp8(packed,true);
-        float a = ab[0], b = ab[1], c = cd[0], d = cd[1];
-#else
-        float a = decode(packed), b = decode(packed>>8);
-        float c = decode(packed>>16), d = decode(packed>>24);
-#endif
+        // Keeping weights live instead of B input vectors saves 12 VGPRs
+        // at K=8 on Wave64 while still loading each activation once.
+        float4 weights[rows];
         float scale = bf(s[g]);
+        #pragma unroll
+        for (int j = 0; j < rows; ++j) {
+            unsigned packed = words[j*(w.cols/4)+i];
+#if defined(__gfx1201__)
+            // gfx12 implements OCP E4M3 (not the older FNUZ encoding).
+            auto ab = __builtin_amdgcn_cvt_pk_f32_fp8(packed,false);
+            auto cd = __builtin_amdgcn_cvt_pk_f32_fp8(packed,true);
+            float a = ab[0], b = ab[1], c = cd[0], d = cd[1];
+#else
+            float a = decode(packed), b = decode(packed>>8);
+            float c = decode(packed>>16), d = decode(packed>>24);
+#endif
+            weights[j] = make_float4(a,b,c,d);
+        }
         #pragma unroll
         for (int t = 0; t < B; ++t) {
             auto v = reinterpret_cast<const float4*>(x + t*w.cols)[i];
-            float dot = fmaf(a,v.x,fmaf(b,v.y,fmaf(c,v.z,d*v.w)));
-            acc[t] = fmaf(dot, scale, acc[t]);
+            #pragma unroll
+            for (int j = 0; j < rows; ++j) {
+                auto wj = weights[j];
+                float dot = fmaf(wj.x,v.x,fmaf(wj.y,v.y,fmaf(wj.z,v.z,wj.w*v.w)));
+                acc[j][t] = fmaf(dot,scale,acc[j][t]);
+            }
         }
     }
     #pragma unroll
-    for (int t = 0; t < B; ++t) {
-        float v = sum<32>(acc[t]);
-        if (!lane) y[t*w.rows+r] = v;
+    for (int j = 0; j < rows; ++j) {
+        #pragma unroll
+        for (int t = 0; t < B; ++t) {
+            float v = sum<32>(acc[j][t]);
+            if (!lane) y[t*w.rows+r+j] = v;
+        }
     }
+}
+template<int B>
+void launch(Linear w, const float* x, float* y, hipStream_t stream, int tiles = 1) {
+    dim3 grid(w.rows/(8*panel<B>),tiles);
+    linear<B><<<grid,256,0,stream>>>(w,x,y);
 }
 } // namespace
 
@@ -92,20 +116,20 @@ void fp8_linear(Linear w, const float* x, float* y, int batch, hipStream_t strea
         throw std::invalid_argument("128x128 FP8 blocks required");
     if (batch < 1 || batch > 32768) throw std::invalid_argument("FP8 batch");
     int full = batch/8*8;
-    if (full) linear<8><<<dim3(w.rows/8,full/8),256,0,stream>>>(w,x,y);
+    if (full) launch<8>(w,x,y,stream,full/8);
     if (full == batch) return;
     x += size_t(full)*w.cols;
     y += size_t(full)*w.rows;
     batch -= full;
     // Adaptive verifier widths must share the weight read just like K=8.
     switch (batch) {
-        case 1: linear<1><<<w.rows/8,256,0,stream>>>(w,x,y); break;
-        case 2: linear<2><<<w.rows/8,256,0,stream>>>(w,x,y); break;
-        case 3: linear<3><<<w.rows/8,256,0,stream>>>(w,x,y); break;
-        case 4: linear<4><<<w.rows/8,256,0,stream>>>(w,x,y); break;
-        case 5: linear<5><<<w.rows/8,256,0,stream>>>(w,x,y); break;
-        case 6: linear<6><<<w.rows/8,256,0,stream>>>(w,x,y); break;
-        case 7: linear<7><<<w.rows/8,256,0,stream>>>(w,x,y); break;
+        case 1: launch<1>(w,x,y,stream); break;
+        case 2: launch<2>(w,x,y,stream); break;
+        case 3: launch<3>(w,x,y,stream); break;
+        case 4: launch<4>(w,x,y,stream); break;
+        case 5: launch<5>(w,x,y,stream); break;
+        case 6: launch<6>(w,x,y,stream); break;
+        case 7: launch<7>(w,x,y,stream); break;
         default: throw std::invalid_argument("FP8 batch must be 1..8");
     }
 }

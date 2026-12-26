@@ -72,16 +72,29 @@ __global__ void hot_routes(const float* logits, const float* bias, const ExpertV
     }
 }
 
-__global__ void combine(MoE p) {
-    int i = blockIdx.x * threads + threadIdx.x;
+__device__ inline void reduce_routes(MoE p, int i, unsigned active) {
     int token = i / dim;
     float acc = 0;
     #pragma unroll
     for (int rank = 0; rank < routes; ++rank) {
         int r = token*routes + rank;
-        acc = fmaf(p.gains[r], p.part[r*dim+i%dim], acc);
+        if (active & (1u << rank))
+            acc = fmaf(p.gains[r], p.part[r*dim+i%dim], acc);
     }
     p.out[i] = acc;
+}
+
+__global__ void combine(MoE p) {
+    reduce_routes(p,blockIdx.x*threads+threadIdx.x,~0u);
+}
+
+// A host plan has at most 8 x 16 routes. Pass membership by value, not
+// through a second DMA. Absent ranks never read stale peer scratch.
+static_assert(routes == 16 && max_batch <= 8 && dim%threads == 0);
+__global__ void combine_local(MoE p, uint64_t lo, uint64_t hi) {
+    int i = blockIdx.x*threads+threadIdx.x, token = blockIdx.x/(dim/threads);
+    uint64_t bits = token < 4 ? lo : hi;
+    reduce_routes(p,i,unsigned(bits >> (routes*(token%4))));
 }
 
 template<bool Down>
@@ -136,10 +149,9 @@ void add_shard(const float* peer, float* out, int batch, hipStream_t stream) {
 }
 
 void gpu_moe(const Plan& host, MoE p, hipStream_t stream) {
-    if (host.partial) {
+    if (host.partial && p.rounded) {
         size_t bytes = sizeof(float)*host.batch*routes*dim;
-        hipError_t rc = hipMemsetAsync(p.part,0,bytes,stream);
-        if (rc == hipSuccess && p.rounded) rc = hipMemsetAsync(p.mid,0,bytes,stream);
+        hipError_t rc = hipMemsetAsync(p.mid,0,bytes,stream);
         if (rc != hipSuccess) throw std::runtime_error(hipGetErrorString(rc));
     }
     if (p.rounded) {
@@ -149,6 +161,14 @@ void gpu_moe(const Plan& host, MoE p, hipStream_t stream) {
     pass<false>(host, p, stream);
     if (p.rounded) fp8_tokens(p.mid, p.mid, host.batch*routes, stream);
     pass<true>(host, p, stream);
-    combine<<<host.batch*dim/threads,threads,0,stream>>>(p);
+    if (host.partial) {
+        uint64_t mask[2]{};
+        for (const Job& job : host.jobs)
+            for (int b = 0; b < job.count; ++b) {
+                int r = job.route[b];
+                mask[r/64] |= uint64_t(1) << (r%64);
+            }
+        combine_local<<<host.batch*dim/threads,threads,0,stream>>>(p,mask[0],mask[1]);
+    } else combine<<<host.batch*dim/threads,threads,0,stream>>>(p);
 }
 } // namespace hy4

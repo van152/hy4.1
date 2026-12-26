@@ -107,19 +107,23 @@ __global__ void expand_strip(MLA p, int queries) {
     }
 }
 
-template<bool Sparse>
+template<bool Sparse, bool Single = false>
 __global__ void splits(MLA p) {
+    __shared__ float factor;
     __shared__ int slot[tile];
     __shared__ float prob[tile];
     int h = blockIdx.z*p.heads+blockIdx.y, rank = blockIdx.x, t = threadIdx.x, lane = t%32;
     auto out = p.parts + (h*gridDim.x+rank)*514;
+    int length = p.length-int(gridDim.z-1-blockIdx.z);
+    if constexpr (!Sparse) {
+        if (p.position) length = *p.position+1;
+    }
     if (t < tile) {
         int i = rank*tile+t;
         if constexpr (Sparse) {
             int id = p.ids[blockIdx.z*2048+i];
-            slot[t] = id >= 0 && id < p.length-int(gridDim.z-1-blockIdx.z) ? id : -1;
+            slot[t] = id >= 0 && id < length ? id : -1;
         } else {
-            int length = p.position ? *p.position+1 : p.length-int(gridDim.z-1-blockIdx.z);
             slot[t] = causal_slot(length,p.window,p.cache.capacity,i);
         }
     }
@@ -129,8 +133,10 @@ __global__ void splits(MLA p) {
         int id = slot[i];
         float s = 0;
         if (id >= 0) {
-            #pragma unroll
-            for (int j = lane; j < 288; j += 32) {
+            // Three-way unrolling spills on gfx906 in the bundled build.
+            #pragma unroll 2
+            for (int d = 0; d < 288; d += 32) {
+                int j = lane+d;
                 auto k = cached(p,id,j);
                 s = fmaf(k.x,q[j].x,fmaf(k.y,q[j].y,s));
             }
@@ -146,19 +152,33 @@ __global__ void splits(MLA p) {
         prob[t] = a = expf(a-origin);
         prob[t+32] = b = expf(b-origin);
         float denom = sum<32>(a+b);
-        if (!t) { out[512] = peak; out[513] = denom; }
+        if (!t) {
+            if constexpr (Single) {
+                // Preserve merge's two origins and rounded partial mass.
+                // Folding the sink into the local softmax changes its FP32 tree.
+                float sink = p.sink[blockIdx.y], hi = fmaxf(sink,peak);
+                float z = expf(peak-hi);
+                factor = z / (__fmul_rn(denom,z)+expf(sink-hi));
+            } else {
+                out[512] = peak;
+                out[513] = denom;
+            }
+        }
     }
     __syncthreads();
     float a = 0, b = 0;
-    #pragma unroll 4
-    for (int i = 0; i < tile; ++i) {
-        if (slot[i] >= 0) {
+    int count = Single ? min(tile,min(length,p.window)) : tile;
+    for (int i = 0; i < count; ++i) {
+        if (Single || slot[i] >= 0) {
             auto v = cached(p,slot[i],t);
             a = fmaf(prob[i],v.x,a);
             b = fmaf(prob[i],v.y,b);
         }
     }
-    reinterpret_cast<float2*>(out)[t] = make_float2(a,b);
+    if constexpr (Single)
+        reinterpret_cast<float2*>(p.context+h*512)[t] = make_float2(factor*a,factor*b);
+    else
+        reinterpret_cast<float2*>(out)[t] = make_float2(a,b);
 }
 
 // A single extra logit, with zero value, in the global denominator only.
@@ -191,7 +211,10 @@ __global__ void expand_value(MLA p) {
     int h = row/256;
     auto w = p.kv_b + (h*448+192+row%256)*512;
     float s[B]{};
-    #pragma unroll
+    // Each step keeps B float2 inputs live. Full unroll spills on Wave64
+    // from B=3, and consumes 143 VGPRs at B=8 on Wave32. Keep the inner
+    // batch unrolled so every pair of weights is still loaded only once.
+    #pragma clang loop unroll_count(B <= 2 ? 8 : B <= 4 ? 4 : 2)
     for (int j = lane; j < 256; j += 32) {
         auto v = pair(w,j);
         #pragma unroll
@@ -208,12 +231,22 @@ __global__ void expand_value(MLA p) {
     }
 }
 
+void attend(MLA p, int n, int queries, hipStream_t stream) {
+    dim3 grid(n,p.heads,queries);
+    if (n == 1) {
+        // Sparse selection always occupies 32 tiles.
+        splits<false,true><<<grid,256,0,stream>>>(p);
+        return;
+    }
+    if (p.ids) splits<true><<<grid,256,0,stream>>>(p);
+    else splits<false><<<grid,256,0,stream>>>(p);
+    merge<<<dim3(p.heads,queries),256,0,stream>>>(p,n);
+}
+
 template<int B>
 void launch(MLA p, int n, hipStream_t stream) {
     absorb<B><<<dim3(8,p.heads),64,0,stream>>>(p);
-    if (p.ids) splits<true><<<dim3(n,p.heads),256,0,stream>>>(p);
-    else splits<false><<<dim3(n,p.heads,B),256,0,stream>>>(p);
-    merge<<<dim3(p.heads,B),256,0,stream>>>(p,n);
+    attend(p,n,B,stream);
     expand_value<B><<<p.heads*32,256,0,stream>>>(p);
 }
 } // namespace
@@ -237,10 +270,7 @@ void mla_tile(MLA p, int queries, hipStream_t stream) {
     p.length = end;
     int strips = (queries+strip-1)/strip;
     absorb_strip<<<dim3(8,p.heads,strips),64,0,stream>>>(p,queries);
-    dim3 grid(n,p.heads,queries);
-    if (p.ids) splits<true><<<grid,256,0,stream>>>(p);
-    else splits<false><<<grid,256,0,stream>>>(p);
-    merge<<<dim3(p.heads,queries),256,0,stream>>>(p,n);
+    attend(p,n,queries,stream);
     expand_strip<<<dim3(p.heads*32,strips),256,0,stream>>>(p,queries);
 }
 

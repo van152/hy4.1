@@ -80,7 +80,9 @@ void run(Ops& op, const Request& r, unsigned char* arena, uint16_t* pinned) {
 
         // K/V must see the unmodified residual of *every* row. Once they
         // have been produced, queries and both residual adds are row-local.
-        for (int i = 0; i < n; i += step) {
+        // Finish K/V with tile zero. keys() only reads a, so Q can
+        // reuse that normalization without another kernel or extra storage.
+        for (int i = (n-1)/step*step; i >= 0; i -= step) {
             int m = std::min(n-i,step);
             op.norm(x+i*dim,ln,a,m);
             op.keys(a,key,val,k,v,b,i,m,n);
@@ -88,7 +90,7 @@ void run(Ops& op, const Request& r, unsigned char* arena, uint16_t* pinned) {
         for (int i = 0; i < n; i += step) {
             int m = std::min(n-i,step);
             auto rows = x+i*dim;
-            op.norm(rows,ln,a,m);
+            if (i) op.norm(rows,ln,a,m);
             op.linear(a,q,b,m,dim,dim);
             op.attention(b,k,v,a,m,n);
             op.linear(a,o,rows,m,dim,dim,true);
