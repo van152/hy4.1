@@ -8,6 +8,8 @@
 # identical head). speed checks IDs only; parity/bench always replay full logits.
 # bash engine/target/run.sh parity | bench [blocks] | speed [blocks] | decode N ID...
 # HY4_OVERLAP=1 to overlap events (default 0); fenced bench always uses that order.
+# HY4_VEFF=online (causal rate selector) | legacy (fixed DDR price model).
+# HY4_LC_BEAM=1|2|4; HY4_LC_LEAF_SWAP=1 requires B=2 or B=4.
 # Optional leading --profile NAME or HY4_EXPERT_PROFILE=global|code|math|zh|en|chat|code_zh.
 # A named profile is exclusive with an explicit map, order or ranks.
 # HY4_EXPERT_MAP=k1|k8 (live marginal slots), hot|block8 (fixed L8), prefix or file.
@@ -24,6 +26,10 @@
 # Do not set HY4_COLD=split/stream with mixedbit; GPU experts stay raw.
 # The binary itself accepts a file path; unset means budgeted prefix.
 set -euo pipefail
+# Pin the build too: build/safe runs only after make has finished.
+export HY4_SAFE_CORES=${HY4_SAFE_CORES:-9}
+[[ $HY4_SAFE_CORES == 9 ]] || { echo "oak requires 9 healthy cores" >&2; exit 2; }
+taskset -pc 0-8,12-20 "$$" >/dev/null
 start_dir=$PWD
 root=$(cd -- "$(dirname -- "$0")/../.." && pwd -P)
 source "$root/control/launch.sh"
@@ -44,9 +50,6 @@ q=/mnt/z/aiproject/qwen4-infra2
 export PATH="$q/rocm102/bin:$PATH"
 export LD_LIBRARY_PATH="$q/rocm102/lib:${LD_LIBRARY_PATH:-}"
 export CCACHE_DIR=/mnt/z/aiproject/hy4-infra/cache/ccache
-# build/safe verifies topology and the effective mask before libgomp starts.
-export HY4_SAFE_CORES=${HY4_SAFE_CORES:-10}
-[[ $HY4_SAFE_CORES == 9 || $HY4_SAFE_CORES == 10 ]] || { echo "expected 9 or 10 safe cores" >&2; exit 2; }
 model=${MODEL:-/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4}
 oracle=/mnt/z/aiproject/hy4-infra/wt/L0-oracle-and-spec
 case ${1:-} in
@@ -111,7 +114,8 @@ if [[ $1 == parity ]]; then
     echo "trace $dir" >&2
     set -- parity "$dir"
 fi
-python3 "$q/cache/gpu_lock.py" --owner L28-final-unification-v3 -- timeout 30s \
+# Use the shared inode directly; the NTFS metadata sidecar is not reliable.
+flock -x /home/oak/aiproj_linux/qwen4-infra2-cache/gpu.lock timeout 30s \
     bash -c '
         set -eu
         idle || exit 75
