@@ -68,13 +68,14 @@ struct Device {
     }
 };
 
-float cold_prune() {
-    const char* text = std::getenv("HY4_COLD_PRUNE");
-    if (!text) return 0.f;
+float route_fraction(const char* key, float fallback, bool allow_auto = false) {
+    const char* text = std::getenv(key);
+    if (!text) return fallback;
+    if (allow_auto && !std::strcmp(text,"auto")) return -1.f;
     char* end;
     float fraction = std::strtof(text,&end);
     if (end == text || *end || !(fraction >= 0.f && fraction <= 1.f))
-        throw std::invalid_argument("HY4_COLD_PRUNE: fraction of total route mass to drop [0,1]");
+        throw std::invalid_argument(string(key)+": expected a fraction in [0,1]"+(allow_auto ? " or auto" : ""));
     return fraction;
 }
 
@@ -83,8 +84,8 @@ struct Layer {
     int slot[3][experts];
 
     // choose() emits expert-ID order, not descending gain. Credit both GPUs
-    // first, then buy just enough CPU routes to meet this token's mass floor.
-    void prune(const int* ids, float* gains, float fraction) const {
+    // first, then keep the strongest CPU routes until both limits hold.
+    void prune(const int* ids, float* gains, float budget, float keep_gain) const {
         int cold[routes], count = 0;
         float total = 0, kept = 0;
         for (int j = 0; j < routes; ++j) {
@@ -95,9 +96,11 @@ struct Layer {
         std::sort(cold,cold+count,[&](int a, int b) {
             return gains[a] == gains[b] ? a < b : gains[a] > gains[b];
         });
-        const float floor = total*(1.f-fraction);
+        const float floor = total*(1.f-budget);
+        const float protect = total*keep_gain;
         int i = 0;
-        while (i < count && (kept < floor || kept == 0.f)) kept += gains[cold[i++]];
+        while (i < count && (kept == 0.f || kept < floor || gains[cold[i]] >= protect))
+            kept += gains[cold[i++]];
         if (i == count) return;
         while (i < count) gains[cold[i++]] = 0.f;
         const float scale = total/kept;
@@ -133,7 +136,9 @@ struct Routing::Impl {
     Weights weights;
     Topology topology;
     RouteFn observe;
-    const float prune = cold_prune();
+    // E.g. .25/.05 drops at most 25% in total and no single route worth >=5%.
+    const float budget = route_fraction("HY4_COLD_PRUNE",0.f,true);
+    const float keep_gain = route_fraction("HY4_COLD_KEEP_GAIN",1.f);
     Layer map[layers];
     ColdDispatch cold[layers];
     vector<ExpertView> table;
@@ -237,9 +242,16 @@ struct Routing::Impl {
 
         const Layer& m = map[layer];
         auto start = Clock::now();
+        float prune = budget;
+        if (prune < 0.f) {
+            // Morph publishes the new profile *after* rebind. Read the committed
+            // name here: pruning prose cost more rejected rows than it saved.
+            const auto& profile = weights.m.placement().expert_profile;
+            prune = profile == "code" ? .25f : profile == "math" ? .15f : 0.f;
+        }
         for (int b = 0; b < r.k; ++b) {
             choose(router+b*experts,m.bias,ids+b*routes,gains+b*routes);
-            if (prune) m.prune(ids+b*routes,gains+b*routes,prune);
+            if (prune) m.prune(ids+b*routes,gains+b*routes,prune,keep_gain);
         }
         Plan a(r.k,ids,m.slot[0]), b(r.k,ids,m.slot[1]);
         Plan c(r.k,ids,m.slot[cpu],prune ? gains : nullptr);
