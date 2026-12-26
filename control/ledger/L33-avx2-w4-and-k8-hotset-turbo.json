@@ -1,0 +1,325 @@
+{
+  "lane": "L33-avx2-w4-and-k8-hotset-turbo",
+  "branch": "exp/L33-avx2-w4-and-k8-hotset-turbo",
+  "base": "ddeb52e7e428a8c977da6bb4c5f7fef72d2292c7",
+  "kernel_commit": "999c5ae4ab277b0baced5a1d55980f0ca0fd7295",
+  "orders_commit": "70bd68ec1cff6476688924e8d653d3799f36f7b4",
+  "code_commit": "447abb334099dc5fe0c377d37ea0eebcfd810db5",
+  "status": "partial_live_cpu_verified_native_A0_unmeasured",
+  "conclusions": [
+    "All initial 21 placement-by-case CPU medians improved at both widths. Less contended standard repeat: global K1 48053.00 -> 43333.39 us/token, K8 228105.56 -> 180655.78 us/round. Neither run was isolated.",
+    "k8 vs global on DFly: K8 bytes -5.294%, K1 +3.778%; w8: -3.928%, +0.504%. On held-out sliding windows: k8 -4.558%/+5.204%; w8 -3.630%/+1.026% (K8/K1).",
+    "No consistent weighted wall win. Repeat standard candidate K8 cold wall ms: global 181.04, identical k1 176.30, k8 170.40, w8 176.84. In the first pass set w8 was slower than global. DFly w8 vs global gap is smaller than k1 vs global noise. Code-specific orders help one code trace, not the mixed workload. Keep the shipped bank unchanged."
+  ],
+  "native_A0": {
+    "decode_k1": {"cold_bytes":null,"cpu_us_per_token":null,"tok_s":null},
+    "next": "Resolve launcher/metadata conflict, then compare preserved target.base and engine/target/build/target under identical guard/affinity. A0 W4, FP32 KV, cap 512 chunk 0, HY4_BASE_SLOTS=1550,4030, graph/overlap off, greedy=device. Run global parity against full + extended and interleaved speed 2 for global and orders. Require actual slots, matching IDs and Top-5, max_abs <= 2.5e-5; divide total cpu_us by 16 tokens for K1 and 2 rounds for K8. K8 tok_s is verified positions/s, not accepted tokens/s.",
+    "parity": null,
+    "preflight": "Direct exclusive flock on /home/oak/aiproj_linux/qwen4-infra2-cache/gpu.lock succeeded for telemetry. At 12:24:05 inside the lock: card1 57 MiB/9%, card2 724 MiB/0%. Required GPU launcher writes gpu.lock.meta.json before exec; stat returned EINVAL again at 12:28:14. No helper bypass, no lock repair or guard changes.",
+    "status": "Not run. No HIP inference, load, or target parity captured for this lane. CPU-only times below are not end-to-end throughput.",
+    "verify_k8": {"cold_bytes":null,"cpu_us_per_round":null,"pos_s":null,"wall_ms_per_round":null}
+  },
+  "scope": {
+    "bytes_per_expert": 3649536,
+    "ccx": [[0,1,2],[3,4,5],[6,7,8]],
+    "ccx_l3_MiB": 16,
+    "cpu": "Ryzen 9 3900X, g++ 15.3.0 -O3 -mavx2 -mfma -fopenmp",
+    "date_local": "2026-12-26 CST",
+    "format": "W4, unchanged signed offset nibbles and BF16 scales; FP32, no new rounding",
+    "host": "oak-direct",
+    "mask": "HY4_SAFE_CORES=9 taskset -c 0-8,12-20; build/safe verified 1ff1ff; OpenMP workers 0..8",
+    "model": "/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4",
+    "replay_slots_gpu0_gpu1_host": [1550,4030,15412],
+    "root": "/mnt/z/aiproject/hy4-infra/wt/L33-avx2-w4-and-k8-hotset-turbo"
+  },
+  "kernel": {
+    "change": "Exact sign extension, independent BF16 scale groups interleaved 3/2/1 for m=1/2-3/4-8, unchanged FMA and reduction order. Contiguous 16-row partition for all-singleton jobs; widest bucket first, dynamic 128-row stripes otherwise; omit redundant final OpenMP barriers.",
+    "checks": "W4 F32/QDQ m=1..8, frozen routes, partial/empty, grouped prefill (29184 values each, max_abs=0 full/resident/split/empty), tier loader check-mixedbit passed. No HYCB default, profile-bank or target changes.",
+    "not_retained": "Sparse/whole-row prefetch, activation packing, two-row pairs, smaller mixed stripes and static/guided mixed schedules were inconsistent across shapes."
+  },
+  "cpu_l0": {
+    "scope": "L0 FP32 forward with native CPU W4 on all three nominal shards. Merge host, GPU1, GPU0 on CPU. Not a HIP parity capture.",
+    "bitwise": "All 41 routed layers, each shard: baseline K8 = candidate K8 = candidate K1; 16/16 greedy continuation IDs. Full cold outputs memcmp for each paired policy/block/repeat.",
+    "max_abs_limit": 0.000025,
+    "logits_sha256": ["9c5a3dc606f71f2842796ae6b97c75b3854f3698d05061dd275f2e0f936d9e89","48e450c14636894e96ad117e9b8831bcb919fda0e5639c43cefdfc22b576c7b9"],
+    "prompt_5": {
+      "n": 604160,
+      "max_abs": 0.00001811981201171875,
+      "mean_abs": 0.0000021951787973301766,
+      "rel_l2": 8.84804421385518e-7,
+      "top1": 5,
+      "top5_ordered": 5,
+      "top5_set": 5,
+      "top5_hits": 25,
+      "last_top5": [5586,15641,30558,220,30443],
+      "last_values": [17.17350959777832,16.548093795776367,15.84195327758789,15.237761497497559,14.162721633911133]
+    },
+    "extended_last_8": {
+      "n": 966656,
+      "max_abs": 0.00002086162567138672,
+      "mean_abs": 0.0000023884042121233436,
+      "rel_l2": 9.753332378118476e-7,
+      "top1": 8,
+      "top5_ordered": 8,
+      "top5_set": 8,
+      "top5_hits": 40,
+      "last_top5": [13,15641,491,25,364],
+      "last_values": [34.529998779296875,19.197219848632812,18.935441970825195,17.664628982543945,16.078113555908203]
+    }
+  },
+  "resident_cpu": {
+    "method": "panel_cpu.py bench, real checkpoint W4. Stage all 41 layers' active experts per 8-position block, untimed warmup, rotate policies and alternate kernel order. Report median of pass means; K1 per token, K8 per round. cold_wall_us additionally includes slot masks, plans and counters; excludes staging, rest of model and GPU work.",
+    "traces": "standard: 5 prompt IDs then 16 greedy; code: mixedbit_gate code IDs [16:24] with preceding context, not generation; dfly: K1 anchor only vs K8 anchor+7 across 20 held-out prefixes. other_cores is approximate concurrent busy logical CPUs from /proc/stat minus child CPU time.",
+    "columns": ["K1_total_cold_bytes","K8_total_cold_bytes","K1_cpu_us","K8_cpu_us","K1_cold_wall_us","K8_cold_wall_us","K8_m_1_to_8"],
+    "timing_pair": ["base","candidate"],
+    "raw_samples": "cpu_us_samples: [K1 base, K1 candidate, K8 base, K8 candidate] each in pass order. Wall sample series in ignored wall-*.json.",
+    "initial_three_cases": {"axes":["K1","K8"],"pairs":[91,91],"faster_pairs":[88,91],"faster_cell_medians_of_21":[21,21]},
+    "standard": {
+      "sha256": "303365fc326a7a300843ad12223ac33136254fb5ed5d01b12e5625404b0d845e",
+      "passes": 5,
+      "calls_per_pass": [16,2],
+      "load": {"elapsed_s":111.93,"process_cores":8.58,"other_cores":5.48},
+      "rows": {
+        "global": [19703844864,10244247552,[49530.14,44360.24],[237579.64,187131.32],[49683.72,44520.77],[237970.69,187549.25],[1590,641,247,106,85,51,65,22]],
+        "k1": [19703844864,10244247552,[49482.29,43216.58],[235422.12,208786.09],[49643.83,43340.76],[235817.79,209206.92],[1590,641,247,106,85,51,65,22]],
+        "k8": [19145465856,9729662976,[47890.52,42011.03],[230129.42,181645.91],[48031.48,42159.14],[230582.16,182074.75],[1499,589,237,103,93,56,67,22]],
+        "w8": [19645452288,9988780032,[50263.41,44068.63],[233241.62,198132.51],[50414.52,44215.7],[233636.2,198521.71],[1535,610,243,108,92,58,69,22]],
+        "code": [23207399424,10934009856,[57915.49,52169.54],[262105.12,219218.4],[58075.05,52335.6],[262517.36,219659.27],[1620,645,252,140,116,69,93,61]],
+        "k8-code": [23046819840,10671243264,[59428.26,52853.8],[256599.09,214391.59],[59612.21,53028.18],[256996.21,214808.22],[1564,622,246,142,123,70,90,67]],
+        "w8-code": [23211048960,10791677952,[56713.26,51266.76],[257793.16,211740.76],[56895.82,51417.78],[258266.64,212197.22],[1585,633,248,142,123,69,88,69]]
+      },
+      "cpu_us_samples": {
+        "global": [[49837.94,44295.01,49530.14,44292,50700.97],[45530.83,40452.61,44732.83,44222.58,44360.24],[240942.68,237579.64,205933.09,216344.23,238696.42],[187131.32,192316.74,175552.87,170769.44,196463.38]],
+        "k1": [[52194.86,48452.95,49482.29,43091.88,49857.19],[43216.58,45070.72,40995.93,38095.09,45892.12],[258356.85,235316.22,237968.5,206740.24,235422.12],[220667.49,210829.03,200055.54,169379.12,208786.09]],
+        "k8": [[52858.95,49265.47,47890.52,41647.54,45855.87],[46681.25,44221.23,42011.03,37641.33,38813.22],[236474.28,234321.01,230129.42,217999.61,210186.68],[193011.28,181645.91,203581.17,164586.8,165907.71]],
+        "w8": [[49692.29,52339.19,54480.35,50263.41,49935.2],[43788.8,44669.94,49254.09,44068.63,43384.57],[233241.62,234616.2,250423.66,231186.55,232400.9],[198132.51,197555.27,205971.93,188029.71,201093.29]],
+        "code": [[57548.35,57167.63,57915.49,58726.32,59003.24],[52169.54,50936.75,52565.34,52409.75,51465.07],[271149.98,251400.02,262105.12,261308.16,276524.73],[224383.61,219218.4,211514.65,207417.05,219993.11]],
+        "k8-code": [[54009.13,59428.26,57603.29,59437.2,60241.91],[48800.26,52853.8,56257.09,52093.55,56531.29],[256599.09,241416.81,264192.96,252442.15,263119.42],[217719.19,183645.78,220434.44,213874.54,214391.59]],
+        "w8-code": [[51100.43,56713.26,51930.04,57467.23,60233.71],[50732.05,51069.35,51266.76,52720.37,54941.08],[261646.3,255582.49,247739.4,259730.71,257793.16],[201292.56,223849.52,211740.76,195062.38,217061.91]]
+      }
+    },
+    "code": {
+      "sha256": "511594899534102cb0466ad34a762cc4bba40e705e2d9b28155cf6f7cae537d3",
+      "passes": 5,
+      "calls_per_pass": [8,1],
+      "load": {"elapsed_s":40.83,"process_cores":8.33,"other_cores":5.4},
+      "rows": {
+        "global": [8021680128,5258981376,[40919.97,35988.12],[231526.97,188116.69],[41064.17,36147.48],[231937.89,188518.95],[1037,232,81,45,20,15,4,7]],
+        "k1": [8021680128,5258981376,[40878.86,36453.35],[229427.23,176827.13],[41031.57,36595.64],[229884.74,177212.74],[1037,232,81,45,20,15,4,7]],
+        "k8": [9715064832,5467004928,[50127.06,44112.04],[248380.98,202358.64],[50292.67,44294.49],[248887.58,202879.1],[978,247,109,75,27,24,20,18]],
+        "w8": [8653049856,5339271168,[44208.33,39811.46],[236560.47,200959.23],[44357.46,39953.87],[237066.45,201381.49],[1014,240,92,55,24,16,11,11]],
+        "code": [4485279744,3386769408,[23532.51,20538.46],[141710.34,117719.77],[23653.76,20661.59],[142016.22,118065.79],[748,122,27,13,9,5,3,1]],
+        "k8-code": [4186017792,3051012096,[22210.18,20665.07],[127053.53,105360.61],[22314.95,20778.46],[127419.04,105755.51],[652,126,24,16,7,7,2,2]],
+        "w8-code": [4259008512,3145900032,[22431.14,20344.45],[134170.27,108185.74],[22537.07,20475.22],[134589.66,108473.01],[683,123,23,14,8,6,3,2]]
+      },
+      "cpu_us_samples": {
+        "global": [[40711.98,41407.77,39571.93,40919.97,42125.07],[30568.22,35988.12,35202.74,36688.27,36592.1],[231940.29,233719.63,226113.89,231316.69,231526.97],[196684.63,186840.97,173281.74,197295.27,188116.69]],
+        "k1": [[42212.77,42152.36,38392.77,37981.82,40878.86],[36237.9,36225.4,36453.35,38425.47,36649.98],[227859.32,231636.14,168621.81,242568.94,229427.23],[183614.37,171764.15,139301.94,202553.2,176827.13]],
+        "k8": [[51190.63,48790.02,50127.06,52239.86,49974.02],[50876.25,44149.04,39857.76,42790.78,44112.04],[251751.5,248380.98,242413.3,183043.26,255616.62],[223074.77,202358.64,215589.69,179770.78,201466.57]],
+        "w8": [[44208.33,45593.75,44526.42,44076.24,41861],[40296.61,39811.46,35005.79,39041.19,43091.9],[229915.08,242820.02,259306.88,227690.6,236560.47],[211157.51,200074.54,201844.39,200959.23,182405.85]],
+        "code": [[24772.64,23532.51,22864.23,23885.45,22587.85],[17026.04,21089.41,20538.46,20051.42,21237.14],[150029.53,140821.83,148248.29,141710.34,139035.93],[127722.03,117458.58,113979.15,117719.77,118014.44]],
+        "k8-code": [[23790.24,21847.92,22210.18,25557.65,21208.47],[21426.02,19365.74,20665.07,23034,17664.73],[140660.93,127053.53,124476.84,148412.04,120984.46],[116719.52,105360.61,100968.4,128404.5,97277.04]],
+        "w8-code": [[20868.32,22497.91,21228.51,23408.64,22431.14],[22051.48,19420.32,18829.83,20344.45,20964.04],[102893.12,134170.27,129364.42,134446.21,135031.23],[96421.55,115209.83,105595.12,116152.25,108185.74]]
+      }
+    },
+    "dfly": {
+      "sha256": "7119ac2848199014700e926ac8301b6908be811f58e46e40d48bdc8939c91874",
+      "passes": 3,
+      "calls_per_pass": [20,20],
+      "load": {"elapsed_s":374.75,"process_cores":7.58,"other_cores":4.8},
+      "rows": {
+        "global": [17386389504,101544689664,[35399.94,31340.92],[216311.1,182595.49],[35533,31469.83],[216729.01,183015.99],[19320,5158,1813,750,382,205,100,96]],
+        "k1": [17386389504,101544689664,[36105.7,31802.46],[212454.89,175058.95],[36248.29,31935.07],[212872.18,175452.42],[19320,5158,1813,750,382,205,100,96]],
+        "k8": [18043305984,96168923136,[34680.61,31051.08],[211440.84,173292.22],[34814.85,31176.28],[211850.94,173704.06],[17390,4891,1943,893,528,346,175,185]],
+        "w8": [17473978368,97555746816,[35270.2,31546.32],[208041.62,177596.01],[35401.5,31673.71],[208465.3,177994.16],[18132,4969,1880,806,435,247,122,140]],
+        "code": [27127001088,126314090496,[53501.71,49116.01],[278769.67,231244.41],[53668.43,49280.49],[279230.82,231690.16],[21321,6826,2804,1446,869,614,401,330]],
+        "k8-code": [27028463616,123025858560,[52102.29,46955.68],[275527.42,227456.4],[52274.4,47120.99],[275977.03,227897.92],[20412,6677,2825,1469,918,633,420,356]],
+        "w8-code": [27123351552,124606107648,[53528.46,48321.17],[275642.83,234055.25],[53712.8,48489.33],[276102.28,234513.96],[20857,6734,2808,1465,900,627,413,339]]
+      },
+      "cpu_us_samples": {
+        "global": [[34297.21,35683.93,35399.94],[30554.45,31433.93,31340.92],[211997.85,217644.12,216311.1],[173245.63,185427.96,182595.49]],
+        "k1": [[36105.7,35506.37,36219.22],[32060.53,31802.46,30849.42],[218253.96,210911.55,212454.89],[182788.48,173578.04,175058.95]],
+        "k8": [[36620.38,34396.73,34680.61],[33797.52,30261.23,31051.08],[211988.14,211440.84,208675.77],[178087.68,172809.07,173292.22]],
+        "w8": [[35441.33,33815.69,35270.2],[29746.89,32132.6,31546.32],[213240.29,208041.62,207745.85],[177641.53,177596.01,175590.04]],
+        "code": [[54755.93,53501.71,52975.69],[49806.59,49116.01,48493.55],[285399.99,275769.73,278769.67],[232629.41,231244.41,225692.57]],
+        "k8-code": [[54098.85,50844.67,52102.29],[46955.68,46302.77,49431.98],[277257.94,272983.39,275527.42],[227456.4,228725.03,225773.96]],
+        "w8-code": [[55424.36,53528.46,53034.79],[48321.17,46953.57,49489.21],[275642.83,279807.78,273048.64],[230184.35,236910.99,234055.25]]
+      }
+    },
+    "standard_repeat": {
+      "sha256": "303365fc326a7a300843ad12223ac33136254fb5ed5d01b12e5625404b0d845e",
+      "passes": 5,
+      "calls_per_pass": [16,2],
+      "load": {"elapsed_s":108.88,"process_cores":8.61,"other_cores":2.92},
+      "rows": {
+        "global": [19703844864,10244247552,[48053,43333.39],[228105.56,180655.78],[48196.17,43462.12],[228513.5,181036.73],[1590,641,247,106,85,51,65,22]],
+        "k1": [19703844864,10244247552,[49150.5,42807.87],[225910.25,175920.78],[49294.18,42935.42],[226369.91,176302.78],[1590,641,247,106,85,51,65,22]],
+        "k8": [19145465856,9729662976,[47190.87,41492.94],[217066.73,169951.76],[47361.6,41636.55],[217478.84,170397.66],[1499,589,237,103,93,56,67,22]],
+        "w8": [19645452288,9988780032,[48825.37,42115.66],[219133.19,176434.42],[48977.44,42266.33],[219520.54,176842.64],[1535,610,243,108,92,58,69,22]],
+        "code": [23207399424,10934009856,[58290.81,49669.49],[245657.45,203678.7],[58472.07,49809.75],[246082.08,204119.28],[1620,645,252,140,116,69,93,61]],
+        "k8-code": [23046819840,10671243264,[56747.72,50441.38],[244413.35,193818.12],[56934.01,50610.61],[244896.18,194247.13],[1564,622,246,142,123,70,90,67]],
+        "w8-code": [23211048960,10791677952,[56277.06,49504.97],[258597.22,194036.09],[56460.21,49664.19],[259073.49,194459.61],[1585,633,248,142,123,69,88,69]]
+      },
+      "cpu_us_samples": {
+        "global": [[47881.24,48053,47988.97,48158.06,50554.23],[40685.89,44174.93,43333.39,42492.39,44047.78],[225845.09,229478.04,228105.56,223957.27,233521.2],[173125.52,180655.78,185117.62,176953.74,184125.56]],
+        "k1": [[51411.66,49334.6,48473.31,49150.5,47841.63],[41549.5,43547.78,42807.87,41685.06,42868.88],[225910.25,234128.71,230592.28,225239.48,221957.1],[171509.22,178647.93,175920.78,170599.13,181310.24]],
+        "k8": [[47190.87,49095.47,47047.98,46795.61,49344.13],[40683.79,41772.31,42287.94,41492.94,39242.49],[210806.98,215614.81,217066.73,220516.49,249102.27],[165562.53,169951.76,168292.9,171055.66,177033.07]],
+        "w8": [[45629.36,48402.33,49095.5,48825.37,56719.68],[43307.4,42057.46,42115.66,41396.5,53460.63],[218874.26,221570.69,219133.19,218961.79,252931.73],[171829.42,168867.45,184029.12,176434.42,213737.98]],
+        "code": [[54041.01,56390.35,59668.41,58290.81,68894.73],[49229.57,49669.49,50307.1,47371.78,64110.17],[234123.82,245657.45,250206.1,245420.54,307094.05],[203678.7,195683.85,204017.01,204292.71,197422.63]],
+        "k8-code": [[54299.2,58268.09,55497.65,56747.72,69095.61],[49047.3,49106.36,50837.43,50441.38,61690.73],[243218.71,252913.02,240614.63,244413.35,330517.85],[194210.87,193818.12,193229.24,190151.4,232747.04]],
+        "w8-code": [[56277.06,58011.78,55875.33,59628.62,56081.83],[48859.97,52468.42,50623.21,49504.97,48646.83],[261012.22,258597.22,250969.33,250171.37,259972.79],[191569.05,204115.65,193857.79,199097.62,194036.09]]
+      }
+    }
+  },
+  "hotset": {
+    "fit": "40 train requests only; 20 held out (4 code). Full within-request sliding windows. k1 = global, all 20992 ranks. k8 ranks panel reads, w8 ranks 4*reads + extra rows. -code fits only code train. Opt-in ASCII permutations via HY4_EXPERT_ORDER; not used with a named profile.",
+    "validation": "k1/k8 byte-identical to analyze.py. Named A0 masks matched test_profiles. Independently verified 42 held-out/domain/DFly and 70 continuation policy/K totals. Logical bytes = unique cold panels x 3649536, not a DRAM counter.",
+    "slots": [1550,4030],
+    "order_sha256": {
+      "k1": "862ae03425e9c9b123bf79c99afff768f2686c1cc19bbc3d74ae37d9c9cfa3b4",
+      "k8": "695b28a9da856ad9044afe836cc7ab6fd71bc038a60c8a3ae95b1e2531732782",
+      "w8": "3782ab122c7d0afa0417a4fb0e8a9994554316b71255814f8b51d2051633cbb5",
+      "k8-code": "31ac1dc90cea0a217bb6dc6f154168d0d31a39b8c2b3fb85597b10071dae9776",
+      "w8-code": "8f961024fcb980f72a6cbc57f32c7fae59d934f95f706b38bb15a71d6a561a54"
+    },
+    "axes": ["K1","K8"],
+    "all": {
+      "requests": 20,
+      "windows": [1103,963],
+      "cold_bytes": {
+        "global": [1039953530880,4863076061184],
+        "code": [1542392451072,6148858687488],
+        "k1": [1039953530880,4863076061184],
+        "k8": [1094072500224,4641436090368],
+        "w8": [1050624774144,4686540705792],
+        "k8-code": [1536972890112,5989355716608],
+        "w8-code": [1541717286912,6064944906240]
+      }
+    },
+    "domain": "code",
+    "matched": {
+      "requests": 4,
+      "windows": [238,210],
+      "cold_bytes": {
+        "global": [288736690176,1314438782976],
+        "code": [160524840960,862016753664],
+        "k1": [288736690176,1314438782976],
+        "k8": [322958389248,1344580300800],
+        "w8": [305119457280,1323708604416],
+        "k8-code": [169020960768,841042870272],
+        "w8-code": [162148884480,846389440512]
+      }
+    },
+    "verifier": {
+      "blocks": 20,
+      "route_sha256": "6f2c39cd0fd2d66c73f1384266a41184e413e483257c9d041e03db08566d6a9f",
+      "cold_bytes": {
+        "global": [17386389504,101544689664],
+        "code": [27127001088,126314090496],
+        "k1": [17386389504,101544689664],
+        "k8": [18043305984,96168923136],
+        "w8": [17473978368,97555746816],
+        "k8-code": [27028463616,123025858560],
+        "w8-code": [27123351552,124606107648]
+      }
+    },
+    "dfly_capture": "L0 CPU FP32, 20 held-out 16-token prefixes, one real anchor plus seven autoregressive DFly greedy proposals. Original forward hook capture; final dfly writer callback separately reproduced draft.bin byte-for-byte from saved real data, not a second proposal generation.",
+    "dfly_meta": {
+      "route_sha256": "6f2c39cd0fd2d66c73f1384266a41184e413e483257c9d041e03db08566d6a9f",
+      "corpus_sha256": "5b6fa5ee39b565f35d0bac11b926540202ac8f2e80c3ea2eb7f6c155a86f3394",
+      "prefix": 16,
+      "greedy_match_prefix": [2,1,2,2,1,0,0,1,2,1,1,0,2,1,5,4,2,1,7,2],
+      "same_route_sets": 13099,
+      "compared": 13120
+    },
+    "continuations": ["standard","code","zh","math","en"],
+    "continuation_cold_bytes_K1_K8": {
+      "global": [[19703844864,10244247552],[8021680128,5258981376],[5408612352,3985293312],[6076477440,4514476032],[8415830016,4207915008]],
+      "k1": [[19703844864,10244247552],[8021680128,5258981376],[5408612352,3985293312],[6076477440,4514476032],[8415830016,4207915008]],
+      "k8": [[19145465856,9729662976],[9715064832,5467004928],[5901299712,3890405376],[6346543104,4244410368],[8459624448,3682381824]],
+      "w8": [[19645452288,9988780032],[8653049856,5339271168],[5605687296,3937849344],[5864804352,4255358976],[8145764352,3813765120]],
+      "code": [[23207399424,10934009856],[4485279744,3386769408],[13350002688,6861127680],[10156658688,5879402496],[13543428096,5879402496]],
+      "k8-code": [[23046819840,10671243264],[4186017792,3051012096],[12985049088,6631206912],[10003378176,5704224768],[13495984128,5667729408]],
+      "w8-code": [[23211048960,10791677952],[4259008512,3145900032],[13145628672,6711496704],[10094616576,5777215488],[13547077632,5748019200]]
+    }
+  },
+  "panel": {
+    "source": "Real layer-1 W4 weights, L0 latent/gains. production2.txt, paired medians (51 repeats), contended. First 8 rows fixed multiplicity, then K1 and K8 union sweeps; m in sweeps denotes batch width.",
+    "columns": ["m_or_K","union","base_us","new_us"],
+    "rows": [
+      [1,16,1757.1,1477.9],
+      [2,16,2149.6,1631.8],
+      [3,16,3344.4,2840],
+      [4,16,3779.9,3326.7],
+      [5,16,3866.5,3494.6],
+      [6,16,3485,3147.8],
+      [7,16,5388.3,4962.9],
+      [8,16,6347.2,5727.9],
+      [1,1,202,135.8],
+      [1,2,322.2,286.2],
+      [1,3,446.3,322.2],
+      [1,5,776,671],
+      [1,7,1053.4,967.1],
+      [1,8,1232.2,1160.3],
+      [1,9,1378.2,1316.9],
+      [1,11,1689.9,1506.4],
+      [1,13,1982.9,1821],
+      [8,16,6370.2,5930.4],
+      [8,32,7292,6598.5],
+      [8,40,8302,7277.2],
+      [8,47,8099,6975.7],
+      [8,64,9622.7,7006.5],
+      [8,128,18714.8,16619.1]
+    ],
+    "ccx": "ccx2.log, K8/U47, 31 repeats, medians in us. [before,after] x [CCX0 mean,CCX1 mean,CCX2 mean,max thread minus team mean].",
+    "ccx_us": {
+      "gu": [[5105.87,5203.2,4042.9,425.31],[4446.76,4456.06,4436.68,23.8]],
+      "down": [[2595.45,2631.07,2141.32,264.88],[2240.17,2230.42,2231.39,13.67]]
+    }
+  },
+  "reproduce_cpu": [
+    "Under the above CPU mask from tracks/hotset on oak with ROCm 10.2 env; P = L0-oracle-and-spec/.small/bin/python. See panel_cpu.py for CLI and trace format.",
+    "export L0=/mnt/z/aiproject/hy4-infra/wt/L0-oracle-and-spec EXT=/mnt/z/aiproject/hy4-infra/wt/L4-e2e-target-engine/engine/target/build/golden.T2kJaA/extended.npz",
+    "export P=$L0/.small/bin/python OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1",
+    "mkdir -p build; git show ddeb52e7e428a8c977da6bb4c5f7fef72d2292c7:engine/kernels/moe_avx2.cpp > build/before.cpp",
+    "make panel-cpu BASE_CPP=build/before.cpp",
+    "$P panel_orders.py --domain code --slots 1550 4030 --out build/orders",
+    "$P panel_cpu.py gold $L0/build-gold/full.npz $EXT",
+    "$P panel_cpu.py dfly",
+    "$P panel_orders.py --verification build/verification.npz --out build/orders",
+    "$P panel_cpu.py bench standard --repeats 5; $P panel_cpu.py bench code --repeats 5; $P panel_cpu.py bench dfly --repeats 3"
+  ],
+  "artifacts": {
+    "dir": "tracks/hotset/build (ignored on oak-direct). before_target = target.base there; after_target = engine/target/build/target.",
+    "wall_sha256": {
+      "ccx2.log": "bd8e2fc0c0c6cb006358c6127e913c16ce83ce32594e74f378dc24e2f778b0a0",
+      "production2.txt": "422215f96a292b1a52dddbd200d87c51d376366b249ec84812d2d2535d3999fb",
+      "verify-orders.json": "e937ccd9fef8d6d651c06d838bf0601740ad19ffe39e28b741ecec36f30a5a6b",
+      "wall-code.json": "7ba78bfdc4c48a432c42b5321d85403c275fd420cc1d3b6f7db2f7f088c2dc9e",
+      "wall-dfly.json": "fcfd680155b5d321e6b33e74ebf2dd44bdd781de5091f58f4003c4acabf6345b",
+      "wall-standard.json": "ea38bc4a4c054bbc002bad979a64b1de7c9abfa5214d4f66d3990f9f3bbde9ee",
+      "wall.log": "c4471bf5844d1994763360a178b5477d89ac92952977e1d0161aa58796acff8d",
+      "wall-repeat.json": "c1170756b02485dc4e18651104d0178da7514055bd022363b985d287b9209c3b"
+    },
+    "sha256": {
+      "before_target": "490a1a0cc15484818d9daa78b80d57c7b888a7db689f9aa95196736095e942af",
+      "after_target": "439b7e32077faa3e21ebfc5c1d465dfe1ecd7f8f5b34c89196a0aa0f92c5be15",
+      "base.o": "4f741723ad66680ba2e8de3635f5217a380ae86e22a9c3741360d6b803749478",
+      "moe_avx2.o": "be9616f1d46adca763ae1fe33ada98c04d1c98022f4af45f1ff8a3597e0959d8",
+      "profiles.bin": "4eb4add59bef7303907ca12d4bb6d2466223c35555ff751fe54a7060e981478f",
+      "routes.npz": "62acbc94b0a63584ca53ae8fb01f2b3dc49a900fd187d72b72afc80456fb40d9",
+      "real.bin": "c9831e3b05d5044d2c96418af2a4262c5504441d362e4cfe13be7100d4942b48",
+      "draft.bin": "7119ac2848199014700e926ac8301b6908be811f58e46e40d48bdc8939c91874",
+      "panel_cpu": "b9a1845ecc3ebfce337eb5f1e14fa16dd0b08713a8685d0da7e9c87199f3d44d"
+    },
+    "remote_source_matches_index": true,
+    "source_blobs": {
+      "engine/kernels/moe_avx2.cpp": "85cd8e34e5a94bcfb93e998fcabffb59b992c7ed",
+      "tracks/hotset/panel_orders.py": "b2c2a516e5cb33a932dda0aa8fc3a8ea87c1155f",
+      "tracks/hotset/Makefile": "ee74754e949d87aa12a02fe718fed7baa86ae266",
+      "tracks/hotset/verify_block.py": "6479d06ba907b2c817eadfe75e9efdd90c9946c6",
+      "tracks/hotset/panel_cpu.cpp": "b668e70f60ac1a873d3ab179508ac77dbee958d0",
+      "tracks/hotset/panel_cpu.py": "f71f903c621906732903d5041f450e7ee859338e"
+    }
+  }
+}

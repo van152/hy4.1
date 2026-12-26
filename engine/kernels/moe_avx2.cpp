@@ -3,6 +3,9 @@
 #include <cstring>
 #include <immintrin.h>
 #include <type_traits>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace hy4 {
 namespace {
@@ -35,13 +38,13 @@ void round_token(const float* x, float* y) {
     }
 }
 
+// Put each offset-binary nibble at bit 28. Flipping its high bit before
+// sign extension gives exactly [-8,7], including the -8 endpoint.
 inline __m256 unpack(uint32_t w) {
-    // 2^23 has unit ULP; turn offset-binary nibbles into exact floats.
-    auto v = _mm256_srlv_epi32(_mm256_set1_epi32(w),
-                               _mm256_setr_epi32(0,4,8,12,16,20,24,28));
-    auto bits = _mm256_or_si256(_mm256_and_si256(v, _mm256_set1_epi32(15)),
-                                _mm256_set1_epi32(0x4b000000));
-    return _mm256_sub_ps(_mm256_castsi256_ps(bits), _mm256_set1_ps(8388616.f));
+    auto v = _mm256_sllv_epi32(_mm256_set1_epi32(w),
+                               _mm256_setr_epi32(28,24,20,16,12,8,4,0));
+    v = _mm256_xor_si256(v, _mm256_set1_epi32(INT32_MIN));
+    return _mm256_cvtepi32_ps(_mm256_srai_epi32(v,28));
 }
 
 inline float horizontal(__m256 a) {
@@ -56,17 +59,27 @@ inline float horizontal(__m256 a) {
 template<int B>
 inline void dot(const uint32_t* w, const uint16_t* scales, const float* const* xs,
                 float* result) {
+    // Overlap independent scale groups on narrow panels. Each lane still
+    // sees the same 16 FMAs, and scaled groups retire in original order.
+    constexpr int groups = B == 1 ? 3 : B <= 3 ? 2 : 1;
+    static_assert((dim/128) % groups == 0);
     __m256 acc[B]{};
-    for (int g = 0; g < dim/128; ++g) {
-        auto scale = _mm256_set1_ps(bf16(scales[g]));
-        __m256 group[B]{};
-        for (int i = g*16; i < g*16+16; ++i) {
-            auto weight = unpack(w[i]);
-            for (int b = 0; b < B; ++b)
-                group[b] = _mm256_fmadd_ps(weight, _mm256_loadu_ps(xs[b]+8*i), group[b]);
+    for (int g = 0; g < dim/128; g += groups) {
+        __m256 sum[groups][B]{};
+        #pragma GCC unroll 4
+        for (int i = 0; i < 16; ++i) {
+            for (int j = 0; j < groups; ++j) {
+                int word = (g+j)*16+i;
+                auto weight = unpack(w[word]);
+                for (int b = 0; b < B; ++b)
+                    sum[j][b] = _mm256_fmadd_ps(weight, _mm256_loadu_ps(xs[b]+8*word), sum[j][b]);
+            }
         }
-        for (int b = 0; b < B; ++b)
-            acc[b] = _mm256_fmadd_ps(group[b], scale, acc[b]);
+        for (int j = 0; j < groups; ++j) {
+            auto scale = _mm256_set1_ps(bf16(scales[g+j]));
+            for (int b = 0; b < B; ++b)
+                acc[b] = _mm256_fmadd_ps(sum[j][b], scale, acc[b]);
+        }
     }
     for (int b = 0; b < B; ++b) result[b] = horizontal(acc[b]);
 }
@@ -99,16 +112,38 @@ void panel(MoE p, const Job& j, int start, int stop) {
 
 template<bool Down>
 void project(MoE p, int jobs) {
-    // 12 disjoint output stripes per expert, including when the cold union
-    // has only one job. Never split by input columns or token replicas.
-    constexpr int block = 128;
     static constexpr auto kernels = std::array{
         panel<1,Down>, panel<2,Down>, panel<3,Down>, panel<4,Down>,
         panel<5,Down>, panel<6,Down>, panel<7,Down>, panel<8,Down>};
-    static_assert(kernels.size() == max_batch && dim % block == 0);
-    #pragma omp for schedule(static, 1)
+    static_assert(kernels.size() == max_batch);
+
+#ifdef _OPENMP
+    if (p.jobs[jobs-1].count == 1) {
+        // Uniform cost (Plan puts singletons first): give each worker one
+        // contiguous span of cache lines, not 12 cyclic stripes per expert.
+        constexpr int rows = 16;
+        static_assert(dim % rows == 0);
+        int id = omp_get_thread_num(), team = omp_get_num_threads();
+        int units = jobs*(dim/rows);
+        int begin = (units*id/team)*rows, end = (units*(id+1)/team)*rows;
+        while (begin < end) {
+            const auto& j = p.jobs[begin/dim];
+            int row = begin%dim, length = std::min(dim-row, end-begin);
+            kernels[j.count-1](p, j, row, row+length);
+            begin += length;
+        }
+        #pragma omp barrier
+        return;
+    }
+#endif
+
+    // Start the widest buckets first; the cheap singleton stripes absorb
+    // the tail. Each stripe still owns all input columns and all live rows.
+    constexpr int block = 128;
+    static_assert(dim % block == 0);
+    #pragma omp for schedule(dynamic, 1)
     for (int n = 0; n < jobs*(dim/block); ++n) {
-        const auto& j = p.jobs[n/(dim/block)];
+        const auto& j = p.jobs[jobs-1-n/(dim/block)];
         int row = (n % (dim/block))*block;
         kernels[j.count-1](p, j, row, row+block);
     }
@@ -145,7 +180,7 @@ void cpu_grouped(MoE p, const std::vector<int>& offsets, const uint16_t* mask, i
                 }
             }
         }
-        #pragma omp for
+        #pragma omp for nowait
         for (int t = 0; t < batch; ++t) {
             auto y = p.out+t*dim;
             std::fill_n(y,dim,0.f);
@@ -187,7 +222,7 @@ void cpu_moe(const Plan& plan, MoE p) {
                     round_token(p.mid+i*dim,p.mid+i*dim);
         }
         project<true>(p, int(plan.jobs.size()));
-        #pragma omp for collapse(2)
+        #pragma omp for collapse(2) nowait
         for (int t = 0; t < plan.batch; ++t)
             for (int d = 0; d < dim; d += 64) {
                 float acc[64]{};
