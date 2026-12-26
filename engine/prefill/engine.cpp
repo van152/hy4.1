@@ -13,14 +13,20 @@ constexpr int Q = 32, wide = 64*256, dense = 13824;
 
 // Only full W4/Q8 sessions use turbo by default. HY4_PP_TURBO=0 opts out.
 bool use_turbo(Weights w, const Context& c, int first, int end, bool audit) {
+    if (audit || first || end != layers || c.format != KVFormat::q8_0_v1 ||
+        w.m.placement().cold_format != ColdFormat::w4) return false;
     auto flag = std::getenv("HY4_PP_TURBO");
 #ifdef HY4_TURBO_HIP
-    bool enabled = !flag || !std::strcmp(flag,"1");
+    if (flag && std::strcmp(flag,"1")) return false;
+    // The opposite-architecture device images contain stubs, not fallbacks.
+    hipDeviceProp_t local{}, peer{};
+    HY4_HIP(hipGetDeviceProperties(&local,0));
+    HY4_HIP(hipGetDeviceProperties(&peer,1));
+    return !std::strncmp(local.gcnArchName,"gfx1201",7) &&
+           !std::strncmp(peer.gcnArchName,"gfx906",6);
 #else
-    bool enabled = flag && !std::strcmp(flag,"1"); // grouped CPU only
+    return flag && !std::strcmp(flag,"1"); // grouped CPU only
 #endif
-    return enabled && !audit && !first && end == layers && c.format == KVFormat::q8_0_v1 &&
-           w.m.placement().cold_format == ColdFormat::w4;
 }
 string prefix(int i) { return "model.layers."+to_string(i)+"."; }
 

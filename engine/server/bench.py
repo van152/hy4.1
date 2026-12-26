@@ -1,4 +1,4 @@
-"""Direct serve-text latency on the same uncached chat prompts as sse_probe."""
+"""Uncached serve-text: SSE speed prompts or full answers for quality review."""
 import argparse
 import asyncio
 import json
@@ -7,7 +7,23 @@ from time import perf_counter
 
 from .backend import PROFILES, Worker
 from .codec import EOS, HyCodec, parse
-from .sse_probe import MODEL, PROMPTS
+from .sse_probe import MODEL, PROMPTS as SPEED_PROMPTS
+
+# Same Fib, LIS, quadratic and Rayleigh prompts; allow the answers to finish.
+# Negation is one quality category, checked in both languages.
+PROMPTS = dict(SPEED_PROMPTS,
+               rates="Two pipes can fill a tank in 6 hours and 4 hours respectively. "
+                     "A drain can empty it in 12 hours. Starting empty with all three open, "
+                     "how long until the tank is full? Show the net rate and the answer briefly.",
+               negative_zh="并非每位学生都提交了作业。能否由此推出‘没有学生提交作业’？用一句中文说明。",
+               negative_en="Not all of the lights are on. Does that imply that none of the lights "
+                           "are on? Answer in one sentence.")
+HARD = {
+    "code": (("code", 192), ("lis", 256)),
+    "math": (("rates", 512), ("math", 640)),
+    "zh": (("zh", 1024), ("negative_zh", 128)),
+    "en": (("negative_en", 128),),
+}
 
 
 async def turn(worker, codec, domain, limit):
@@ -44,10 +60,10 @@ async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target")
     parser.add_argument("model")
-    parser.add_argument("profile", choices=(*PROFILES, "all"))
+    parser.add_argument("profile", choices=(*PROFILES, "all", "hard"))
     parser.add_argument("capacity", type=int)
     args = parser.parse_args()
-    profiles = ("code", "math", "zh", "en") if args.profile == "all" else (args.profile,)
+    profiles = tuple(HARD) if args.profile in ("all", "hard") else (args.profile,)
     codec = HyCodec(args.model)
     worker = await Worker.launch([args.target, args.model, "serve-text", str(args.capacity),
                                   "--profile", profiles[0]], args.capacity)
@@ -56,9 +72,14 @@ async def main():
         for profile in profiles:
             if profile != worker.profile:
                 await worker.morph(profile)
-            domains = ("code", "lis") if profile == "code" else (profile if profile in PROMPTS else "code",)
-            for domain in domains:
-                row = await turn(worker, codec, domain, 96 if domain == "code" else 64)
+            if args.profile == "hard":
+                cases = HARD[profile]
+            elif profile == "code":
+                cases = (("code", 96), ("lis", 64))
+            else:
+                cases = ((profile, 64),) if profile in SPEED_PROMPTS else (("code", 96),)
+            for domain, limit in cases:
+                row = await turn(worker, codec, domain, limit)
                 print(json.dumps(row, ensure_ascii=False), flush=True)
         status = Path(f"/proc/{worker.proc.pid}/status").read_text().splitlines()
         rss = next(int(line.split()[1]) for line in status if line.startswith("VmRSS:"))

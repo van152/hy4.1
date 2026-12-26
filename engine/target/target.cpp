@@ -156,14 +156,15 @@ struct Stage {
         if (r.trace && i < 3) r.dump(tag(i)+"index_q",a.index_q.p,2048);
     }
 
-    bool matrix_code() const {
+    bool matrix_profile() const {
         auto scope = DecodeScope::current;
+        const auto& profile = w.m.placement().expert_profile;
         return matrix && !cache.image.height && scope && scope->policy.fast &&
-               w.m.placement().expert_profile == "code";
+               (profile == "code" || profile == "math");
     }
 
     bool use_matrix(const Run& r) const {
-        return r.k >= 5 && !r.profile && !r.trace && matrix_code();
+        return r.k >= 5 && !r.profile && !r.trace && matrix_profile();
     }
 
     void wide_linear(const Run& r, const string& path, const float* x, float* y, int rows, int cols) {
@@ -320,7 +321,7 @@ struct Stage {
         bool decode = history && !r.profile && !r.trace;
         // Keep the FP32 and matrix captures disjoint across profile changes.
         // A one-off partial verifier must not pay graph instantiation costs.
-        bool accelerated = matrix_code();
+        bool accelerated = matrix_profile();
         auto fused = decode && graphs && accelerated && r.k == batch ? &full[i] : nullptr;
         bool dynamic = decode && (fused || !cache.layer[i]->dsa);
         Tile* tile = fused;
