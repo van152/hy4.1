@@ -234,9 +234,8 @@ class Service:
                 result = await self.worker.morph(data["profile"])
                 return await http.reply(200, result)
             adapter = parse_messages if http.messages else parse
-            chat = await asyncio.to_thread(adapter, data, self.model)
-            if chat.image is not None and not getattr(self.worker, "vision", False):
-                raise RuntimeError("Vision worker unavailable")
+            chat = await asyncio.to_thread(adapter, data, self.model,
+                                           vision=getattr(self.worker, "vision", False))
             def cancelled():
                 return http.writer.is_closing() or http.reader.exception() is not None
             prompt = await asyncio.to_thread(prepare, chat, self.codec, self.worker.capacity,

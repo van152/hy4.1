@@ -28,6 +28,7 @@ class Worker:
             info = loads(await self._read(120))
             if info["capacity"] != capacity or await self._read() != f"ready {capacity}":
                 raise RuntimeError("Target capacity mismatch")
+            self.info = info
             self.profile = info.get("profile")
             if "profile" in info or "profile_epoch" in info:
                 epoch = info.get("profile_epoch")

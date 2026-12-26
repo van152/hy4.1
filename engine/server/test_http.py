@@ -416,6 +416,18 @@ class HTTPTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(worker.ready)
         self.assertEqual(await run("helloAB"), 0)
 
+    async def test_text_only(self):
+        from unittest.mock import patch
+        chat = dict(type="image_url", image_url={"url": "data:image/png;base64,AAAA"})
+        msg = dict(type="image", source=dict(type="base64", media_type="image/png", data="AAAA"))
+        with patch("engine.server.vision.image_bytes", side_effect=AssertionError("decoded image")):
+            for path, part in [("/v1/chat/completions", chat), ("/v1/messages", msg)]:
+                body = request(messages=[dict(role="user", content=[part])], max_tokens=4)
+                status, _, data = await self.send(body, path)
+                self.assertEqual(status, 400)
+                self.assertIn("Images disabled", json.loads(data)["error"]["message"])
+        self.assertEqual(self.worker.calls, 0)
+
     @unittest.skipUnless(os.getenv("HY4_TEST_CPU"), "Optional compiled CPU worker")
     async def test_native_profile(self):
         fixture = Path(os.environ["HY4_TEST_CPU"]).resolve()
@@ -467,6 +479,27 @@ class HTTPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(last["choices"][0]["message"]["content"], "Hello, ")
         self.assertEqual(last["usage"]["prompt_tokens_details"]["cached_tokens"], 0)
         self.assertTrue(worker.ready)
+
+    @unittest.skipUnless(os.getenv("HY4_TEST_MODEL") and os.getenv("HY4_TEST_CPU"),
+                         "Optional tokenizer and compiled test_decode fixture")
+    async def test_spec_probe(self):
+        from engine.server.sse_probe import MODEL, PROMPTS, probe
+        model = os.environ["HY4_TEST_MODEL"]
+        fixture = Path(os.environ["HY4_TEST_CPU"]).resolve()
+        self.assertEqual(fixture.stem, "test_decode")
+        worker = await Worker.launch([str(fixture), model, "serve", "256", "--profile", "code"], 256)
+        self.addAsyncCleanup(worker.close)
+        self.app.worker, self.app.model = worker, MODEL
+        self.app.codec = await asyncio.to_thread(HyCodec, model)
+        for domain in PROMPTS:
+            rows = [await asyncio.to_thread(probe, self.port, api, domain, 17)
+                    for api in ("openai", "anthropic")]
+            self.assertEqual(rows[0]["input_tokens"], rows[1]["input_tokens"])
+            self.assertEqual(rows[0]["text_sha256"], rows[1]["text_sha256"])
+            for row in rows:
+                self.assertEqual(row["output_tokens"], 5)
+                self.assertGreater(row["post_first_tok_s"], 0)
+                self.assertLess(row["ttft_ms"], row["wall_ms"])
 
     async def test_messages_tools_thinking_and_replay(self):
         self.worker.text = "原因🙂"+END_THINK+"正文"+MULTI

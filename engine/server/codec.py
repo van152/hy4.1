@@ -57,7 +57,7 @@ def fields(obj, allowed):
         raise Invalid("Unsupported field: " + min(extra)[:80])
 
 
-def messages(raw, images):
+def messages(raw, images, vision=True):
     require(isinstance(raw, list) and 0 < len(raw) <= 256, "Expected 1..256 messages")
     pending, seen = set(), set()
     for i, m in enumerate(raw):
@@ -82,6 +82,7 @@ def messages(raw, images):
             has_image = False
             for j, part in enumerate(content):
                 if isinstance(part, dict) and part.get("type") == "image_url":
+                    require(vision, "Images disabled on text-only worker")
                     require(role == "user" and not images, "Expected one user image")
                     from .vision import image_bytes
                     images.append(image_bytes(part))
@@ -159,7 +160,7 @@ def validate_schema(schema):
         raise Invalid("Invalid tool schema") from exc
 
 
-def parse(data, model):
+def parse(data, model, *, vision=True):
     fields(data, "model messages tools tool_choice reasoning_effort chat_template_kwargs "
                  "max_completion_tokens max_tokens stop stream stream_options n temperature")
     require(data.get("model") == model, "Unknown model")
@@ -215,7 +216,7 @@ def parse(data, model):
         tools, schemas = [], {}
     images = []
     template = dict(kwargs, reasoning_effort=effort, tools=tools,
-                    messages=messages(data.get("messages"), images), add_generation_prompt=True)
+                    messages=messages(data.get("messages"), images, vision), add_generation_prompt=True)
     return Chat(template, schemas, limit, tuple(stops), stream, usage, images[0] if images else None)
 
 

@@ -1,12 +1,14 @@
 """Single-sequence greedy Hy4.1 Chat / Messages (one inline PNG/JPEG, 1 MiB total JSON) on 127.0.0.1. On oak-direct use
-bash engine/target/run.sh serve [capacity] for a guarded 30s smoke. Reuse
+bin/hy4-server --text-only --profile code for a guarded W4 text smoke. Reuse
 requires the same trusted X-Hy-Session header and reasoning_effort.
 With --profile NAME --allow-profile-morph, POST {"profile":"zh"} as JSON to /v1/expert-profile
 between requests to replace the resident profile (invalidates prefix reuse).
 """
 import argparse
 import asyncio
+import json
 import os
+import sys
 from pathlib import Path
 
 from .backend import PROFILES, Worker
@@ -21,6 +23,8 @@ async def main():
     p.add_argument("--port", type=int, default=8080)
     p.add_argument("--capacity", type=int, default=4096)
     p.add_argument("--profile", choices=PROFILES, action="append")
+    p.add_argument("--text-only", action="store_true",
+                   help="reject images and use the smaller W4 text worker budget")
     p.add_argument("--allow-profile-morph", action="store_true",
                    help="enable trusted loopback profile changes while idle")
     args = p.parse_args()
@@ -38,13 +42,23 @@ async def main():
     if not 2 <= args.capacity <= 131072:
         p.error("capacity must be 2..131072")
     codec = HyCodec(args.model)
-    command = [str(args.target.resolve()), str(args.model), "serve", str(args.capacity)]
+    mode = "serve-text" if args.text_only else "serve"
+    command = [str(args.target.resolve()), str(args.model), mode, str(args.capacity)]
     if args.profile:
         command += ["--profile", args.profile]
     worker = await Worker.launch(command, args.capacity)
     try:
         if worker.profile != args.profile:
             raise RuntimeError("Target profile mismatch")
+        if worker.info.get("vision") is not (not args.text_only):
+            raise RuntimeError("Target vision capability mismatch")
+        if worker.info.get("resident_draft") is not True or worker.info.get("fusion") != "post":
+            raise RuntimeError("Expected resident post-norm DFly")
+        fields = ("profile", "topology", "cold_format", "cores", "capacity", "chunk", "vision",
+                  "greedy", "veff", "fusion", "resident_draft", "draft_policy", "check_serial",
+                  "kv", "mla_bytes", "kv_credit", "reinvest", "expert_slots", "host_slack")
+        print("hy4 target:", json.dumps({k: worker.info.get(k) for k in fields}),
+              file=sys.stderr, flush=True)
         service = Service(worker, codec, allow_profile_morph=args.allow_profile_morph)
         async with await service.listen(args.port) as listener:
             print("hy_v4 ready:", listener.sockets[0].getsockname(), flush=True)
