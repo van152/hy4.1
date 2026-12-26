@@ -1,20 +1,28 @@
 #!/usr/bin/env bash
-# Ultra-fast real-machine speed + quality sanity bench for hy4-infra (12 cores, Q8 KV).
-# Usage: ./scripts/fast_bench.sh [build/target_path] [profile]
+# Direct, uncached serve-text; use the same launcher as the loopback server.
 set -euo pipefail
-
-BIN="${1:-engine/target/build/target}"
-PROFILE="${2:-code}"
-MODEL="${HY4_MODEL:-/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4}"
-
-export PATH="/mnt/z/aiproject/qwen4-infra2/rocm102/bin:$PATH"
-export LD_LIBRARY_PATH="/mnt/z/aiproject/qwen4-infra2/rocm102/lib:${LD_LIBRARY_PATH:-}"
-export HY4_SAFE_CORES="${HY4_SAFE_CORES:-12}"
-export HY4_KV="${HY4_KV:-q8_0}"
-export HY4_GREEDY="${HY4_GREEDY:-device}"
-export GPU_MAX_HW_QUEUES="${GPU_MAX_HW_QUEUES:-1}"
-
-echo "=== HY4 FAST LIVE BENCH (cores=$HY4_SAFE_CORES kv=$HY4_KV profile=$PROFILE) ==="
-flock -x /home/oak/aiproj_linux/qwen4-infra2-cache/gpu.lock \
-  timeout 120s taskset -c 0-11 "$BIN" "$MODEL" spec 48 --profile "$PROFILE" \
-  "def fibonacci(n):\n    if n <= 1:\n"
+root=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+source "$root/engine/server/launch.sh"
+if [[ ${1:-} == -h || ${1:-} == --help ]]; then
+    cat <<'HELP'
+Usage: scripts/fast_bench.sh [TARGET] [code|math|zh|en|all] [CAPACITY]
+Defaults: engine/target/build/target, code (Fib96 + LIS64), 4096.
+  scripts/fast_bench.sh all
+  scripts/fast_bench.sh code 32768
+Each case uses a fresh prompt. "all" changes expert profiles on one load.
+HELP
+    exit 0
+fi
+case ${1:-} in
+    code|math|zh|en|all) set -- "$root/engine/target/build/target" "$@" ;;
+esac
+(( $# <= 3 )) || usage_error 'too many arguments'
+[[ $HY4_SAFE_CORES == 12 ]] || usage_error 'fast_bench requires 12 physical cores'
+target=${1:-$root/engine/target/build/target}
+profile=${2:-code}
+capacity=${3:-${HY4_CAPACITY:-4096}}
+model=${HY4_MODEL:-${MODEL:-/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4}}
+[[ $target == /* ]] || target="$PWD/$target"
+[[ $model == /* ]] || model="$PWD/$model"
+number "$capacity" 131072 || usage_error 'bad capacity'
+run_worker "$python" -m engine.server.bench "$target" "$model" "$profile" "$capacity"

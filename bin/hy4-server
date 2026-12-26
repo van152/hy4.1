@@ -1,20 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
-source "$root/control/launch.sh"
+source "$root/engine/server/launch.sh"
 model=${MODEL:-/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4}
 port=8080
 capacity=4096
 morph=()
 text_args=()
+if [[ $HY4_SAFE_CORES == 12 ]]; then text_args=(--text-only); fi
 while (( $# )); do
     case $1 in
         -h|--help)
             cat <<'HELP'
-Usage: hy4-server [--model DIR] [--port 8080] [--capacity 4096] [--text-only]
+Usage: hy4-server [--model DIR] [--port 8080] [--capacity 4096] [--text-only|--vision]
                   [--profile global|code|math|zh|en|chat|code_zh] [--allow-profile-morph]
-W4 text: hy4-server --text-only --profile code   (no image support or ViT budget)
-Defaults: HY4_KV=q8_0 HY4_REINVEST=1 HY4_GREEDY=device (profiled W4: span)
+12-core default: --text-only --profile code. Use --profile math, zh or en
+for other workloads, or --vision for the image-capable worker.
+Profiled W4 text: Q8_0 KV, device greedy, span DFly, SWA graphs (HY4_GRAPH=0 opts out).
 HY4_DRAFT=auto|always|off: causal bypass, no bypass, or same-residency serial.
 HY4_DRAFT=check with --text-only verifies every emitted ID against a fresh K1
 pass on the same load (no prefix reuse; not for benchmarking TTFT).
@@ -22,15 +24,16 @@ HY4_SERVER_STATS=1 logs per-turn decode counters to stderr (no token IDs).
 Profile changes via POST /v1/expert-profile require explicit opt-in.
 Loopback Chat and Messages on oak-direct. One sequence, no authentication.
 Prebuilt smoke: HY4_SAFE_CORES=12 (CPU 0-11), shared GPU lock, 120s including load.
-4K profiled W4 --text-only (A0, q8_0): HY4_BASE_SLOTS=1400,4150 by default.
+A0 W4 text Q8_0 GPU slot caps: 4K 1400,4150; 32K 1280,4150 (HY4_BASE_SLOTS overrides).
 HY4_SAFE_CORES=9 or 10 selects the legacy 30s launcher.
-MODEL defaults to /mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4; PYTHON to python3.
+MODEL defaults to /mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4; PYTHON to .venv/bin/python or python3.
 HELP
             exit 0 ;;
         --version) exec git -C "$root" rev-parse HEAD ;;
         --profile) select_profile "${2:-}" ;;
         --profile=*) select_profile "${1#*=}"; shift; continue ;;
         --text-only) text_args=(--text-only); shift; continue ;;
+        --vision) text_args=(); shift; continue ;;
         --allow-profile-morph) morph=(--allow-profile-morph); shift; continue ;;
         --model) model=${2:-}; [[ -n $model ]] || usage_error 'missing model' ;;
         --port) port=${2:-}; number "$port" 65535 || usage_error 'bad port' ;;
@@ -40,6 +43,11 @@ HELP
     shift 2
 done
 validate_profile
+if (( ${#text_args[@]} && ! ${#profile_args[@]} )) &&
+   [[ $HY4_SAFE_CORES == 12 && ${HY4_TOPOLOGY:-A0} == A0 && ${HY4_COLD_FORMAT:-w4} == w4 &&
+      -z ${HY4_EXPERT_ORDER:-}${HY4_EXPERT_MAP:-}${HY4_RANKS:-} ]]; then
+    select_profile code
+fi
 (( ! ${#morph[@]} || ${#profile_args[@]} )) || usage_error 'morph requires a profile'
 if (( ${#morph[@]} )) && [[ ${HY4_COLD_FORMAT:-w4} != w4 ]]; then
     usage_error 'morph requires w4 cold experts'
@@ -50,37 +58,12 @@ fi
 [[ $model == /* ]] || model="$PWD/$model"
 cd "$root"
 target="$root/engine/target/build/target"
-server=("${PYTHON:-python3}" -m engine.server --model "$model" --target "$target"
+server=("$python" -m engine.server --model "$model" --target "$target"
         --port "$port" --capacity "$capacity" "${profile_args[@]}" "${morph[@]}" "${text_args[@]}")
-export HY4_SAFE_CORES=${HY4_SAFE_CORES:-12}
 case $HY4_SAFE_CORES in
     9|10) launch "$model" "${server[@]}"; exit ;;
     12) ;;
     *) usage_error 'HY4_SAFE_CORES must be 9, 10 or 12' ;;
 esac
 
-# target starts with all 12 physical cores visible, then pins its own
-# loader and decode teams. build/safe would pre-bind libgomp to one CPU.
-[[ -x $target ]] || blocked 'run make -C engine/target first'
-[[ -r $model/config.json && -r $model/model.safetensors.index.json ]] ||
-    blocked "missing checkpoint metadata: $model"
-rocm=/mnt/z/aiproject/qwen4-infra2/rocm102
-export PATH="$rocm/bin:$PATH" LD_LIBRARY_PATH="$rocm/lib:${LD_LIBRARY_PATH:-}"
-export HY4_KV=${HY4_KV:-q8_0} GPU_MAX_HW_QUEUES=${GPU_MAX_HW_QUEUES:-1}
-# On oak the unconstrained 4K layout can miss the physical VRAM reserve
-# during load. Cap the named profile, never relax the loader's reserve.
-if (( ${#text_args[@]} && ${#profile_args[@]} && capacity == 4096 )) &&
-   [[ $HY4_KV == q8_0 && ${HY4_TOPOLOGY:-A0} == A0 && ${HY4_COLD_FORMAT:-w4} == w4 ]]; then
-    export HY4_BASE_SLOTS=${HY4_BASE_SLOTS:-1400,4150}
-fi
-unset KMP_AFFINITY GOMP_CPU_AFFINITY OMP_NUM_THREADS OMP_PLACES OMP_PROC_BIND
-export -f idle
-exec flock -x /home/oak/aiproj_linux/qwen4-infra2-cache/gpu.lock timeout 120s \
-    taskset -c 0-11 bash -euc '
-        # Busy counters can still cover the previous lock holder.
-        for attempt in {1..5}; do
-            if idle; then exec "$@"; fi
-            sleep 0.5
-        done
-        exit 75
-    ' _ "${server[@]}"
+run_worker "${server[@]}"

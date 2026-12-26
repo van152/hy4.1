@@ -19,6 +19,7 @@ PROMPTS = {
            "Return just the length. Code only.",
     "math": "Solve x^2 - 5x + 6 = 0 by factoring. Show each step.",
     "zh": "为什么天空在白天看起来是蓝色的，而日落时却是红色的？",
+    "en": "Why is the sky blue during the day and red at sunset?",
     "structured": 'Continue the JSONL series, no commentary:\n{"id":1,"value":1}\n{"id":2,"value":2}\n',
 }
 
