@@ -1,6 +1,7 @@
 #include "engine.hpp"
 #include "../target/measure.hpp"
 #include <iomanip>
+#include <time.h>
 
 namespace {
 using namespace hy4;
@@ -54,11 +55,17 @@ void run(Weights weights, const vector<int>& ids, int batch, int lo, int hi, Pol
     }
     if (save) out.close();
     int token = -1;
+    uint64_t argmax_ns = 0;
     if (hi==layers) {
         if (result.size()!=size_t(parity?n:1)*vocab) throw std::logic_error("logit size");
         for (float v : result) if (!std::isfinite(v)) throw std::runtime_error("logit not finite");
         auto row = result.end()-vocab;
         token = int(std::max_element(row,result.end())-row);
+        // Linux CLOCK_MONOTONIC is shared with the driver's monotonic_ns().
+        // Record readiness before writing logits or blocking on the log pipe.
+        timespec stamp{};
+        if (clock_gettime(CLOCK_MONOTONIC,&stamp)) throw std::runtime_error("monotonic clock");
+        argmax_ns = uint64_t(stamp.tv_sec)*1000000000 + stamp.tv_nsec;
     }
     double us = elapsed(start);
     if (!result.empty()) {
@@ -72,8 +79,10 @@ void run(Weights weights, const vector<int>& ids, int batch, int lo, int hi, Pol
     if (s.hits[0]+s.hits[1]+s.hits[2]!=expected)
         throw std::logic_error("incomplete MoE");
     cout << "{\"run\":\"" << label << "\",\"first\":" << lo << ",\"end\":" << hi
+         << ",\"batch\":" << batch << ",\"policy\":\""
+         << (policy == Policy::cpu ? "cpu" : policy == Policy::split ? "split" : "stream") << '"'
          << ",\"n\":" << n << ",\"blocks\":" << chunks << ",\"init_ms\":" << init_ms
-         << ",\"wall_us\":" << us << ",\"first_token\":" << token
+         << ",\"wall_us\":" << us << ",\"first_token\":" << token << ",\"argmax_ns\":" << argmax_ns
          << ",\"dsa_ranked\":" << s.sparse << ",\"swa_evicted\":" << s.evicted
          << ",\"checked_dsa\":" << s.checked_dsa << ",\"checked_swa\":" << s.checked_swa
          << ",\"max_mla_abs\":" << s.max_mla_error
@@ -130,7 +139,9 @@ int main(int argc, char** argv) try {
          << p.gpu_experts[0] << ',' << p.gpu_experts[1] << "],\"expert_slots\":["
          << p.gpu_slots[0] << ',' << p.gpu_slots[1] << "],\"kv\":\"" << name(layout.format)
          << "\",\"cold_format\":\"" << (p.cold_format == ColdFormat::mixedbit ? "mixedbit" : "w4")
-         << "\",\"host_bytes\":" << p.host_bytes << "}\n";
+         << "\",\"gpu_pci\":[\"" << gpu_info(0).pci << "\",\"" << gpu_info(1).pci << "\"]"
+         << ",\"host_bytes\":" << p.host_bytes << ",\"host_charge\":" << p.host_charge
+         << ",\"host_limit\":" << budget.host_limit << "}\n";
     affinity.restore();
     Weights w{catalog,model};
     if (mode=="parity") {
