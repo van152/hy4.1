@@ -1,1 +1,0 @@
-Continue from where you hit the step limit. Finish verifying your `oracle/` golden fixtures & `docs/model_spec.md`, write `control/ledger/L0-oracle-and-spec.json`, commit to `exp/L0-oracle-and-spec`, and push to `origin`.

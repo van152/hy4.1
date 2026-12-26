@@ -1,1 +1,0 @@
-Continue from where you hit the step limit. Finish running the full C++/Python/dual-arch AMD IR verification suite, write `control/ledger/L20-grand-unification-v2.json`, and commit cleanly to `exp/L20-grand-unification-v2`.

@@ -1,1 +1,0 @@
-Continue from where you hit the step limit. Wrap up cleanly within 20 minutes: finish running `bench/offline_gate.py` + dual-arch AMD IR + Python/C++/PowerShell tests, update `HANDOFF.md`, `SCOREBOARD.md`, and `docs/MORNING-QUICKSTART.md`, write `control/ledger/L28-final-unification-v3.json`, and commit cleanly to `exp/L28-final-unification-v3`.
