@@ -1,15 +1,44 @@
 #pragma once
 #include "expert_plan.hpp"
 #include <cstring>
+#ifdef __HIP_PLATFORM_AMD__
+#include <hip/hip_runtime_api.h>
+#endif
 
 namespace hy4 {
+
+// One aligned intermediate group: exact W4 rows for gate + up and
+// matching columns of down. No shared scales cross the chosen boundary.
+struct Sketch {
+    uint32_t gu[256][192];
+    uint16_t gu_scale[256][12];
+    uint32_t down[1536][16];
+    uint16_t down_scale[1536];
+};
+static_assert(sizeof(Sketch)*12 == 3649536);
+
+struct SketchWork {
+    struct Route { int index; float gain; } routes[8];
+    float mid[8][128], merged[8][1536];
+    unsigned uses;
+};
 
 // Decode and bulk share BF16 projections. Identify the exact router by
 // its allocation, not merely by shape. Pointers live until Model teardown.
 struct RouterTap {
     const float* bias;
     unsigned* hits;
+    const int8_t* owner;
+    int keep;
+    unsigned frame = 0;
+    const int* index = nullptr;
+    const Sketch* bank = nullptr;
+    SketchWork* work = nullptr;
 };
+#ifdef __HIP_PLATFORM_AMD__
+// Called before layer zero; run the returned work on the Engram producer.
+std::function<void()> prepare_vii(const Placement&, hipStream_t);
+#endif
 RouterTap router_tap(const void* weight);
 
 // Flattened logical IDs, not offsets into a particular layer's shard.

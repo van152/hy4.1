@@ -58,8 +58,33 @@ inline void check_policy(const Budget& b) {
 // metadata. Loader readers have retired before the first idle window.
 constexpr size_t morph_workspace = 2*expert_bytes+4*MiB;
 
+// Each shadow has one idle host and one idle VII panel. The small
+// staging ring, unlike the shadows, is recycled on every decode block.
+constexpr size_t vii_batch = 12;
+inline size_t vii_shadows() {
+    const char* flag = std::getenv("HY4_ASYNC_VII");
+    if (!flag || std::string_view(flag) == "0") return 0;
+    if (std::string_view(flag) != "1")
+        throw std::invalid_argument("HY4_ASYNC_VII: 0 | 1");
+    auto arg = std::getenv("HY4_PROMOTE_VII");
+    return arg ? std::min<size_t>(96,std::strtoul(arg,nullptr,10)) : 0;
+}
+
+inline size_t sketch_slots() {
+    auto arg = std::getenv("HY4_SKETCH");
+    if (!arg) return 0;
+    char* end;
+    auto n = std::strtoul(arg,&end,10);
+    if (end == arg || *end || n > 4096)
+        throw std::invalid_argument("HY4_SKETCH: expected 0..4096");
+    return n;
+}
+
 inline size_t loader_workspace(const Budget& b, size_t ring_bytes) {
-    return b.expert_profile.empty() ? ring_bytes : std::max(ring_bytes,morph_workspace);
+    if (b.expert_profile.empty()) return ring_bytes;
+    size_t n = vii_shadows();
+    size_t shadow = n ? (n+2*vii_batch)*expert_bytes+2*MiB : 0;
+    return std::max(ring_bytes,morph_workspace+shadow);
 }
 
 inline size_t ram_limit(const Budget& b) {
@@ -99,12 +124,16 @@ inline size_t expert_room(const Budget& b, int device, size_t hot,
     // to a slot ceiling. Otherwise even a low deployment cap loses slots.
     size_t held = !b.expert_profile.empty() && b.topology == Topology::A0 &&
                   !b.reinvest && device == 0 ? b.kv_credit : 0;
-    // Short A0 text runs leave >1 GiB per card at READY with the CLI's
-    // 512 MiB driver allowance. Reclaim only part of that allowance, not
-    // the physical reserve, KV budget or deployment caps.
+    // L40 left ~100/55 MiB above the 768 MiB READY floor. Spend
+    // another 48/16 MiB of driver allowance, never the physical reserve.
     size_t overhead = b.gpu_overhead;
-    if (reclaim(b) && overhead == 512*MiB) overhead -= 192*MiB;
-    for (size_t charge : {b.gpu_reserve.at(device),overhead,hot,held}) {
+    if (reclaim(b) && overhead == 512*MiB) overhead -= (device ? 208 : 240)*MiB;
+    // Separate sketch allocations on gfx1201 exhausted the load-time
+    // physical reserve at the tight W4-only cut. Keep driver headroom.
+    const size_t n = sketch_slots();
+    size_t cache = device ? vii_shadows()*expert_bytes : 0;
+    if (!device && n) cache = n*(expert_bytes/12)+80*MiB;
+    for (size_t charge : {b.gpu_reserve.at(device),overhead,hot,held,cache}) {
         if (free < charge)
             throw std::runtime_error("GPU "+std::to_string(device)+" insufficient VRAM");
         free -= charge;
