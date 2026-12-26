@@ -9,6 +9,9 @@ using Stream = hipStream_t;
 
 struct Tokens { int id[max_batch]; };
 
+struct PhraseScore;
+void score_phrase(const float* logits, Tokens ids, PhraseScore* out, int k, Stream s);
+void publish_router(const float* packet, float* host, int k, Stream s);
 void greedy_reduce_rows(const float* logits, GreedyKey* tiles, GreedyKey* out, int k, Stream s);
 void lookup_rows(BF table, Tokens ids, uint16_t* rows, int k, Stream s, int pos, int* position);
 void expand_rows(BF rows, Tokens ids, float* streams, int k, Stream s, int pos, int* position,
@@ -16,8 +19,8 @@ void expand_rows(BF rows, Tokens ids, float* streams, int k, Stream s, int pos, 
 void screen_mask(const float* logits, Tokens ids, unsigned* rejected, int k, Stream s);
 void embed(BF table, Tokens ids, float* streams, int k, Stream s, int pos = 0, int* position = nullptr,
            const float* image = nullptr, int first = 0);
-void swa_rope(float* q, const float* kv, float* cache, const float* angles,
-              const int* position, Stream s);
+void swa_rope(float* q, const float* kv, void* cache, KVFormat format, int rows,
+              const float* angles, const int* position, int k, Stream s);
 void bf_linear(BF weight, const float* x, float* y, int rows, int cols, int k,
                Stream s, BF bias = nullptr);
 void rms(float* data, BF weight, int cols, int stride, int k, Stream s,
