@@ -1,0 +1,213 @@
+{
+  "lane": "L38-hugepages-prefill-and-hip-vit-server",
+  "branch": "exp/L38-hugepages-prefill-and-hip-vit-server",
+  "base": "56e285ad5f5e734320af88f72f5866e2728868dc",
+  "code_commit": "aac3173c5e133f5d2c6d3d086c152baf447b7521",
+  "status": "PARTIAL: live HIP loopback passed on both APIs. Real W4 THP samples failed replay parity; no verified peak RSS for these runs. Incomplete 32K; no TTFT or recall claim.",
+  "host": {
+    "name": "oak-direct",
+    "date_local": "2026-12-26 +08:00",
+    "worktree": "/mnt/z/aiproject/hy4-infra/wt/L38-hugepages-prefill-and-hip-vit-server",
+    "model": "/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4",
+    "devices": ["RX 9070 XT gfx1201", "Radeon VII gfx906"],
+    "toolchain": "/mnt/z/aiproject/qwen4-infra2/rocm102",
+    "kv": "q8_0",
+    "cpu": "HY4_SAFE_CORES=9 taskset -c 0-8,12-20; native safe verified 1ff1ff and singleton OpenMP places 0..8. No delegated user cpuset; process affinity, not a cpuset-isolation claim.",
+    "gpu": "engine/core/gpu_idle.sh before + inside flock -x /home/oak/aiproj_linux/qwen4-infra2-cache/gpu.lock timeout 60s. Each card <3072 MiB and <=30% busy. No system THP changes.",
+    "memory": "systemd-run --user --scope MemoryHigh=56G MemoryMax=57G MemorySwapMax=0. Read back 60129542144/61203283968/0 bytes. This ceiling and admission charge are not measured process peak RSS."
+  },
+  "artifacts_sha256": {
+    "target_base": "100abb409a31d7dbae70b4e99ac4ce66f952ed18d3bdd418b09d02bb9013ce3f",
+    "target_arena_only": "4ef26775c0b2da289ca855b4b319ce75f888e0333474ceecc9c9093ed872a27c",
+    "prefill_base": "bba01c17c7ae679a67dc97cc65e9e8e1862d36a9ecdbf76c79319757e622fa4d",
+    "prefill_overlap_pilot": "1258b579c277f10fb1eb0169761fa0925861a547cafb51a1852061d77c138059",
+    "libhy4_vit_so": "9771113b01007272189706299cdc8d88615b4ed4deb3426b0ca9518f506636e6"
+  },
+  "cold_arena": {
+    "thp_enabled": "always [madvise] never",
+    "thp_defrag": "always defer defer+madvise [madvise] never",
+    "variants": {
+      "base": "56e285a already called MADV_HUGEPAGE; no explicit alignment.",
+      "off": "c406b76 2 MiB aligned, HY4_THP=0 MADV_NOHUGEPAGE",
+      "on": "c406b76 2 MiB aligned, HY4_THP=1 (default) MADV_HUGEPAGE"
+    },
+    "protocol": "target MODEL speed 8; W4 global, A0, HY4_BASE_SLOTS=1500,4060, HY4_GREEDY=device HY4_GRAPH=0 HY4_OVERLAP=0 HY4_LOAD_TRACE=1. Five seed rows then 64 K1 positions and eight K8 blocks per load. CPU microseconds are totals, not per token.",
+    "smaps": "Matched private writable arena in /proc/PID/smaps at load, plus /proc/self/smaps trace for c406b76. Size = Rss for the arena in each sample. Sample order as recorded; not randomized. The six aligned VMA counts matched the target's own smaps trace exactly.",
+    "expert_slots": [1500,4060,15432],
+    "arena_bytes": 56319639552,
+    "arena_Rss_KiB": 54999648,
+    "host_charge_bytes": 59049901040,
+    "host_limit_bytes": 61203283968,
+    "speed8": {
+      "status": "FAIL: diagnostic only; all nine top1 arrays identical across variants within each K. No speedup inferred.",
+      "top1_matches_per_run": 63,
+      "positions": 64,
+      "mismatch": {
+        "zero_based": 58,
+        "K1": 56731,
+        "K8": 12
+      },
+      "maxrss_KiB": null,
+      "reason": "target throws before Monitor::report on K8 replay divergence.",
+      "columns": ["log_stem", "offset_2m_bytes", "AnonHugePages_KiB", "load_s", "K1_cpu_us", "K1_tok_s", "K8_cpu_us", "K8_tok_s"],
+      "samples": [
+        ["base1.1",1474560,49397760,24.49177,1822875.385,15.187929,1166754.388,40.012037],
+        ["base1.2",1474560,51206144,23.08953,1823007.159,15.235722,1166315.591,40.064253],
+        ["base1.3",1474560,51785728,22.198715,1819669.343,15.200444,1167262.953,40.153521],
+        ["off1.1",0,0,22.047747,1858248.886,14.923382,1183043.673,39.53154],
+        ["off1.2",0,0,20.88946,1967095.161,14.525519,1207108.011,38.666969],
+        ["off1.3",0,0,21.01884,1817663.151,15.23099,1181065.555,39.585062],
+        ["on1.1",0,52281344,22.110386,1802764.353,15.344447,1166263.269,40.181314],
+        ["on1.2",0,51808256,21.844921,1806963.094,15.299037,1165847.473,40.126581],
+        ["on1.3",0,54683648,20.985004,1817824.733,15.061321,1163705.716,40.242345]
+      ],
+      "descriptive_medians": {
+        "base": {
+          "AnonHugePages_KiB": 51206144,
+          "coverage_pct": 93.103,
+          "K1_cpu_us": 1822875.385,
+          "K1_tok_s": 15.200444,
+          "K8_cpu_us": 1166754.388,
+          "K8_tok_s": 40.064253
+        },
+        "off": {
+          "AnonHugePages_KiB": 0,
+          "coverage_pct": 0,
+          "K1_cpu_us": 1858248.886,
+          "K1_tok_s": 14.923382,
+          "K8_cpu_us": 1183043.673,
+          "K8_tok_s": 39.53154
+        },
+        "on": {
+          "AnonHugePages_KiB": 52281344,
+          "coverage_pct": 95.058,
+          "K1_cpu_us": 1806963.094,
+          "K1_tok_s": 15.299037,
+          "K8_cpu_us": 1165847.473,
+          "K8_tok_s": 40.181314
+        }
+      }
+    },
+    "speed3": {
+      "positions": 24,
+      "accepted": 0,
+      "status": "No completed paired telemetry recovered. First baseline and off loads hit 60 s amid high concurrent I/O; on attempt not confirmed."
+    }
+  },
+  "prefill": {
+    "request": {
+      "lengths": [4096,16384,32768],
+      "chunks": [128,256,512],
+      "policies": ["split", "cpu"],
+      "kv": "q8_0",
+      "cold_format": "w4",
+      "per_layer_expert_limits": [32,96]
+    },
+    "fixture": {
+      "source": "engine/prefill/bench.py make_prompt, model tokenizer, seed 917, depth 0.2; exactly one ' blue' (9629) outside final SWA window.",
+      "columns": ["tokens", "zero_based_position", "sha256_int32_le"],
+      "prompts": [
+        [4096,832,"d94d9c327139c51bbdb0f64693b28140dd078c55eb41dc3219b880be56dadcfb"],
+        [16384,3289,"57db141da1278b1022bc3bdc1338749ac6144f23131e6f7ae4094ebc8b4a4d84"],
+        [32768,6566,"4d9fac92b0b2085e84c8fddc441d818dd8cfee601405dbc22225aeb1839e3db6"]
+      ]
+    },
+    "timing": "warm_ttft_s = one unaudited 42-layer run after load/init through final argmax. segmented_ttft_s = host start through first-token record including admission, loads and iHC checkpoints. Active sums include boundary I/O, not load/queue. router_ready includes queued owner work plus D2H; CPU residual and remaining peer wait are inside MoE.",
+    "completed": [],
+    "warm_ttft_s": null,
+    "segmented_ttft_s": null,
+    "needle_recall_at_1": null,
+    "partial_32k": {
+      "source": "engine/prefill/build/base32.log; prefill.base, 32768/512 split, unpadded. Only contiguous completed [first,end) intervals with telemetry. Interval values rounded independently.",
+      "layers": [0,24],
+      "segments": 12,
+      "interval_wall_s": [26.715076,23.657859,26.254899,22.806923,26.331904,23.095865,26.383938,22.211581,25.226168,22.756578,41.095329,28.256884],
+      "active_s": 314.793005,
+      "load_s": 19.713959,
+      "maxrss_KiB": 3312248,
+      "vram_peak_bytes": [3106533376,1855315968],
+      "min_available_bytes": 56474607616,
+      "dsa_ranked": 215040,
+      "swa_evicted": 548352,
+      "router_ready_s": 138.595839,
+      "moe_path_s": 128.283888,
+      "io_wait_s": 1.497458,
+      "hits": [857300,8483971,2717353]
+    },
+    "profile_32k": {
+      "layers": [0,2],
+      "chunk": 512,
+      "policy": "split",
+      "dsa_ranked": 61440,
+      "hits": [49095,356446,118747],
+      "columns": ["variant", "load_s", "wall_s", "io_wait_s", "router_ready_s", "moe_path_s", "cpu_s", "peer_wait_s", "maxrss_KiB"],
+      "samples": [
+        ["baseline pilot",1.047047,26.764119,1.310305,8.532008,6.24344,null,null,1941584],
+        ["base32 first interval",1.08014,26.715076,1.106096,8.542565,6.188847,null,null,1941408],
+        ["alignment + overlap pilot",3.605907,31.230494,6.355769,8.358039,10.137808,7.93737,1.788771,1941204]
+      ],
+      "ihc_cmp_equal_bytes": 1610612736,
+      "conclusion": "cmp of pilot and candidate matched. Candidate slower with higher I/O wait. No causal speed claim. HY4_PREFILL_OVERLAP=1 opt-in only, default original order. Candidate measured before final opt-in switch."
+    },
+    "interruptions": ["16K/256 split [0,4) and [0,3) timed out (124), no accepted interval.", "4K/512 split baseline [0,8) timed out (124). No final 4K CLI or grid output recovered.", "Lost SSH session during [24,26) after one exit 75. No final logits, no greedy prediction. Required 32K totals: 368640 ranked and 967680 evicted."],
+    "replay": "HY4_KV=q8_0 HY4_CHUNK=512 HY4_COLD=split python engine/prefill/bench.py needle --length 32768 --segment 2 --control-word green. Select segment width for 60s leases; do not count timeouts or project partial layers."
+  },
+  "vision": {
+    "status": "PASS for the two measured inline samples, not a latency guarantee for other sizes or full HTTP generation.",
+    "source": "engine/vision/build/chat.log; python -m engine.server + native target_arena_only on 127.0.0.1:19338; ready health OK, SIGINT exit 0, listener closed. Not the bin launcher or external services.",
+    "backend": "HY4_VIT_BACKEND=auto, HipTower(device=0,precision=fp16x2), L35-identical libhy4_vit.so; native 768 MiB ViT reserve. HY4_SERVER_STATS=1.",
+    "worker": {
+      "capacity": 512,
+      "kv": "q8_0",
+      "chunk": 0,
+      "profile": "global",
+      "cold": "mixedbit cpu",
+      "expert_slots": [800,3930,16262],
+      "ready_s": 18.8094,
+      "free_vram_bytes": [2411491328,1733033984],
+      "host_arena_bytes": 38687428608,
+      "offset_2m_bytes": 0,
+      "AnonHugePages_KiB": 37779456
+    },
+    "protocol": "One request each, in order, same process/session. Solid red PNG data URL then solid blue JPEG base64. What color is this image? Answer with one English word. temperature=0, max_tokens=5; Chat no_think. post_to_features includes loopback, HTTP parse and preparation through server timing line; full_http ends after reading body.",
+    "requests": [
+      {
+        "path": "/v1/chat/completions",
+        "format": "PNG",
+        "size_wh": [96,64],
+        "rows": 8,
+        "http_status": 200,
+        "answer": "Red",
+        "input_tokens": 46,
+        "output_tokens": 2,
+        "cached": 0,
+        "encode_ms": 543.332,
+        "prepare_ms": 545.709,
+        "post_to_features_ms": 550.788,
+        "full_http_ms": 1917.701
+      },
+      {
+        "path": "/v1/messages",
+        "format": "JPEG",
+        "size_wh": [288,256],
+        "rows": 80,
+        "http_status": 200,
+        "answer": "Blue",
+        "input_tokens": 118,
+        "output_tokens": 2,
+        "cached": 0,
+        "encode_ms": 384.489,
+        "prepare_ms": 386.231,
+        "post_to_features_ms": 386.948,
+        "full_http_ms": 4280.594
+      }
+    ],
+    "fallback": "Real codec + red PNG with missing HIP library injected: auto CPU features exactly equal forced CPU. Strict HIP failed; cancelled HIP propagated without CPU retry."
+  },
+  "checks": {
+    "oak": "make -C engine/core cpu-check; make -C engine/prefill all check (pilot); 32 server tests with 1 optional skip. Final prefill option and launcher not live revalidated after loss of SSH.",
+    "offline": "Windows: 32 server tests with native CPU test_decode (5 optional skips), 44 handoffs and 28 rollback cases; 5 vision routing and 3 benchmark accounting tests passed. Zig 0.14.1 host history=10x32768, 162 schedules, AVX2 max_abs=0, 24576 exact m=1..8, L5 2122816 routes. Linux x86_64 objects compiled with local test HIP/OpenMP declarations, not a final ROCm link.",
+    "arena_boundaries": "Local ad hoc extracted allocation body with simulated OS calls: 512 possible 4 KiB offsets x 3 sizes x 5 modes x 4 fault cases = 30720. Includes prefix/suffix unmap failure cleanup (aac3173, after the live A/B). Not a Linux THP measurement."
+  },
+  "blocker": "SSH to oak-direct (192.168.137.63:22) timed out after local background tasks lost contact. Remote logs beyond last received outputs unknown; no restart or out-of-band intervention."
+}
