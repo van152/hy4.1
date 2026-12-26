@@ -1,5 +1,6 @@
 #include "../prefill/engine.hpp"
 #include "readback.hpp"
+#include "decode.hpp"
 #include "../core/expert_morph.hpp"
 #include "../kernels/cold_mixedbit.hpp"
 #include <cmath>
@@ -12,22 +13,20 @@ constexpr int batch = max_batch, wide = 64*256, dense_width = 13824;
 string prefix(int i) { return "model.layers."+to_string(i)+"."; }
 string tag(int i) { return "L"+to_string(i)+"."; }
 
-// Bounded to one executable per SWA layer. The first invocation for each
-// split count warms the exact kernel path; the next captures and launches.
-// A new append has already retired all previous launches on this stream.
+// One pair per SWA layer and active width. The variable-length MLA stays
+// between captures: its split count and each row's causal mask change
+// independently of K. All captured addresses belong to the stage.
 struct Segment {
-    int tiles = 0, device = 0;
+    bool warm = false;
+    int device = 0;
     hipGraphExec_t exec{};
     HC hc{};
     ~Segment() {
         if (exec) { (void)hipSetDevice(device); (void)hipGraphExecDestroy(exec); }
     }
     template<class F> HC run(const Run& r, F work) {
-        int splits = std::min(r.pos/64+1,8);
-        if (splits != tiles) {
-            if (exec) HY4_HIP(hipGraphExecDestroy(exec));
-            exec = nullptr;
-            tiles = splits;
+        if (!warm) {
+            warm = true;
             return work();
         }
         if (!exec) {
@@ -102,7 +101,8 @@ struct Stage {
     Memory memory;
     Routing& routing;
     bool graphs = false;
-    Segment swa[layers];
+    struct Tile { Segment input, output; };
+    Tile swa[layers][batch];
 
     Stage(Weights weights, int n, Config cfg, int lo, int hi, Routing& routes,
           const std::shared_ptr<runtime::Engram>& io)
@@ -139,7 +139,7 @@ struct Stage {
         if (r.trace && i < 3) r.dump(tag(i)+"index_q",a.index_q.p,2048);
     }
 
-    void attention(const Run& r, int i, bool dynamic) {
+    void project(const Run& r, int i, bool dynamic) {
         auto& state = *cache.layer[i];
         bool sparse = state.dsa;
         int h = sparse ? 32 : 64, size = h*256;
@@ -154,7 +154,8 @@ struct Stage {
             if (!dynamic) rotate(a.q.p,256,h,rot,r.k,r.s);
             w.linear(r,p+"kv_a_proj_with_mqa",a.mix.p,kv,576,width);
             rms(kv,w.bf(p+"kv_a_layernorm.weight",512),512,576,r.k,r.s);
-            if (dynamic) swa_rope(a.q.p,kv,reinterpret_cast<float*>(state.data.p),cache.swa.p,a.position.p,r.s);
+            if (dynamic) swa_rope(a.q.p,kv,state.data.p,state.format,state.rows,
+                                  cache.swa.p,a.position.p,r.k,r.s);
             else {
                 rotate(kv,576,1,rot,r.k,r.s);
                 state.publish(r,kv);
@@ -165,6 +166,13 @@ struct Stage {
             r.dump(tag(i)+"q",a.q.p,size);
             r.dump(tag(i)+"kv_cache",kv,576);
         }
+    }
+
+    void attend(const Run& r, int i) {
+        auto& state = *cache.layer[i];
+        bool sparse = state.dsa;
+        int h = sparse ? 32 : 64, size = h*256;
+        auto p = prefix(i)+"self_attn.";
         if (sparse) r.timed(Profile::dsa_index,[&] { index(r,i,p+"compressed_indexer."); });
         auto kv_b = w.bf(p+"kv_b_proj.weight",448*h*512);
         auto sink = w.fp(p+"learnable_sink_param",h);
@@ -184,15 +192,26 @@ struct Stage {
                         prune ? selection(i,b) : nullptr,h,length,
                         a.absorbed.p,a.splits.p,a.context.p,a.attention.p+b*size,
                         sparse ? 2048 : 512};
-                if (dynamic) job.position = a.position.p;
                 mla(job,r.s,group);
             });
         }
-        r.timed(proj,[&] {
+    }
+
+    HC post_attention(const Run& r, int i, HC hc) {
+        bool sparse = cache.layer[i]->dsa;
+        int size = (sparse ? 32 : 64)*256;
+        auto p = prefix(i)+"self_attn.";
+        r.timed(sparse ? Profile::dsa_proj : Profile::swa_proj,[&] {
             w.linear(r,p+"o_proj",a.attention.p,a.branch.p,width,size);
             rms(a.branch.p,w.bf(p+"post_proj_norm.weight",width),width,width,r.k,r.s);
         });
         if (r.trace && i < 3) r.dump(tag(i)+"attn_out",a.branch.p,width);
+        r.timed(Profile::ihc,[&] {
+            hc_post(hc,a.branch.p,a.streams.p,r.k,r.s);
+            hc = hyper(r,prefix(i)+"hc_mlp_layer.hc_pre.hc_");
+            rms(a.mix.p,w.bf(prefix(i)+"post_attention_layernorm.weight",width),width,width,r.k,r.s);
+        });
+        return hc;
     }
 
     void ffn(const Run& r, int i, bool screening) {
@@ -224,31 +243,30 @@ struct Stage {
         });
     }
 
-    HC pre_route(const Run& r, int i, bool dynamic) {
-        auto p = prefix(i);
-        HC hc{};
-        r.timed(Profile::ihc,[&] {
-            hc = hyper(r,p+"hc_attn_layer.hc_pre.hc_");
-            rms(a.mix.p,w.bf(p+"input_layernorm.weight",width),width,width,r.k,r.s);
-        });
-        attention(r,i,dynamic);
-        r.timed(Profile::ihc,[&] {
-            hc_post(hc,a.branch.p,a.streams.p,r.k,r.s);
-            hc = hyper(r,p+"hc_mlp_layer.hc_pre.hc_");
-            rms(a.mix.p,w.bf(p+"post_attention_layernorm.weight",width),width,width,r.k,r.s);
-        });
+    void layer(const Run& r, int i, const vector<int>* history) {
+        if (history) memory.add(r,i,*history,a.streams.p);
+        bool dynamic = history && !r.profile && !r.trace && !cache.layer[i]->dsa;
+        auto tile = dynamic && graphs ? &swa[i][r.k-1] : nullptr;
+        auto input = [&] {
+            HC hc{};
+            r.timed(Profile::ihc,[&] {
+                auto p = prefix(i);
+                hc = hyper(r,p+"hc_attn_layer.hc_pre.hc_");
+                rms(a.mix.p,w.bf(p+"input_layernorm.weight",width),width,width,r.k,r.s);
+            });
+            project(r,i,dynamic);
+            return hc;
+        };
+        auto attn = tile ? tile->input.run(r,input) : input();
+        attend(r,i);
+        auto output = [&] { return post_attention(r,i,attn); };
+        auto hc = tile ? tile->output.run(r,output) : output();
+        // RouterTap can change its frame and owner map between replays.
         if (i) r.timed(Profile::router_latent,[&] {
+            auto p = prefix(i);
             w.linear(r,p+"mlp.gate",a.mix.p,a.packet.p,experts,width);
             w.linear(r,p+"mlp.routed_expert_down_proj",a.mix.p,a.packet.p+r.k*experts,dim,width);
         });
-        return hc;
-    }
-
-    void layer(const Run& r, int i, const vector<int>* history) {
-        if (history) memory.add(r,i,*history,a.streams.p);
-        bool capture = history && graphs && r.k == 1 && !r.profile && !r.trace && !cache.layer[i]->dsa && cache.format == KVFormat::fp32 && cache.capacity <= 4096;
-        auto hc = capture ? swa[i].run(r,[&] { return pre_route(r,i,true); })
-                          : pre_route(r,i,false);
         ffn(r,i,!history);
         r.timed(Profile::ihc,[&] { hc_post(hc,a.branch.p,a.streams.p,r.k,r.s); });
         if (r.trace && i < 3) r.dump(tag(i)+"streams",a.streams.p,width*4);
@@ -302,6 +320,7 @@ struct Target::Impl {
     std::unique_ptr<prefill::Engine> bulk;
     std::shared_ptr<uint64_t> epoch = std::make_shared<uint64_t>(1);
     std::unique_ptr<HeadReadback> readback;
+    Pinned scores{batch*sizeof(PhraseScore)};
     bool overlap;
     int last = 0, chunk;
     Stage& tail() { return back ? *back : front; }
@@ -351,6 +370,19 @@ struct Target::Impl {
         }
         if (!output) { r.wait(r.s); return {}; }
         t.head(r);
+        auto scope = DecodeScope::current;
+        if (predictions && scope && scope->scoring && r.k > 1) {
+            // Q is dead after the head. Enqueue the small score packet before
+            // the existing greedy wait; never transfer a full vocabulary.
+            auto scratch = reinterpret_cast<PhraseScore*>(a.q.p);
+            size_t bytes = (r.k-1)*sizeof(PhraseScore);
+            score_phrase(a.logits.p,ids,scratch,r.k,r.s);
+            r.copy(scores.data(),scratch,bytes,hipMemcpyDeviceToHost,r.s);
+            if (r.stats) r.stats->head_bytes += bytes;
+            auto out = readback->read(r,a.logits.p,predictions);
+            std::memcpy(scope->scoring,scores.data(),bytes);
+            return out;
+        }
         return readback->read(r,a.logits.p,predictions);
     }
 };

@@ -131,13 +131,13 @@ struct Layer {
 } // namespace
 
 static void select_routes(const float* logits, const float* bias, int* ids, float* gains,
-                          const int* cold) {
+                          const int* cold, bool probabilities = false, int keep = 12) {
     float prob[experts], score[experts];
     int order[experts];
     std::iota(order,order+experts,0);
     for (int i = 0; i < experts; ++i) {
         if (!std::isfinite(logits[i])) throw std::runtime_error("nonfinite router logit");
-        prob[i] = 1.f/(1.f+std::exp(-logits[i]));
+        prob[i] = probabilities ? logits[i] : 1.f/(1.f+std::exp(-logits[i]));
         score[i] = prob[i]+bias[i];
         if (!std::isfinite(score[i])) throw std::runtime_error("nonfinite router score");
     }
@@ -145,8 +145,8 @@ static void select_routes(const float* logits, const float* bias, int* ids, floa
         return score[a] == score[b] ? a < b : score[a] > score[b];
     };
     if (cold) {
-        // Charge the first 12 to any owner, then fill from resident panels.
-        constexpr int keep = 12;
+        // Keep the strongest routes regardless of location. Fill the rest
+        // from resident panels before charging the missing-mass budgets.
         std::partial_sort(order,order+keep,order+experts,better);
         std::partial_sort(order+keep,order+routes,order+experts,[&](int a,int b) {
             if ((cold[a] < 0) != (cold[b] < 0)) return cold[a] < 0;
@@ -182,7 +182,7 @@ struct Routing::Impl {
     vector<float> mid, part;
     float out[n];
     Pinned bounce{sizeof(float)*(max_batch*experts+n)+2*packet_bytes};
-    float* mapped[2]{};
+    float* mapped[2]{}, *mapped_router = nullptr;
     Device first{0};
     Queue copy{0}, hot{0};
     Fence latent, plans, hot_done, return_done;
@@ -208,6 +208,7 @@ struct Routing::Impl {
                 HY4_HIP(hipSetDevice(d));
                 void* alias;
                 HY4_HIP(hipHostGetDevicePointer(&alias,bounce.data(),0));
+                if (!d) mapped_router = static_cast<float*>(alias);
                 mapped[d] = static_cast<float*>(alias)+max_batch*experts+2*packet_bytes/sizeof(float);
             }
         }
@@ -283,7 +284,13 @@ struct Routing::Impl {
             published.record(r.s);
             published.join(dma);
         }
-        r.copy(router,packet,r.k*(experts+dim)*sizeof(float),hipMemcpyDeviceToHost,dma,true);
+        if (fast) {
+            publish_router(packet,mapped_router,r.k,dma);
+            if (r.stats) {
+                r.stats->bytes += r.k*(experts+dim)*sizeof(float);
+                ++r.stats->data_legs;
+            }
+        } else r.copy(router,packet,r.k*(experts+dim)*sizeof(float),hipMemcpyDeviceToHost,dma,true);
         if (r.overlap) {
             routed.record(dma);
             shared(); // reads FFN input, never the packet or routed scratch
@@ -316,11 +323,25 @@ struct Routing::Impl {
                                            m.slot[1][i] >= 0 ? scope->policy.peer : 0.f);
             bias = adjusted;
         }
+        const float reuse = fast && !explicit_bias && !explicit_rank ? scope->policy.reuse : 0.f;
+        bool seen[experts]{};
         for (int b = 0; b < r.k; ++b) {
             select_routes(router+b*experts,bias,ids+b*routes,gains+b*routes,
-                          fast && !explicit_rank ? m.slot[cpu] : nullptr);
+                          fast && !explicit_rank ? m.slot[cpu] : nullptr,fast,
+                          fast ? scope->policy.unrestricted : routes);
             if (prune) m.prune(ids+b*routes,gains+b*routes,prune,keep_gain);
             if (tail) m.trim(gains+b*routes,tail,keep_gain);
+            if (reuse && b+1 < r.k) {
+                // No lookahead across the verifier: only earlier, surviving
+                // routes can have already paid for a panel in this tile.
+                for (int j = b*routes; j < (b+1)*routes; ++j) {
+                    int e = ids[j];
+                    if (!seen[e] && gains[j] > 0) {
+                        adjusted[e] += reuse;
+                        seen[e] = true;
+                    }
+                }
+            }
         }
         auto mask = tail ? gains : nullptr;
         Plan a(r.k,ids,m.slot[0],mask), b(r.k,ids,m.slot[1],mask);

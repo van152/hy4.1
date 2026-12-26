@@ -8,6 +8,21 @@
 #include <iomanip>
 #include <numeric>
 #include <optional>
+#include <sstream>
+
+// The runtime ships Jansson without development headers (as in spec.cpp).
+#if __has_include(<jansson.h>)
+#include <jansson.h>
+#else
+extern "C" {
+struct json_t;
+struct json_error_t;
+json_t* json_load_file(const char*, size_t, json_error_t*);
+void json_delete(json_t*);
+json_t* json_object_get(const json_t*, const char*);
+int json_unpack(json_t*, const char*, ...);
+}
+#endif
 #include "../core/cpu_affinity.hpp"
 
 namespace {
@@ -160,7 +175,8 @@ void exercise(Target& target, const vector<int>& prompt, int blocks, const Trace
 
 void report(const Generation& g, const string& mode) {
     size_t cold = 0, copies = 0, waits = 0, screened = 0, pruned = 0, legs = 0;
-    double screen_us = 0;
+    double screen_us = 0, graph_build_us = 0;
+    size_t launches = 0, rescued = 0;
     double cpu = 0, sync = 0, aio = 0, draft = 0, verify = 0;
     size_t heads = 0, drafts = 0, rows = 0, bypasses = 0, injected = 0, relaxed = 0;
     for (const auto& r : g.rounds) {
@@ -169,6 +185,9 @@ void report(const Generation& g, const string& mode) {
         waits += r.stats.waits;
         legs += r.stats.data_legs;
         screen_us += r.screen_us;
+        launches += r.stats.graph_launches;
+        rescued += r.rescued;
+        graph_build_us += r.stats.graph_build_us;
         if (mode == "cascade" && r.proposed_rows > 1) ++screened;
         pruned += r.pruned_rows;
         cpu += r.stats.cpu_us;
@@ -247,6 +266,8 @@ void report(const Generation& g, const string& mode) {
          << R"(,"sync_us":)" << sync << R"(,"waits":)" << waits
          << R"(,"host_wait_us":)" << sync << R"(,"aio_wait_us":)" << aio
          << R"(,"router_us":)" << g.router_us << R"(,"peer_us":)" << g.peer_us
+         << R"(,"phrase_checks":)" << g.phrase_checks << R"(,"rescued":)" << rescued
+         << R"(,"graph_launches":)" << launches << R"(,"graph_build_us":)" << graph_build_us
          << R"(,"draft_us":)" << draft << R"(,"draft_calls":)" << drafts
          << R"(,"bypasses":)" << bypasses
          << R"(,"injected":)" << injected << R"(,"relaxed":)" << relaxed
@@ -263,12 +284,64 @@ void report(const Generation& g, const string& mode) {
     cout << "}\n";
 }
 
+// Only whole paraphrases in the same group may disagree. Resolve them
+// against this checkpoint (never assume that an ID means the same word
+// after a vocabulary update). Unlisted pieces, including polarity, numbers,
+// units, names and syntax, always require exact agreement.
+std::vector<uint8_t> phrase_groups(const string& model) {
+    std::unique_ptr<json_t,decltype(&json_delete)> doc(
+        json_load_file((model+"/tokenizer.json").c_str(),0,nullptr),json_delete);
+    auto tokenizer = doc ? json_object_get(doc.get(),"model") : nullptr;
+    auto dictionary = tokenizer ? json_object_get(tokenizer,"vocab") : nullptr;
+    if (!dictionary) throw std::runtime_error("missing phrase vocabulary");
+    std::vector<uint8_t> classes(runtime::vocab);
+    uint8_t group = 0;
+    for (const char* forms : {
+        "often frequently commonly", "generally typically usually", "primarily mainly mostly largely",
+        "called termed named", "thus therefore hence", "example instance", "large big",
+        "show demonstrate illustrate", "use utilize", "help assist", "simple straightforward",
+        "basic fundamental", "important key essential", "also additionally",
+        "different various", "similar alike", "start begin", "starts begins", "end finish",
+        "understand grasp", "describe explain", "imagine picture",
+        "happens occurs", "happen occur", "looks appears seems",
+        "passes travels moves", "lots plenty", "really very", "exactly precisely",
+        "因为 由于", "因此 所以 因而", "通常 一般 往往 常常 经常", "但是 然而 但 不过",
+        "更加 更 更为", "比如 例如 譬如", "非常 十分 很", "称为 叫做 称作", "也 亦",
+        "利用 使用 采用", "很多 许多 众多", "导致 造成 引起", "各种 各类", "可以 能够 能",
+        "其实 实际上 事实上", "简单 通俗 浅显", "接着 然后 随后", "首先 先",
+        "同时 与此同时", "另外 此外", "类似 相似", "如果 假如 假设",
+        "关键 核心", "原理 机制", "理解 了解", "是 就是",
+        "发生 出现", "看起来 看上去", "解释 说明",
+        "来自 来源于", "通过 经由", "产生 形成", "也就是 即"
+    }) {
+        ++group;
+        std::istringstream in(forms);
+        for (string word; in >> word;) {
+            // ByteLevel: ASCII words start with a space; Han UTF-8 bytes
+            // map to U+00A1..FF or continuation glyphs U+0122..0143.
+            string key;
+            if (static_cast<unsigned char>(word.front()) < 128) key = u8"Ġ"+word;
+            else for (unsigned char b : word) {
+                int glyph = b == 173 ? 323 : b <= 160 ? b+162 : b;
+                key += char(0xc0 | (glyph>>6));
+                key += char(0x80 | (glyph&63));
+            }
+            int id;
+            auto entry = json_object_get(dictionary,key.c_str());
+            if (entry && !json_unpack(entry,"i",&id) && runtime::SuffixIndex::text(id))
+                classes[id] = group;
+        }
+    }
+    return classes;
+}
+
 // Only regular A0 W4 generation opts into approximate routing. Controls,
 // custom maps, check modes and mixedbit retain their original contract.
 DecodePolicy policy_for(const string& profile) {
-    if (profile == "code") return {.25f,.25f,4,.12f,.035f,true};
-    if (profile == "math") return {.15f,0,4,.12f,.035f,true};
-    if (profile == "zh" || profile == "en") return {.20f,.18f,6,.12f,.035f,true};
+    if (profile == "code") return {.35f,.42f,4,.15f,.045f,true};
+    if (profile == "math") return {.28f,.32f,4,.14f,.035f,true,false,10,.018f};
+    if (profile == "zh") return {.25f,.30f,5,.12f,.035f,true,true};
+    if (profile == "en") return {.30f,.32f,4,.12f,.035f,true,true,8};
     return {};
 }
 
@@ -405,6 +478,13 @@ int main(int argc, char** argv) try {
         }
     }
     if (margin > 0 || (speculative && span)) words = word_classes(argv[1]);
+    std::vector<uint8_t> groups;
+    bool phrase = stack && span && !margin;
+    if (auto arg = std::getenv("HY4_PHRASE")) {
+        if (string(arg) == "0") phrase = false;
+        else if (string(arg) != "1") throw std::invalid_argument("HY4_PHRASE: 0 | 1");
+    }
+    if (phrase) groups = phrase_groups(argv[1]);
     const char* size = std::getenv("HY4_LC_BEAM");
     const char* swap = std::getenv("HY4_LC_LEAF_SWAP");
     int beam = size ? number(size) : 1;
@@ -532,17 +612,22 @@ int main(int argc, char** argv) try {
                 if (stack) opt.policy = policy_for(p.expert_profile);
                 opt.margin = margin;
                 opt.words = words.data();
+                opt.groups = groups.empty() ? nullptr : groups.data();
                 opt.bypass = bypass;
                 opt.cascade = screening;
                 opt.leaf_swap = leaf;
                 auto result = generate(target,ids,n,serial ? nullptr : &*draft,opt);
                 if (stats && !result.cancelled) {
                     size_t calls = 0, skipped = 0, rows = 0, injected = 0, relaxed = 0, wide = 0;
-                    double cpu = 0, sync = 0, aio = 0, draft_time = 0;
+                    double cpu = 0, sync = 0, aio = 0, draft_time = 0, build = 0;
+                    size_t launches = 0, rescued = 0;
                     for (const auto& r : result.rounds) {
                         cpu += r.stats.cpu_us;
                         sync += r.stats.wait_us;
                         aio += r.stats.aio_wait_us;
+                        launches += r.stats.graph_launches;
+                        rescued += r.rescued;
+                        build += r.stats.graph_build_us;
                         draft_time += r.draft_us;
                         calls += r.drafted;
                         skipped += r.bypassed;
@@ -560,6 +645,8 @@ int main(int argc, char** argv) try {
                               << R"(,"injected":)" << injected << R"(,"relaxed":)" << relaxed
                               << R"(,"k8":)" << wide << R"(,"prefill_us":)" << result.prefill_us
                               << R"(,"cpu_us":)" << cpu << R"(,"host_wait_us":)" << sync
+                              << R"(,"phrase_checks":)" << result.phrase_checks << R"(,"rescued":)" << rescued
+                              << R"(,"graph_launches":)" << launches << R"(,"graph_build_us":)" << build
                               << R"(,"router_us":)" << result.router_us
                               << R"(,"peer_us":)" << result.peer_us
                               << R"(,"aio_wait_us":)" << aio << R"(,"draft_us":)" << draft_time
@@ -580,6 +667,7 @@ int main(int argc, char** argv) try {
         opt.bypass = bypass;
         opt.span = span && opt.online_width;
         opt.words = words.data();
+        opt.groups = groups.empty() ? nullptr : groups.data();
         opt.margin = mode == "spec" ? margin : 0;
         opt.audit = mode == "audit";
         if (const char* input = std::getenv("HY4_PRE_NORM")) opt.pre_norm = string(input) == "1";

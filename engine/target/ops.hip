@@ -1,11 +1,18 @@
 #include "../kernels/device.hpp"
 #include "../core/expert_morph.hpp"
 #include "ops.hpp"
-#include "state.hpp"
+#include "decode.hpp"
 #include <cfloat>
 
 namespace hy4::target {
 namespace {
+// Coalesce the two small projections into one system-memory write.
+__global__ void route_packet(const float* packet, float* host, int scores) {
+    int i = blockIdx.x*blockDim.x+threadIdx.x;
+    float v = packet[i];
+    host[i] = i < scores && isfinite(v) ? sigmoid(v) : v;
+}
+
 __global__ void merge_residual(float* merged, const float* peer, const float* cpu, bool local) {
     int i = blockIdx.x*blockDim.x+threadIdx.x;
     float residual = (peer ? peer[i] : 0.f)+(cpu ? cpu[i] : 0.f);
@@ -216,6 +223,29 @@ __device__ float reduce(float x) {
     return __shfl(total,0,32);
 }
 
+// Score the proposed continuation under its own causal prefix. Normalize
+// relative to that candidate. Clipping only affects already-ineligible gaps.
+__global__ void phrase_rows(const float* logits, Tokens ids, PhraseScore* out) {
+    int b = blockIdx.x, t = threadIdx.x;
+    auto row = logits+b*vocab;
+    float candidate = row[ids.id[b+1]];
+    float mass = 0, above = 0, peak = 0;
+    for (int j = t; j < vocab; j += blockDim.x) {
+        float gap = row[j]-candidate;
+        above += gap > 0;
+        peak = fmaxf(peak,gap);
+        mass += expf(fminf(gap,20.f));
+    }
+    __shared__ float peaks[8];
+    peak = max32(peak);
+    if (!(t%32)) peaks[t/32] = peak;
+    __syncthreads();
+    peak = max32(t%32 < 8 ? peaks[t%32] : 0.f);
+    mass = reduce(mass);
+    above = reduce(above);
+    if (!t) out[b] = {peak,logf(mass),1+int(above)};
+}
+
 template<bool Copy = false>
 __global__ void normalize(float* data, BF w, int cols, int stride, float eps, const float* residual,
                           const float* src) {
@@ -241,21 +271,37 @@ __global__ void rotary(float* x, int channels, const float* table) {
     pair[1] = b*rot[0]+a*rot[32];
 }
 
-// K=1 SWA: graph arguments cannot contain the original absolute row.
-__global__ void stage_swa(float* q, const float* kv, float* cache, const float* angles,
-                          const int* position) {
-    int pos = *position, h = blockIdx.x, t = threadIdx.x;
-    if (h > 64) {
-        int d = (h-65)*32+t;
-        cache[pos*576+d] = kv[d];
+// Q8_0 sessions keep SWA in BF16. Read the current tile base from embed,
+// not the capture-time offset. Only the KV destination wraps.
+template<class T>
+__global__ void stage_swa(float* q, const float* kv, T* cache, int rows,
+                          const float* angles, const int* position) {
+    int b = blockIdx.y, pos = *position+b, h = blockIdx.x, t = threadIdx.x;
+    if (h < 64) {
+        auto x = q+(b*64+h)*256+192+2*t;
+        auto rot = angles+pos*64+t;
+        float a = x[0], c = x[1];
+        x[0] = a*rot[0]-c*rot[32];
+        x[1] = c*rot[0]+a*rot[32];
         return;
     }
-    auto in = h == 64 ? kv+512+2*t : q+h*256+192+2*t;
-    auto out = h == 64 ? cache+pos*576+512+2*t : q+h*256+192+2*t;
-    auto rot = angles+pos*64+t;
-    float a = in[0], b = in[1];
-    out[0] = a*rot[0]-b*rot[32];
-    out[1] = b*rot[0]+a*rot[32];
+    int d = ((h-64)*32+t)*2;
+    auto dst = cache+(pos%rows)*576+d;
+    auto src = kv+b*576+d;
+    float a = src[0], c = src[1];
+    if (d >= 512) {
+        auto rot = angles+pos*64+t;
+        float v = a*rot[0]-c*rot[32];
+        c = c*rot[0]+a*rot[32];
+        a = v;
+    }
+    if constexpr (sizeof(T) == 2) {
+        dst[0] = kv_bf(a);
+        dst[1] = kv_bf(c);
+    } else {
+        dst[0] = a;
+        dst[1] = c;
+    }
 }
 
 __global__ void activate(float* gate, const float* up) {
@@ -290,6 +336,15 @@ __global__ void add_memory(float* streams, float* delta, const float* key, const
 }
 } // namespace
 
+void score_phrase(const float* logits, Tokens ids, PhraseScore* out, int k, Stream s) {
+    phrase_rows<<<k-1,256,0,s>>>(logits,ids,out);
+}
+
+void publish_router(const float* packet, float* host, int k, Stream s) {
+    static_assert((experts+dim)%256 == 0);
+    route_packet<<<k*(experts+dim)/256,256,0,s>>>(packet,host,k*experts);
+}
+
 void merge_shards(float* merged, const float* peer, const float* cpu, bool local, int k, Stream s) {
     merge_residual<<<k*dim/256,256,0,s>>>(merged,peer,cpu,local);
 }
@@ -316,9 +371,14 @@ void embed(BF table, Tokens ids, float* streams, int k, Stream s, int pos, int* 
            const float* image, int first) {
     lookup<<<dim3(width/256,k),256,0,s>>>(table,ids,streams,pos,position,image,first);
 }
-void swa_rope(float* q, const float* kv, float* cache, const float* angles,
-              const int* position, Stream s) {
-    stage_swa<<<65+512/32,32,0,s>>>(q,kv,cache,angles,position);
+void swa_rope(float* q, const float* kv, void* cache, KVFormat format, int rows,
+              const float* angles, const int* position, int k, Stream s) {
+    dim3 grid(64+576/64,k);
+    if (format == KVFormat::bf16)
+        stage_swa<<<grid,32,0,s>>>(q,kv,static_cast<uint16_t*>(cache),rows,angles,position);
+    else if (format == KVFormat::fp32)
+        stage_swa<<<grid,32,0,s>>>(q,kv,static_cast<float*>(cache),rows,angles,position);
+    else throw std::invalid_argument("unexpected SWA format");
 }
 void bf_linear(BF w, const float* x, float* y, int rows, int cols, int k, Stream s, BF bias) {
     if (rows%8 || cols%128) throw std::invalid_argument("BF16 projection shape");

@@ -23,7 +23,7 @@ struct Round {
     int position, anchor, committed;
     runtime::Chain draft{}, pre_norm{}, greedy{};
     int beam = 1, budget = 1, leaf_slot = -1, sibling = -1;
-    bool leaf_hit = false;
+    bool leaf_hit = false, rescued = false;
     bool drafted = false, audited = false, bypassed = false;
     int suffix_order = 0, shared = 0, agreement = 0;
     int proposed_rows = 1, pruned_rows = 0, injected = 0, relaxed = 0;
@@ -35,18 +35,46 @@ struct Round {
     double forecast_bytes = 0, price = 0, draft_us = 0, readback_us = 0, verify_us, wall_us;
 };
 
-// The launcher owns one synchronous decode at a time. Keep request-specific
-// routing and its wait samples off the model (which may change profiles).
+struct PhraseScore {
+    float gap, nll;
+    int rank;
+};
+
+// Only the first deviation can be rescued. Charge its log-odds gap
+// plus uncertainty. One very strong hit can repay a near tie; otherwise
+// require a longer run. Never count the unproposed bonus row.
+inline bool rescue(const runtime::HybridPlan& plan, const Round& r, int j,
+                   const PhraseScore* scores, const runtime::Piece* words, const uint8_t* groups) {
+    if (j+2 >= plan.rows) return false;
+    int id = plan.ids[j+1], best = r.predictions[j];
+    if (!groups[id] || groups[id] != groups[best] ||
+        !runtime::prose(words[id]) || words[id] != words[best]) return false;
+    auto s = scores[j];
+    if (s.rank < 1 || s.rank > 3 || !(s.gap <= 1.5f && s.nll <= 2.3f)) return false;
+    float debt = s.gap+.25f*s.nll;
+    for (int t = j+1; t+1 < plan.rows; ++t) {
+        if (plan.ids[t+1] != r.predictions[t] || scores[t].nll > 1.f) break;
+        debt -= .85f-scores[t].nll;
+        if (debt <= 0 && (t >= j+2 || (s.rank <= 2 && scores[t].nll < .15f))) return true;
+    }
+    return false;
+}
+
 struct DecodePolicy {
     float cold = 0, tail = 0, row_ms = 4;
     float local = .12f, peer = .035f;
-    bool fast = false;
+    bool fast = false, phrase = false;
+    int unrestricted = 12;
+    float reuse = 0;
 };
 
+// The launcher owns one synchronous decode at a time. Routing and score
+// requests belong to the turn, not the model (which can change profiles).
 struct DecodeScope {
     inline static thread_local DecodeScope* current = nullptr;
     DecodeScope* previous = current;
     DecodePolicy policy;
+    PhraseScore* scoring = nullptr;
     double router_us = 0, peer_us = 0;
     explicit DecodeScope(DecodePolicy p) : policy(p) { current = this; }
     ~DecodeScope() { current = previous; }
@@ -59,6 +87,7 @@ struct Generation {
     std::vector<Round> rounds;
     double prefill_us = 0, decode_us = 0;
     int bulk_rows = 0, bulk_chunks = 0;
+    int phrase_checks = 0;
     size_t panel_bytes = sizeof(Expert);
     bool cancelled = false;
 };
@@ -76,6 +105,7 @@ struct Options {
     bool span = false;
     float margin = 0;
     const runtime::Piece* words = nullptr;
+    const uint8_t* groups = nullptr;
     bool online_width = false;
     bool bypass = false;
 };
@@ -338,6 +368,22 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
             }
             plan.rerank(d);
         }
+        // A greedy boundary at a synonym would leave no following row
+        // with which to verify the phrase. Buy at most two rows when LC
+        // already puts most of the next token's mass on one continuation.
+        const bool prose = opt.policy.phrase && opt.groups && opt.words &&
+                           opt.margin == 0 && opt.span && r.beam == 1;
+        if (prose && r.drafted && !r.injected) {
+            for (int i = std::max(1,plan.rows-1); i <= plan.rows && i+1 < cap; ++i) {
+                int id = proposal.ids[i-1], next = proposal.ids[i];
+                if (!runtime::SuffixIndex::text(id) || !runtime::SuffixIndex::text(next) ||
+                    !opt.groups[id] || !(r.logp[i]-r.logp[i-1] >= -.35f)) continue;
+                plan.ids[i] = id;
+                plan.ids[i+1] = next;
+                plan.rows = i+2;
+                break;
+            }
+        }
         r.budget = plan.rows;
         if (!r.drafted && plan.rows > 1)
             std::copy(plan.ids+1,plan.ids+plan.rows,r.draft.ids);
@@ -368,11 +414,21 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         r.forecast_bytes = cost.cold_bytes[plan.rows-1];
         scope.router_us = scope.peer_us = 0;
         auto verify = Clock::now();
+        PhraseScore scores[max_batch]{};
+        bool phrase = prose && plan.rows >= 3 &&
+                      std::any_of(plan.ids+1,plan.ids+plan.rows-1,[&](int id){ return opt.groups[id]; });
+        result.phrase_checks += phrase;
+        scope.scoring = phrase ? scores : nullptr;
         r.predictions = greedy({plan.ids,plan.ids+plan.rows},r.stats,&r);
+        scope.scoring = nullptr;
 
         // Proposals exclude EOS. The last emitted argmax (correction or
         // bonus) is the next pending anchor, not a cached input this round.
         r.committed = 1+plan.accepted(r.predictions.data());
+        if (phrase && rescue(plan,r,r.committed-1,scores,opt.words,opt.groups)) {
+            r.rescued = true;
+            r.relaxed = 1;
+        }
         if (r.relaxed) {
             ++r.committed;
             while (r.committed < plan.rows && plan.ids[r.committed] == r.predictions[r.committed-1])
