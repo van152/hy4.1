@@ -246,6 +246,7 @@ void report(const Generation& g, const string& mode) {
          << R"(,"wall_us":)" << g.decode_us << R"(,"cpu_us":)" << cpu
          << R"(,"sync_us":)" << sync << R"(,"waits":)" << waits
          << R"(,"host_wait_us":)" << sync << R"(,"aio_wait_us":)" << aio
+         << R"(,"router_us":)" << g.router_us << R"(,"peer_us":)" << g.peer_us
          << R"(,"draft_us":)" << draft << R"(,"draft_calls":)" << drafts
          << R"(,"bypasses":)" << bypasses
          << R"(,"injected":)" << injected << R"(,"relaxed":)" << relaxed
@@ -260,6 +261,15 @@ void report(const Generation& g, const string& mode) {
          << R"(,"tokens":)";
     Measurement::print(g.tokens);
     cout << "}\n";
+}
+
+// Only regular A0 W4 generation opts into approximate routing. Controls,
+// custom maps, check modes and mixedbit retain their original contract.
+DecodePolicy policy_for(const string& profile) {
+    if (profile == "code") return {.25f,.25f,4,.12f,.035f,true};
+    if (profile == "math") return {.15f,0,4,.12f,.035f,true};
+    if (profile == "zh" || profile == "en") return {.20f,.18f,6,.12f,.035f,true};
+    return {};
 }
 
 int number(const char* text) {
@@ -325,8 +335,14 @@ int main(int argc, char** argv) try {
     Budget budget;
     expert_policy(budget,selected);
     const bool mixed = budget.cold_format == ColdFormat::mixedbit;
+    bool stack = (mode == "spec" || worker) && !mixed && topo == Topology::A0 &&
+                 !screening && !budget.expert_profile.empty();
+    if (const char* arg = std::getenv("HY4_STACK")) {
+        if (string(arg) == "0") stack = false;
+        else if (string(arg) != "1") throw std::invalid_argument("HY4_STACK: 0 | 1");
+    }
     Config cfg;
-    if (serving_defaults) cfg.greedy = GreedyMode::device;
+    if (serving_defaults || stack) cfg.greedy = GreedyMode::device;
     if (mixed || topo == Topology::B25) cfg.policy = prefill::Policy::cpu;
     if (auto arg = std::getenv("HY4_GREEDY")) {
         string mode(arg);
@@ -340,7 +356,7 @@ int main(int argc, char** argv) try {
         else if (string(arg) == "1") cfg.overlap = true;
         else throw std::invalid_argument("HY4_OVERLAP: 0 | 1");
     }
-    cfg.format = kv_format(cap,serving_defaults);
+    cfg.format = kv_format(cap,serving_defaults || stack);
     cfg.chunk = cap > 4096 ? 128 : 0;
     if (auto arg = std::getenv("HY4_CHUNK")) cfg.chunk = number(arg);
     if (auto arg = std::getenv("HY4_COLD")) {
@@ -353,8 +369,9 @@ int main(int argc, char** argv) try {
         else if (policy == "stream") cfg.policy = prefill::Policy::stream;
         else if (policy != "split") throw std::invalid_argument("HY4_COLD: cpu | split | stream");
     }
-    bool online = serving_defaults, span = false;
+    bool online = serving_defaults || stack, span = stack;
     if (const char* arg = std::getenv("HY4_VEFF")) {
+        span = false;
         if (string(arg) == "online") online = true;
         else if (string(arg) == "legacy") online = false;
         else if (string(arg) == "span") online = span = true;
@@ -372,6 +389,9 @@ int main(int argc, char** argv) try {
             throw std::invalid_argument("HY4_DRAFT: auto | always | off (worker) | check (serve-text)");
     }
     if (worker && (screening || serial)) online = false;
+    if (check_worker || serial) stack = false;
+    // The core loader owns embedding placement. Respect an explicit override.
+    if (stack && setenv("HY4_RECLAIM","1",0)) throw std::runtime_error("embedding placement");
     float margin = 0;
     vector<runtime::Piece> words;
     if (const char* arg = std::getenv("HY4_ACCEPT_MARGIN")) {
@@ -394,7 +414,7 @@ int main(int argc, char** argv) try {
     if (compare && (screening || (mode == "check-beam" && (beam != 1 || leaf))))
         throw std::invalid_argument("comparisons require unscreened verification; check-beam starts at B=1");
     const char* requested = std::getenv("HY4_SAFE_CORES");
-    const unsigned threads = requested ? number(requested) : 10;
+    const unsigned threads = requested ? number(requested) : 12;
     if (threads != 9 && threads != 10 && threads != 12)
         throw std::invalid_argument("HY4_SAFE_CORES: 9 | 10 | 12");
     // The shared loader has only ten reader slots. Keep its affinity policy
@@ -462,7 +482,7 @@ int main(int argc, char** argv) try {
          << R"(,"leaf_swap":)" << leaf << R"(,"capacity":)" << cap << R"(,"chunk":)" << cfg.chunk
          << R"(,"full_prefill":true,"vision":)" << (worker && !text_worker ? "true" : "false")
          << R"(,"veff":")" << (online ? (span ? "span" : "online") : "legacy") << '"'
-         << R"(,"accept_margin":)" << margin
+         << R"(,"stack":)" << stack << R"(,"accept_margin":)" << margin
          << R"(,"resident_draft":)" << (budget.omit_draft ? "false" : "true")
          << R"(,"reinvest":)" << budget.reinvest;
     if (worker)
@@ -509,6 +529,7 @@ int main(int argc, char** argv) try {
                 opt.online_width = online;
                 opt.span = online && span;
                 if (const char* input = std::getenv("HY4_PRE_NORM")) opt.pre_norm = string(input) == "1";
+                if (stack) opt.policy = policy_for(p.expert_profile);
                 opt.margin = margin;
                 opt.words = words.data();
                 opt.bypass = bypass;
@@ -517,7 +538,12 @@ int main(int argc, char** argv) try {
                 auto result = generate(target,ids,n,serial ? nullptr : &*draft,opt);
                 if (stats && !result.cancelled) {
                     size_t calls = 0, skipped = 0, rows = 0, injected = 0, relaxed = 0, wide = 0;
+                    double cpu = 0, sync = 0, aio = 0, draft_time = 0;
                     for (const auto& r : result.rounds) {
+                        cpu += r.stats.cpu_us;
+                        sync += r.stats.wait_us;
+                        aio += r.stats.aio_wait_us;
+                        draft_time += r.draft_us;
                         calls += r.drafted;
                         skipped += r.bypassed;
                         injected += r.injected;
@@ -533,6 +559,10 @@ int main(int argc, char** argv) try {
                               << R"(,"draft_calls":)" << calls << R"(,"bypasses":)" << skipped
                               << R"(,"injected":)" << injected << R"(,"relaxed":)" << relaxed
                               << R"(,"k8":)" << wide << R"(,"prefill_us":)" << result.prefill_us
+                              << R"(,"cpu_us":)" << cpu << R"(,"host_wait_us":)" << sync
+                              << R"(,"router_us":)" << result.router_us
+                              << R"(,"peer_us":)" << result.peer_us
+                              << R"(,"aio_wait_us":)" << aio << R"(,"draft_us":)" << draft_time
                               << R"(,"decode_us":)" << result.decode_us << "}\n";
                 }
                 return result;
@@ -541,6 +571,7 @@ int main(int argc, char** argv) try {
             return 0;
         }
         Options opt;
+        if (stack) opt.policy = policy_for(p.expert_profile);
         opt.cascade = screening;
         opt.leaf_swap = leaf;
         opt.trace_appends = true;

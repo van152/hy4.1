@@ -1,4 +1,5 @@
 #include "runtime.hpp"
+#include "decode.hpp"
 #include "../core/expert_morph.hpp"
 #include <cmath>
 #include <cfloat>
@@ -10,13 +11,13 @@ namespace {
 // Keep decode on one compute stream per GPU. Engram needs only a host
 // producer and a distinct pinned slice per site, not extra HIP queues.
 bool site_pipeline() {
-    static const bool enabled = [] {
+    static const int setting = [] {
         auto arg = std::getenv("HY4_SITE_ENGRAM");
         if (arg && std::strcmp(arg,"0") && std::strcmp(arg,"1"))
             throw std::invalid_argument("HY4_SITE_ENGRAM: 0 | 1");
-        return arg && *arg == '1';
+        return arg ? int(*arg == '1') : -1;
     }();
-    return enabled;
+    return setting < 0 ? DecodeScope::current && DecodeScope::current->policy.fast : setting != 0;
 }
 
 bool pipeline(const Run& r) {
@@ -24,9 +25,9 @@ bool pipeline(const Run& r) {
         auto arg = std::getenv("HY4_ASYNC_ENGRAM");
         if (arg && std::strcmp(arg,"0") && std::strcmp(arg,"1"))
             throw std::invalid_argument("HY4_ASYNC_ENGRAM: 0 | 1");
-        return (arg && *arg == '1') || site_pipeline() || vii_shadows() != 0;
+        return (arg && *arg == '1') || vii_shadows() != 0;
     }();
-    return r.overlap || (enabled && !r.profile);
+    return r.overlap || (!r.profile && (enabled || site_pipeline()));
 }
 
 constexpr int columns = row_bytes/2;

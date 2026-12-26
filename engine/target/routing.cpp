@@ -1,10 +1,12 @@
 #include "runtime.hpp"
 #include "cold.hpp"
+#include "decode.hpp"
 #include <cmath>
 #include <cstdlib>
 #include <numeric>
 
 namespace hy4::target {
+void merge_shards(float*, const float*, const float*, bool, int, Stream);
 namespace {
 constexpr int n = max_batch*dim;
 constexpr int nr = max_batch*routes;
@@ -83,6 +85,24 @@ struct Layer {
     float bias[experts];
     int slot[3][experts];
 
+    // A second cap on the remaining mass also reduces VII and local work.
+    // Never discard an individually protected route, even on an all-hot row.
+    static void trim(float* gains, float cap, float keep_gain) {
+        int order[routes];
+        std::iota(order,order+routes,0);
+        std::sort(order,order+routes,[&](int a,int b) {
+            return gains[a] == gains[b] ? a < b : gains[a] < gains[b];
+        });
+        float total = std::accumulate(gains,gains+routes,0.f), drop = 0;
+        if (!(total > 0)) return;
+        for (auto j : order) {
+            if (drop+gains[j] > cap*total || gains[j] >= keep_gain*total) break;
+            drop += gains[j];
+            gains[j] = 0;
+        }
+        for (int j = 0; j < routes; ++j) gains[j] *= total/(total-drop);
+    }
+
     // choose() emits expert-ID order, not descending gain. Credit both GPUs
     // first, then keep the strongest CPU routes until both limits hold.
     void prune(const int* ids, float* gains, float budget, float keep_gain) const {
@@ -110,7 +130,8 @@ struct Layer {
 
 } // namespace
 
-void choose(const float* logits, const float* bias, int* ids, float* gains) {
+static void select_routes(const float* logits, const float* bias, int* ids, float* gains,
+                          const int* cold) {
     float prob[experts], score[experts];
     int order[experts];
     std::iota(order,order+experts,0);
@@ -120,9 +141,18 @@ void choose(const float* logits, const float* bias, int* ids, float* gains) {
         score[i] = prob[i]+bias[i];
         if (!std::isfinite(score[i])) throw std::runtime_error("nonfinite router score");
     }
-    std::partial_sort(order,order+routes,order+experts,[&](int a,int b) {
+    auto better = [&](int a,int b) {
         return score[a] == score[b] ? a < b : score[a] > score[b];
-    });
+    };
+    if (cold) {
+        // Charge the first 12 to any owner, then fill from resident panels.
+        constexpr int keep = 12;
+        std::partial_sort(order,order+keep,order+experts,better);
+        std::partial_sort(order+keep,order+routes,order+experts,[&](int a,int b) {
+            if ((cold[a] < 0) != (cold[b] < 0)) return cold[a] < 0;
+            return better(a,b);
+        });
+    } else std::partial_sort(order,order+routes,order+experts,better);
     std::sort(order,order+routes);
     float total = 0;
     for (int j = 0; j < routes; ++j) total += prob[order[j]];
@@ -132,11 +162,18 @@ void choose(const float* logits, const float* bias, int* ids, float* gains) {
     }
 }
 
+void choose(const float* logits, const float* bias, int* ids, float* gains) {
+    select_routes(logits,bias,ids,gains,nullptr);
+}
+
 struct Routing::Impl {
     Weights weights;
     Topology topology;
     RouteFn observe;
     // E.g. .25/.05 drops at most 25% in total and no single route worth >=5%.
+    const bool explicit_bias = std::getenv("HY4_HOT_MARGIN");
+    const bool explicit_rank = std::getenv("HY4_COLD_RANK") || std::getenv("HY4_SKETCH");
+    const bool explicit_prune = std::getenv("HY4_COLD_PRUNE");
     const float budget = route_fraction("HY4_COLD_PRUNE",0.f,true);
     const float keep_gain = route_fraction("HY4_COLD_KEEP_GAIN",1.f);
     Layer map[layers];
@@ -145,6 +182,7 @@ struct Routing::Impl {
     vector<float> mid, part;
     float out[n];
     Pinned bounce{sizeof(float)*(max_batch*experts+n)+2*packet_bytes};
+    float* mapped[2]{};
     Device first{0};
     Queue copy{0}, hot{0};
     Fence latent, plans, hot_done, return_done;
@@ -165,6 +203,14 @@ struct Routing::Impl {
             download(map[l].bias,local.fp(name,experts),sizeof(map[l].bias));
         }
         bind(place);
+        if (topology == Topology::A0) {
+            for (int d : {1,0}) {
+                HY4_HIP(hipSetDevice(d));
+                void* alias;
+                HY4_HIP(hipHostGetDevicePointer(&alias,bounce.data(),0));
+                mapped[d] = static_cast<float*>(alias)+max_batch*experts+2*packet_bytes/sizeof(float);
+            }
+        }
     }
 
     void bind(const PlacementFn& place) {
@@ -225,6 +271,10 @@ struct Routing::Impl {
         auto peer = local+packet_bytes/sizeof(float);
         size_t bytes = r.k*dim*sizeof(float);
         int owner = layer_device(topology,layer);
+        auto scope = DecodeScope::current;
+        const bool fast = scope && scope->policy.fast && !r.profile && !r.trace &&
+                          topology == Topology::A0 && !observe;
+        double prior = r.stats ? r.stats->wait_us : 0;
         Stream dma = r.overlap ? (owner ? remote.s : copy.s) : r.s;
         auto& published = owner ? tail_latent : latent;
         auto& routed = owner ? tail_plans : plans;
@@ -238,23 +288,43 @@ struct Routing::Impl {
             routed.record(dma);
             shared(); // reads FFN input, never the packet or routed scratch
             r.wait(routed);
+        } else if (fast) {
+            // Publish just the packet. Shared work can run during host routing.
+            routed.record(r.s);
+            shared();
+            r.wait(routed);
         } else r.wait(r.s);
 
+        if (scope && r.stats) scope->router_us += r.stats->wait_us-prior;
         const Layer& m = map[layer];
         auto start = Clock::now();
         float prune = budget;
         if (prune < 0.f) {
-            // Morph publishes the new profile *after* rebind. Read the committed
-            // name here: pruning prose cost more rejected rows than it saved.
+            // Morph publishes the new profile after rebind.
             const auto& profile = weights.m.placement().expert_profile;
             prune = profile == "code" ? .25f : profile == "math" ? .15f : 0.f;
         }
-        for (int b = 0; b < r.k; ++b) {
-            choose(router+b*experts,m.bias,ids+b*routes,gains+b*routes);
-            if (prune) m.prune(ids+b*routes,gains+b*routes,prune,keep_gain);
+        const float tail = fast && !explicit_prune ? scope->policy.tail : 0.f;
+        if (fast && !explicit_prune) prune = scope->policy.cold;
+        // Loader overrides already modified the device logits / downloaded bias.
+        // Otherwise use the current profile without freezing Model::morph.
+        float adjusted[experts];
+        auto bias = m.bias;
+        if (fast && !explicit_bias) {
+            for (int i = 0; i < experts; ++i)
+                adjusted[i] = m.bias[i] + (m.slot[0][i] >= 0 ? scope->policy.local :
+                                           m.slot[1][i] >= 0 ? scope->policy.peer : 0.f);
+            bias = adjusted;
         }
-        Plan a(r.k,ids,m.slot[0]), b(r.k,ids,m.slot[1]);
-        Plan c(r.k,ids,m.slot[cpu],prune ? gains : nullptr);
+        for (int b = 0; b < r.k; ++b) {
+            select_routes(router+b*experts,bias,ids+b*routes,gains+b*routes,
+                          fast && !explicit_rank ? m.slot[cpu] : nullptr);
+            if (prune) m.prune(ids+b*routes,gains+b*routes,prune,keep_gain);
+            if (tail) m.trim(gains+b*routes,tail,keep_gain);
+        }
+        auto mask = tail ? gains : nullptr;
+        Plan a(r.k,ids,m.slot[0],mask), b(r.k,ids,m.slot[1],mask);
+        Plan c(r.k,ids,m.slot[cpu],prune || tail ? gains : nullptr);
         if (r.profile) {
             r.profile->us[Profile::dispatch] += elapsed(start);
             r.profile->jobs[0] += a.jobs.size();
@@ -274,27 +344,48 @@ struct Routing::Impl {
         auto& device = owner ? second : first;
         const auto& plan = owner ? b : a;
         bool home = !plan.jobs.empty(), away = !split && !b.jobs.empty();
+        // For A0, launch VII first. Its combine kernel writes the return
+        // directly into a portable host slot. The unused tail of the local
+        // metadata packet holds the CPU result; neither aliases x or gains.
+        if (fast && away) {
+            HY4_HIP(hipSetDevice(1));
+            second.launch(r,layer,b,x,nullptr,mapped[1],remote.s);
+            peer_done.record(remote.s);
+            HY4_HIP(hipSetDevice(0));
+        }
         if (!split && home) {
             std::copy_n(gains,r.k*routes,local);
-            // The host acquired plans, so the latent is already published.
             first.launch(r,layer,a,local,packet+r.k*experts,merged,r.overlap ? hot.s : r.s);
             if (r.overlap) hot_done.record(hot.s);
         }
-        if (!r.overlap && !r.profile) shared();
-        if (away) {
+        if (!fast && !r.overlap && !r.profile) shared();
+        if (!fast && away) {
             HY4_HIP(hipSetDevice(1));
             second.launch(r,layer,b,x,nullptr,second.out.p,remote.s);
             r.copy(peer,second.out.p,bytes,hipMemcpyDeviceToHost,remote.s,true);
             if (r.overlap) peer_done.record(remote.s);
         }
-        auto before = Clock::now();
-        cold[layer].run(c,{nullptr,c.jobs.data(),x,gains,mid.data(),part.data(),out,nullptr,
-                           table.data()+layer*experts});
-        double us = elapsed(before);
-        if (r.stats) r.stats->cpu_us += us;
-        if (r.profile) {
-            r.profile->cpu_us += us;
-            r.profile->us[Profile::parallel_moe] += us;
+        bool has_cpu = !c.jobs.empty();
+        if (!fast || has_cpu) {
+            auto before = Clock::now();
+            cold[layer].run(c,{nullptr,c.jobs.data(),x,gains,mid.data(),part.data(),
+                               fast ? peer-n : out,nullptr,table.data()+layer*experts});
+            double us = elapsed(before);
+            if (r.stats) r.stats->cpu_us += us;
+            if (r.profile) {
+                r.profile->cpu_us += us;
+                r.profile->us[Profile::parallel_moe] += us;
+            }
+        }
+        if (fast) {
+            // Next layer's router readback (or head at the last layer) is
+            // ordered after this join. No host reuse before it acquires r.s.
+            if (away) peer_done.join(r.s);
+            if (r.overlap && home) hot_done.join(r.s);
+            if (away || has_cpu || !home)
+                merge_shards(merged,away ? mapped[0] : nullptr,has_cpu ? mapped[0]-n : nullptr,
+                             home,r.k,r.s);
+            return;
         }
         if (split) {
             // Pay one H2D including *all* dispatch metadata. CPU no longer
@@ -312,8 +403,10 @@ struct Routing::Impl {
             return;
         }
         if (away) {
+            prior = r.stats ? r.stats->wait_us : 0;
             if (r.overlap) r.wait(peer_done);
             else r.wait(remote.s);
+            if (scope && r.stats) scope->peer_us += r.stats->wait_us-prior;
             if (r.profile) second.record(*r.profile);
             HY4_HIP(hipSetDevice(0));
         }
