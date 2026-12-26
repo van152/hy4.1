@@ -7,10 +7,14 @@ namespace hy4::target {
 // both GPU route masks remain identical to those of the W4 placement.
 class ColdDispatch {
     std::vector<cold::View> views_;
+    cold::GatePolicy gate_;
 public:
     void bind(const Model& model, int layer) {
         const auto& placement = model.placement();
-        if (placement.cold_format == ColdFormat::w4) return;
+        if (placement.cold_format == ColdFormat::w4) {
+            gate_ = cold::gate_policy();
+            return;
+        }
         views_.resize(experts);
         const auto& owners = placement.owner.at(layer-1);
         for (int id = 0; id < experts; ++id) {
@@ -24,6 +28,7 @@ public:
 
     void run(const Plan& plan, MoE m) const {
         if (plan.jobs.empty()) std::fill_n(m.out,plan.batch*dim,0.f);
+        else if (gate_.up_rows && !m.rounded) cold::gate_first(plan,m,gate_);
         else if (views_.empty()) cpu_moe(plan,m);
         else cold::moe(plan,views_.data(),m);
     }

@@ -27,6 +27,18 @@ void expand(const View& view, bool down, float* out); // checkpoint row order
 // Pass ONLY a CPU Plan (peer slots = -1). No uncompressed weights used; views
 // are indexed by local CPU slot. Scratch and QDQ convention as in cpu_moe.
 void moe(const Plan& plan, const View* views, MoE p);
+
+// Opt-in approximate W4 decode: HY4_GATE_KEEP=up_percent,down_groups
+// (1..100,1..12). E.g. 35,6 keeps the six highest-energy Gate blocks,
+// then about 45 Up rows per retained 128. Masks are shared across a
+// grouped job, so the result can depend on speculative width. Even
+// 100,12 uses Q8 activations; unset or 0 restores the original CPU path.
+struct GatePolicy {
+    int up_rows = 0, down_groups = 0;
+};
+GatePolicy gate_policy();
+void gate_first(const Plan& plan, MoE p, GatePolicy policy);
+
 // Bulk prefill jobs are already grouped into <=8-row tiles. Route indices
 // remain relative to the entire chunk, with holes for both GPU owners.
 void grouped(const std::vector<Job>& jobs, int batch, const View* views, MoE p);
