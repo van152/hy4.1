@@ -74,6 +74,21 @@ inline int hot_device(Topology t, const std::string& name) {
     return layer_device(t,std::stoi(name.substr(13)));
 }
 
+inline bool reclaim(const Budget& b) {
+    auto arg = std::getenv("HY4_RECLAIM");
+    if (!arg || std::string_view(arg) == "0") return false;
+    if (std::string_view(arg) != "1") throw std::invalid_argument("HY4_RECLAIM: 0 | 1");
+    return b.topology == Topology::A0 && b.omit_vision && !b.expert_profile.empty() &&
+           b.cold_format == ColdFormat::w4;
+}
+
+// One BF16 row (6 KiB) per input token; do not dedicate ~708 MiB of
+// device-local space to the entire vocabulary. The dense head stays local.
+inline constexpr auto embedding = "model.embed_tokens.weight";
+inline int storage_device(const Budget& b, const std::string& name) {
+    return name == embedding && reclaim(b) ? host : hot_device(b.topology,name);
+}
+
 // No pooling across cards. hot is this card's fixed payload only.
 // Subtract one charge at a time to avoid wrapping on an oversized reserve.
 inline size_t expert_room(const Budget& b, int device, size_t hot,
@@ -84,7 +99,12 @@ inline size_t expert_room(const Budget& b, int device, size_t hot,
     // to a slot ceiling. Otherwise even a low deployment cap loses slots.
     size_t held = !b.expert_profile.empty() && b.topology == Topology::A0 &&
                   !b.reinvest && device == 0 ? b.kv_credit : 0;
-    for (size_t charge : {b.gpu_reserve.at(device),b.gpu_overhead,hot,held}) {
+    // Short A0 text runs leave >1 GiB per card at READY with the CLI's
+    // 512 MiB driver allowance. Reclaim only part of that allowance, not
+    // the physical reserve, KV budget or deployment caps.
+    size_t overhead = b.gpu_overhead;
+    if (reclaim(b) && overhead == 512*MiB) overhead -= 192*MiB;
+    for (size_t charge : {b.gpu_reserve.at(device),overhead,hot,held}) {
         if (free < charge)
             throw std::runtime_error("GPU "+std::to_string(device)+" insufficient VRAM");
         free -= charge;

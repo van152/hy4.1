@@ -1,4 +1,5 @@
 #include "../kernels/device.hpp"
+#include "../core/expert_morph.hpp"
 #include "ops.hpp"
 #include "state.hpp"
 #include <cfloat>
@@ -74,8 +75,22 @@ __global__ void screen_rows(const float* logits, Tokens ids, unsigned* rejected)
     if (mask) atomicOr(rejected,mask);
 }
 
+// Advisory counts only: selection and combination still run through
+// the normal router. This stream writes no host memory during decode.
+__global__ void count_routes(const float* logits, RouterTap tap) {
+    __shared__ float scores[experts];
+    int e = threadIdx.x;
+    float s = sigmoid(logits[blockIdx.x*experts+e])+tap.bias[e];
+    scores[e] = s;
+    __syncthreads();
+    int rank = 0;
+    for (int i = 0; i < experts && rank < routes; ++i)
+        rank += scores[i] > s || (scores[i] == s && i < e);
+    if (rank < routes) atomicAdd(tap.hits+e,1u);
+}
+
 // Each subwave loads a full 128-channel stripe. Reuse it across verify slots.
-template<int B>
+template<int B, bool Exact = true>
 __global__ void project(BF w, const float* x, float* y, int rows, int cols, int k, BF bias) {
     int lane = threadIdx.x%32, r = blockIdx.x*8+threadIdx.x/32;
     x += blockIdx.y*B*cols;
@@ -88,14 +103,14 @@ __global__ void project(BF w, const float* x, float* y, int rows, int cols, int 
         float a = bf(p.x), b = bf(p.x>>16), c = bf(p.y), d = bf(p.y>>16);
         #pragma unroll
         for (int t = 0; t < B; ++t) {
-            if (t >= k) break;
+            if (!Exact && t >= k) break;
             auto v = reinterpret_cast<const float4*>(x+t*cols)[i];
             acc[t] = fmaf(a,v.x,fmaf(b,v.y,fmaf(c,v.z,fmaf(d,v.w,acc[t]))));
         }
     }
     #pragma unroll
     for (int t = 0; t < B; ++t) {
-        if (t >= k) break;
+        if (!Exact && t >= k) break;
         float z = sum<32>(acc[t]);
         if (!lane) y[t*rows+r] = bias ? z+bf(bias[r]) : z;
     }
@@ -211,8 +226,24 @@ void swa_rope(float* q, const float* kv, float* cache, const float* angles,
 }
 void bf_linear(BF w, const float* x, float* y, int rows, int cols, int k, Stream s, BF bias) {
     if (rows%8 || cols%128) throw std::invalid_argument("BF16 projection shape");
-    if (k == 1) project<1><<<rows/8,256,0,s>>>(w,x,y,rows,cols,k,bias);
-    else project<8><<<dim3(rows/8,(k+7)/8),256,0,s>>>(w,x,y,rows,cols,k,bias);
+    // Decode verification is never wider than eight. Specialize the
+    // live width so short proposals do not reserve eight accumulators
+    // and test the tail inside every 128-channel stripe.
+    switch (k) {
+    case 1: project<1><<<rows/8,256,0,s>>>(w,x,y,rows,cols,k,bias); break;
+    case 2: project<2><<<rows/8,256,0,s>>>(w,x,y,rows,cols,k,bias); break;
+    case 3: project<3><<<rows/8,256,0,s>>>(w,x,y,rows,cols,k,bias); break;
+    case 4: project<4><<<rows/8,256,0,s>>>(w,x,y,rows,cols,k,bias); break;
+    case 5: project<5><<<rows/8,256,0,s>>>(w,x,y,rows,cols,k,bias); break;
+    case 6: project<6><<<rows/8,256,0,s>>>(w,x,y,rows,cols,k,bias); break;
+    case 7: project<7><<<rows/8,256,0,s>>>(w,x,y,rows,cols,k,bias); break;
+    case 8: project<8><<<rows/8,256,0,s>>>(w,x,y,rows,cols,k,bias); break;
+    default: project<8,false><<<dim3(rows/8,(k+7)/8),256,0,s>>>(w,x,y,rows,cols,k,bias);
+    }
+    if (rows == experts && cols == width) {
+        auto tap = router_tap(w);
+        if (tap.hits) count_routes<<<k,experts,0,s>>>(y,tap);
+    }
 }
 void rms(float* data, BF w, int cols, int stride, int k, Stream s, float eps, const float* residual) {
     normalize<<<k,256,0,s>>>(data,w,cols,stride,eps,residual);

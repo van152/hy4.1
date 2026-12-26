@@ -4,8 +4,40 @@
 
 namespace hy4 {
 
+// Decode and bulk share BF16 projections. Identify the exact router by
+// its allocation, not merely by shape. Pointers live until Model teardown.
+struct RouterTap {
+    const float* bias;
+    unsigned* hits;
+};
+RouterTap router_tap(const void* weight);
+
 // Flattened logical IDs, not offsets into a particular layer's shard.
 struct Exchange { int hot, cold, device; };
+
+// One frequency window per refresh. A rejected proposal still costs a
+// panel read, so count evaluated routes, not just committed tokens.
+inline std::vector<Exchange> promote_vii(const Placement& live,
+                                         const std::vector<unsigned>& hits, size_t limit,
+                                         std::istream& seed) {
+    std::vector<int> cold, idle;
+    // Evict the seed profile's least popular unused entries first,
+    // rather than draining the first few layers.
+    int i;
+    while (seed >> i) {
+        int d = live.owner.at(i/experts).at(i%experts);
+        if (d == host && hits[i] >= 3) cold.push_back(i);
+        if (d == 1 && !hits[i]) idle.push_back(i);
+    }
+    size_t n = std::min({limit,cold.size(),idle.size()});
+    std::partial_sort(cold.begin(),cold.begin()+n,cold.end(),[&](int a,int b) {
+        return hits[a] == hits[b] ? a < b : hits[a] > hits[b];
+    });
+    std::vector<Exchange> pairs;
+    pairs.reserve(n);
+    for (size_t j = 0; j < n; ++j) pairs.push_back({idle[idle.size()-1-j],cold[j],1});
+    return pairs;
+}
 
 inline std::vector<Exchange> profile_delta(const Placement& live, const Placement& desired) {
     if (live.topology != desired.topology || live.gpu_slots != desired.gpu_slots)
@@ -55,14 +87,15 @@ public:
     ProfileFatal() : std::runtime_error("profile rollback failed; discard model") {}
 };
 
-// Precondition: exclusive, drained session. read/write are synchronous.
+// Precondition: exclusive, drained session. transfer retires all DMA
+// before returning, running the supplied host work while copies are in flight.
 // Nothing can observe a partial epoch: neither dispatch table is in use,
 // and the worker cannot ACK until *both* caches have been refreshed.
-template<class Read, class Write, class Rebind>
+template<class Transfer, class Rebind>
 MorphResult exchange_profile(Placement& live, std::vector<Panel>& panels,
                              const PartBytes& sizes, const std::vector<Exchange>& pairs,
                              std::string next, std::byte* scratch, size_t capacity,
-                             Read read, Write write, Rebind rebind) {
+                             Transfer transfer, Rebind rebind) {
     size_t bytes = 0;
     for (size_t n : sizes) {
         if (!n || n > capacity/2-bytes) throw std::invalid_argument("profile scratch");
@@ -73,30 +106,31 @@ MorphResult exchange_profile(Placement& live, std::vector<Panel>& panels,
     auto exchange = [&](const Exchange& x) {
         auto& gpu = panels[x.hot];
         auto& cpu = panels[x.cold];
-        size_t offset = 0;
-        for (size_t j = 0; j < sizes.size(); ++j) {
-            read(x.device,scratch+offset,gpu[j],sizes[j]);
-            std::memcpy(scratch+bytes+offset,cpu[j],sizes[j]);
-            offset += sizes[j];
-        }
-        auto upload = [&](const std::byte* src) {
+        auto saved = scratch, incoming = scratch+bytes;
+        // Never DMA and memcpy the same staging half concurrently.
+        transfer(x.device,gpu,saved,false,[&] {
+            auto dst = incoming;
             for (size_t j = 0; j < sizes.size(); ++j) {
-                write(x.device,gpu[j],src,sizes[j]);
-                src += sizes[j];
+                std::memcpy(dst,cpu[j],sizes[j]);
+                dst += sizes[j];
             }
+        });
+        auto install = [&](std::byte* device_src, const std::byte* host_src) {
+            transfer(x.device,gpu,device_src,true,[&] {
+                for (size_t j = 0; j < sizes.size(); ++j) {
+                    std::memcpy(cpu[j],host_src,sizes[j]);
+                    host_src += sizes[j];
+                }
+            });
         };
         try {
-            upload(scratch+bytes);
+            install(incoming,saved);
         } catch (...) {
-            // A failed H2D may already have overwritten part of its destination.
-            try { upload(scratch); }
+            // Both destinations may have been written; both originals
+            // are still intact in the two pinned halves.
+            try { install(saved,incoming); }
             catch (...) { throw ProfileFatal(); }
             throw;
-        }
-        offset = 0;
-        for (size_t j = 0; j < sizes.size(); ++j) {
-            std::memcpy(cpu[j],scratch+offset,sizes[j]);
-            offset += sizes[j];
         }
     };
     // Pairs are disjoint. Keep the old physical pointers throughout the

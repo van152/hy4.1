@@ -5,6 +5,18 @@
 
 namespace hy4::target {
 namespace {
+// Keep decode on one compute stream per GPU. Engram needs only a host
+// producer and a distinct pinned slice per site, not extra HIP queues.
+bool pipeline(const Run& r) {
+    static const bool enabled = [] {
+        auto arg = std::getenv("HY4_ASYNC_ENGRAM");
+        if (arg && std::strcmp(arg,"0") && std::strcmp(arg,"1"))
+            throw std::invalid_argument("HY4_ASYNC_ENGRAM: 0 | 1");
+        return arg && *arg == '1';
+    }();
+    return r.overlap || (enabled && !r.profile);
+}
+
 constexpr int columns = row_bytes/2;
 static_assert(columns*heads == dim);
 
@@ -73,11 +85,10 @@ void Memory::prefetch(const Run& r, const vector<int>& history, Memory* tail) {
     if (producer.valid()) producer.get();
     if (r.image_start < r.pos+r.k && r.image_end > r.pos) return;
     auto h = runtime::before(history.data(),r.pos);
-    auto s = io->prefetch(h,history.data()+r.pos,r.k);
-    if (r.overlap) {
+    if (pipeline(r)) {
         // Keep L19's single submit and a single collector. Publish each
         // prepared site independently; never wait for layer 31 at layer 1.
-        if (capacity != max_batch || (tail && tail->io != io))
+        if (capacity != max_batch || r.k < 1 || r.k > capacity || (tail && tail->io != io))
             throw std::logic_error("invalid decode Engram owner");
         std::array<std::promise<void>,runtime::engram_layers.size()> done;
         std::array<Memory*,runtime::engram_layers.size()> owners;
@@ -86,20 +97,27 @@ void Memory::prefetch(const Run& r, const vector<int>& history, Memory* tail) {
             owners[i] = tail && layer >= split_layer ? tail : this;
             owners[i]->sites.at(layer).ready = done[i].get_future();
         }
-        producer = std::async(std::launch::async,[this,owners,done=std::move(done)]() mutable {
-            for (size_t i = 0; i < owners.size(); ++i) {
-                try {
+        // Copy the tiny token packet: an aborted append can rewind history
+        // before the producer drains. Never borrow the caller's vector.
+        std::array<int,max_batch> ids{};
+        std::copy_n(history.data()+r.pos,r.k,ids.data());
+        producer = std::async(std::launch::async,[this,h,ids,k=r.k,owners,done=std::move(done)]() mutable {
+            size_t i = 0;
+            try {
+                io->prefetch(h,ids.data(),k);
+                for (; i < owners.size(); ++i) {
                     int layer = runtime::engram_layers[i];
                     auto& owner = *owners[i];
                     owner.features_for(io->rows(layer),owner.staging(true,layer));
                     done[i].set_value();
-                } catch (...) {
-                    for (; i < done.size(); ++i) done[i].set_exception(std::current_exception());
-                    return;
                 }
+            } catch (...) {
+                for (; i < done.size(); ++i) done[i].set_exception(std::current_exception());
             }
         });
+        return;
     }
+    auto s = io->prefetch(h,history.data()+r.pos,r.k);
     if (r.profile) {
         auto& a = r.profile->aio;
         a.rows += s.rows;
@@ -128,12 +146,12 @@ void Memory::add(const Run& r, int layer, const vector<int>& history, float* str
         r.profile->aio_pending_after_l0 += pending;
     }
     const runtime::Rows* rows = nullptr;
-    if (r.overlap) it->second.ready.get();
+    if (pipeline(r)) it->second.ready.get();
     else rows = &io->rows(layer);
     double us = elapsed(start);
     if (r.profile) r.profile->us[Profile::engram_io] += us;
     if (r.stats) r.stats->aio_wait_us += us;
-    auto z = staging(r.overlap,layer);
+    auto z = staging(pipeline(r),layer);
     if (rows) r.timed(Profile::engram_compute,[&] { features_for(*rows,z); },false);
     if (r.trace && layer == 1) {
         int64_t indices[max_batch*heads];
@@ -204,7 +222,7 @@ size_t Memory::prepare(const Run& r, int layer, const vector<int>& history) {
         for (size_t i = 0; i < unique; i += EngramReader::max_batch)
             reader->gather(requests.data()+i,rows.data()+i,std::min(unique-i,EngramReader::max_batch));
     },false);
-    auto z = staging(r.overlap,layer);
+    auto z = staging(capacity == max_batch && pipeline(r),layer);
     r.timed(Profile::engram_compute,[&] {
         for (size_t i = 0; i < count; ++i)
             if (indices[i] < 0) std::fill_n(z+i*columns,columns,0.f);
@@ -219,7 +237,7 @@ size_t Memory::prepare(const Run& r, int layer, const vector<int>& history) {
 
 void Memory::apply(const Run& r, int layer, float* streams, bool release) {
     if (r.k < 1 || r.k > capacity || !sites.count(layer)) throw std::invalid_argument("Engram site");
-    auto z = staging(r.overlap,layer);
+    auto z = staging(capacity == max_batch && pipeline(r),layer);
     r.copy(features.p,z,r.k*dim*sizeof(float),hipMemcpyHostToDevice,r.s);
     if (release) r.wait(r.s); // Let the next chunk producer reuse stage.
     r.timed(Profile::engram_compute,[&] {
