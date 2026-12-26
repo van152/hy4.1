@@ -18,7 +18,7 @@ from analyze import default_trace, read_trace
 T = 16
 
 
-def target(ckpt, rows, queries, contexts=None):
+def target(ckpt, rows, queries, contexts=None, on_layer=None):
     w = LayerWeights(ckpt)
     streams = [w.embed(r.tolist())[:, None].expand(-1, 4, -1).contiguous() for r in rows]
     routes = []
@@ -26,6 +26,8 @@ def target(ckpt, rows, queries, contexts=None):
         memory_guard()
         streams, trace = forward(w, i, streams, rows, contexts)
         if i:
+            if on_layer is not None:
+                on_layer(i, trace, len(rows))
             routes.append(trace["route_ids"].view(len(rows), -1, 16).numpy().astype(np.uint16))
         if i % 5 == 0:
             print("target", len(rows[0]), i, flush=True)
@@ -70,7 +72,7 @@ def proposals(w, hidden, contexts, anchors):
 
 
 @torch.inference_mode()
-def main():
+def main(on_verify_layer=None):
     torch.set_num_threads(8)
     torch.set_num_interop_threads(1)
     torch.set_float32_matmul_precision("highest")
@@ -93,7 +95,7 @@ def main():
         raise ValueError("unsupported placeholder")
     print("draft generated; verifying", len(block), "blocks", flush=True)
     full = [torch.cat((prefix, chain)) for prefix, chain in zip(rows, block)]
-    _, check, routed = target(ckpt, full, slice(T-1, T+7))
+    _, check, routed = target(ckpt, full, slice(T-1, T+7), on_layer=on_verify_layer)
     torch.testing.assert_close(check[:, :1], anchors)
     match = (block[:, 1:] == check[:, 1:]).int().cumprod(1).sum(1)
     ids = routed[:, T:].reshape(-1, 41, 16)

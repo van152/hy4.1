@@ -8,8 +8,21 @@ FLAGS := -std=c++17 -O3 -Wall -Wextra
 ARCH := --offload-arch=gfx1201 --offload-arch=gfx906:sramecc+:xnack-
 OBJS := $(K)/build/moe_avx2.o $(K)/build/moe.o $(K)/build/fp8.o
 
-.PHONY: all kernels metrics
+.PHONY: all kernels metrics panel-cpu
 all: build/simulate build/replay
+
+# Optional paired CPU replay. Supply the pre-change moe_avx2.cpp explicitly;
+# do not require a Git checkout or link the HIP bench into the CPU reference.
+panel-cpu: | build
+	test -s "$(BASE_CPP)"
+	$(MAKE) -C ../../engine/target build/safe
+	$(MAKE) -C ../../engine/core build/safetensors.o
+	$(MAKE) -C $(K) build/moe_avx2.o
+	$(CXX) $(FLAGS) -mavx2 -mfma -fopenmp -I$(K) -Dcpu_moe=baseline_moe \
+	    -Dcpu_grouped=baseline_grouped -c "$(BASE_CPP)" -o build/baseline.o
+	$(CXX) $(FLAGS) -mavx2 -mfma -fopenmp -I$(K) -I../../engine/core panel_cpu.cpp \
+	    build/baseline.o $(K)/build/moe_avx2.o ../../engine/core/build/safetensors.o \
+	    -l:libjansson.so.4 -o build/panel_cpu
 
 # NumPy only. A fresh local capture takes precedence over the shipped trace.
 metrics: build/simulate
