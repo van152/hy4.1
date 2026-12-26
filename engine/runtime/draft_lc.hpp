@@ -165,7 +165,7 @@ __global__ void lc_out(Linear a, const H8* x, const float* scale, BF* logits,
 constexpr int lc_tiles = vocab/1024;
 static_assert(vocab == lc_tiles*1024 && lc_tiles <= 128);
 struct Tile {
-    float peak, sum;
+    float peak, sum, moment;
     int id[4];
     float value[4];
 };
@@ -174,6 +174,7 @@ template<int B>
 struct BeamScratch {
     Tile tile[B][lc_tiles];
     lc::Children row[B];
+    float entropy[B];
     BeamPath paths[2][B];
 };
 
@@ -189,14 +190,18 @@ __global__ void shortlist(const BF* logits, BeamScratch<B>* work) {
         peak = fmaxf(peak,v[i]);
     }
     peak = reduce<true>(peak);
-    float sum = 0;
+    float sum = 0, moment = 0;
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        sum += expf(v[i]-peak);
+        float weight = expf(v[i]-peak);
+        sum += weight;
+        if constexpr (B == 4) moment += weight*(peak-v[i]);
         if (base+i*256 >= 120000) v[i] = -INFINITY;
     }
     sum = reduce(sum);
+    if constexpr (B == 4) moment = reduce(moment);
     if (!t) {
+        if constexpr (B == 4) tile.moment = moment;
         tile.peak = peak;
         tile.sum = sum;
     }
@@ -222,7 +227,18 @@ __global__ void normalize_candidates(BeamScratch<B>* work, int* invalid) {
     const Tile& tile = work->tile[blockIdx.x][t < lc_tiles ? t : 0];
     auto& row = work->row[blockIdx.x];
     float peak = reduce<true>(t < lc_tiles ? tile.peak : -INFINITY);
-    float log_sum = logf(reduce(t < lc_tiles ? tile.sum*expf(tile.peak-peak) : 0.f));
+    float scale = t < lc_tiles ? expf(tile.peak-peak) : 0.f;
+    float sum = reduce(tile.sum*scale);
+    float log_sum = logf(sum);
+    if constexpr (B == 4) {
+        // H = log Z + E[global peak - logit], including special IDs.
+        float moment = reduce(scale*(tile.moment+tile.sum*(peak-tile.peak)));
+        if (!t) {
+            float h = log_sum + moment/sum;
+            if (!isfinite(h)) atomicExch(invalid,1);
+            work->entropy[blockIdx.x] = h;
+        }
+    }
     int j = 0;
     for (int k = 0; k < B; ++k) {
         float v = t < lc_tiles ? tile.value[j] : -INFINITY;
@@ -241,6 +257,19 @@ __global__ void normalize_candidates(BeamScratch<B>* work, int* invalid) {
 
 template<int B>
 __global__ void prune(BeamScratch<B>* work, DraftResult* result, int slot) {
+    if constexpr (B == 4) {
+        auto& f = result->proposals.frontier;
+        for (int i = 0; i < (slot == 0 ? 1 : slot == 1 ? B : 0); ++i) {
+            auto& out = slot ? f.children[i] : f.root;
+            const auto& row = work->row[i];
+            out.confidence = row.confidence;
+            out.entropy = work->entropy[i];
+            for (int j = 0; j < B; ++j) {
+                out.ids[j] = row.id[j];
+                out.logp[j] = row.logp[j];
+            }
+        }
+    }
     auto next = work->paths[slot%2];
     lc::advance<B>(slot,work->paths[1-slot%2],work->row,next);
     result->proposals.winner[slot] = next[0];

@@ -1,7 +1,36 @@
 #include "spec.hpp"
 #include "runtime.hpp"
+#include <cstdio>
 
 namespace hy4::target {
+
+namespace {
+// Keep diagnostic rows separate from the CLI protocol and outside decode
+// timing. Only audit runs on every serial anchor (including the final one).
+void shadow(const Generation& g, const vector<runtime::Frontier>& rows) {
+    if (rows.size() != g.rounds.size()) throw std::logic_error("incomplete LC audit");
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const auto& f = rows[i];
+        auto emit = [&](int parent, const runtime::Shortlist& s, int label) {
+            std::fprintf(stderr,
+                R"({"pos":%d,"anchor":%d,"parent":%d,"ids":[%d,%d,%d,%d],)"
+                R"("logp":[%.9g,%.9g,%.9g,%.9g],"gap":%.9g,"entropy":%.9g,)"
+                R"("w_conf":%.9g,"label":%d})" "\n",
+                g.rounds[i].position,g.tokens[i],parent,
+                s.ids[0],s.ids[1],s.ids[2],s.ids[3],
+                s.logp[0],s.logp[1],s.logp[2],s.logp[3],s.logp[0]-s.logp[1],
+                s.entropy,s.confidence,label);
+        };
+        emit(-1,f.root,g.tokens[i+1]);
+        for (int j = 0; j < 4; ++j) {
+            int id = f.root.ids[j];
+            // A wrong parent has no serial label, even if the child ID
+            // happens to coincide with the next serial output.
+            emit(id,f.children[j],id == g.tokens[i+1] && i+2 < g.tokens.size() ? g.tokens[i+2] : -1);
+        }
+    }
+}
+} // namespace
 
 Generation generate(Target& target, const vector<int>& prompt, int count,
                     runtime::DFly* draft, const Options& options) {
@@ -9,9 +38,14 @@ Generation generate(Target& target, const vector<int>& prompt, int count,
     HY4_HIP(hipSetDevice(target.tail()));
     if (!draft) return drive(target,prompt,count,{},options);
     Queue queue(target.tail());
-    return drive(target,prompt,count,[&](int anchor, const runtime::TargetPrefix& p, double* us) {
-        return draft->propose(anchor,p,queue.s,us);
+    vector<runtime::Frontier> rows;
+    auto result = drive(target,prompt,count,[&](int anchor, const runtime::TargetPrefix& p, double* us) {
+        auto d = draft->propose(anchor,p,queue.s,us);
+        if (options.audit && us && d.beam == 4) rows.push_back(d.frontier);
+        return d;
     },options);
+    if (!rows.empty()) shadow(result,rows);
+    return result;
 }
 
 } // namespace hy4::target

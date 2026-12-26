@@ -18,11 +18,23 @@ struct BeamPath : Chain {
     float sibling_logp[2];       // joint reach mass in log space
 };
 
+// Unpruned LC rows for a two-step reachability audit / compact verifier.
+// children[i] is recomputed with root.ids[i], not the greedy predecessor.
+struct Shortlist {
+    int ids[4];
+    float logp[4], confidence, entropy;
+};
+
+struct Frontier {
+    Shortlist root, children[4];
+};
+
 // ids/confidence remain the independent greedy control used to price V.
 // The winner at depth q need not prefix the winner at depth q+1.
 struct Proposal : Chain {
     int beam;                    // zero-initialized = greedy
     BeamPath winner[queries];    // indexed by q-1, only for beam > 1
+    Frontier frontier;           // only populated for beam 4
 };
 
 // Tail-device linear DSA views ending immediately before the anchor. A null selection
