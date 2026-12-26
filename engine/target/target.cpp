@@ -5,6 +5,7 @@
 #include <cmath>
 
 namespace hy4::target {
+void head_norm(const float*, float*, BF, int, Stream);
 namespace {
 constexpr int batch = max_batch, wide = 64*256, dense_width = 13824;
 
@@ -256,9 +257,8 @@ struct Stage {
     void head(const Run& r) {
         r.timed(Profile::ihc,[&] {
             hyper(r,"model.hc_head.hc_head_",true);
-            HY4_HIP(hipMemcpyAsync(a.branch.p,a.mix.p,r.k*width*sizeof(float),
-                                    hipMemcpyDeviceToDevice,r.s));
-            rms(a.branch.p,w.bf("model.norm.weight",width),width,width,r.k,r.s);
+            // Retain the pre-norm draft tap without a separate D2D copy.
+            head_norm(a.mix.p,a.branch.p,w.bf("model.norm.weight",width),r.k,r.s);
         });
         r.dump("streams",a.streams.p,4*width);
         r.dump("collapsed",a.mix.p,width);

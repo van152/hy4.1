@@ -6,6 +6,12 @@
 
 namespace hy4::target {
 namespace {
+__global__ void merge_residual(float* merged, const float* peer, const float* cpu, bool local) {
+    int i = blockIdx.x*blockDim.x+threadIdx.x;
+    float residual = (peer ? peer[i] : 0.f)+(cpu ? cpu[i] : 0.f);
+    merged[i] = local ? merged[i]+residual : residual;
+}
+
 // Eight independent logical subwaves on both Wave32 and Wave64.
 __device__ GreedyKey wave_max(GreedyKey key) {
     #pragma unroll
@@ -210,17 +216,20 @@ __device__ float reduce(float x) {
     return __shfl(total,0,32);
 }
 
-__global__ void normalize(float* data, BF w, int cols, int stride, float eps, const float* residual) {
+template<bool Copy = false>
+__global__ void normalize(float* data, BF w, int cols, int stride, float eps, const float* residual,
+                          const float* src) {
     int base = blockIdx.x*stride;
     auto x = data + base;
+    const float* input = Copy ? src+base : x;
     float ss = 0;
     for (int i = threadIdx.x; i < cols; i += 256) {
-        float v = x[i];
-        if (residual) x[i] = v += residual[base+i];
+        float v = input[i];
+        if (!Copy && residual) x[i] = v += residual[base+i];
         ss = fmaf(v,v,ss);
     }
     float inv = rsqrtf(reduce(ss)/cols+eps);
-    for (int i = threadIdx.x; i < cols; i += 256) x[i] = (x[i]*inv)*bf(w[i]);
+    for (int i = threadIdx.x; i < cols; i += 256) x[i] = (input[i]*inv)*bf(w[i]);
 }
 
 __global__ void rotary(float* x, int channels, const float* table) {
@@ -280,6 +289,10 @@ __global__ void add_memory(float* streams, float* delta, const float* key, const
     }
 }
 } // namespace
+
+void merge_shards(float* merged, const float* peer, const float* cpu, bool local, int k, Stream s) {
+    merge_residual<<<k*dim/256,256,0,s>>>(merged,peer,cpu,local);
+}
 
 void greedy_reduce_rows(const float* logits, GreedyKey* tiles, GreedyKey* out, int k, Stream s) {
     static_assert(greedy_tiles <= 256 && sizeof(GreedyKey)*max_batch < 256);
@@ -342,7 +355,10 @@ void bf_linear(BF w, const float* x, float* y, int rows, int cols, int k, Stream
     }
 }
 void rms(float* data, BF w, int cols, int stride, int k, Stream s, float eps, const float* residual) {
-    normalize<<<k,256,0,s>>>(data,w,cols,stride,eps,residual);
+    normalize<false><<<k,256,0,s>>>(data,w,cols,stride,eps,residual,nullptr);
+}
+void head_norm(const float* src, float* dst, BF w, int k, Stream s) {
+    normalize<true><<<k,256,0,s>>>(dst,w,width,width,1.e-5f,nullptr,src);
 }
 void rotate(float* data, int channels, int heads, const float* angles, int k, Stream s) {
     rotary<<<dim3(heads,k),32,0,s>>>(data,channels,angles);

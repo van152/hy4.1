@@ -35,7 +35,26 @@ struct Round {
     double forecast_bytes = 0, price = 0, draft_us = 0, readback_us = 0, verify_us, wall_us;
 };
 
+// The launcher owns one synchronous decode at a time. Keep request-specific
+// routing and its wait samples off the model (which may change profiles).
+struct DecodePolicy {
+    float cold = 0, tail = 0, row_ms = 4;
+    float local = .12f, peer = .035f;
+    bool fast = false;
+};
+
+struct DecodeScope {
+    inline static thread_local DecodeScope* current = nullptr;
+    DecodeScope* previous = current;
+    DecodePolicy policy;
+    double router_us = 0, peer_us = 0;
+    explicit DecodeScope(DecodePolicy p) : policy(p) { current = this; }
+    ~DecodeScope() { current = previous; }
+    DecodeScope(const DecodeScope&) = delete;
+};
+
 struct Generation {
+    double router_us = 0, peer_us = 0;
     std::vector<int> tokens;
     std::vector<Round> rounds;
     double prefill_us = 0, decode_us = 0;
@@ -48,6 +67,7 @@ std::vector<runtime::Piece> word_classes(const std::string& model);
 
 using Draft = std::function<runtime::Proposal(int,const runtime::TargetPrefix&,double*)>;
 struct Options {
+    DecodePolicy policy;
     bool adaptive = true, pre_norm = false, audit = false, cascade = false, leaf_swap = false;
     // Called only after a complete append and rewind. Empty span = prefill
     // checkpoint. Return false to drain without publishing this request's tip.
@@ -139,12 +159,12 @@ struct Forecast {
         else extra = .75*extra + .25*std::clamp((jobs-one)/(rows-1),0.,double(routes*41));
     }
     OnlinePrior prior;
-    double panel_ms = .14, fixed_ms = 40;
+    double panel_ms = .14, fixed_ms = 40, row_ms = 4;
     void timing(const StepStats& s, int rows, double us) {
         if (s.cold_jobs && s.cpu_us > 0)
             panel_ms = .75*panel_ms + .25*s.cpu_us/(1000*s.cold_jobs);
         if (us > s.cpu_us)
-            fixed_ms = .75*fixed_ms + .25*std::max(1.,(us-s.cpu_us)/1000-4*(rows-1));
+            fixed_ms = .75*fixed_ms + .25*std::max(1.,(us-s.cpu_us)/1000-row_ms*(rows-1));
     }
     runtime::VerifyCost cost(size_t panel_bytes, bool online = false) const {
         runtime::VerifyCost c(price,1);
@@ -153,7 +173,7 @@ struct Forecast {
         c.draft_ms = draft_ms;
         for (int i = 0; i < max_batch; ++i) {
             c.cold_bytes[i] = (one+i*extra)*panel_bytes;
-            c.other_ms[i] = online ? fixed_ms+4*i : 6*i;
+            c.other_ms[i] = online ? fixed_ms+row_ms*i : 6*i;
         }
         return c;
     }
@@ -230,7 +250,9 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         }
         return !result.cancelled;
     };
+    DecodeScope scope(opt.policy);
     Forecast forecast;
+    forecast.row_ms = opt.policy.row_ms;
     DraftGate gate;
     auto started = Clock::now();
     // One producer for every physical row. A full bulk tip includes its own
@@ -344,6 +366,7 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
             plan.rows = rows;
         }
         r.forecast_bytes = cost.cold_bytes[plan.rows-1];
+        scope.router_us = scope.peer_us = 0;
         auto verify = Clock::now();
         r.predictions = greedy({plan.ids,plan.ids+plan.rows},r.stats,&r);
 
@@ -368,6 +391,8 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
             ++r.committed;
         }
         r.verify_us = us(verify);
+        result.router_us += scope.router_us;
+        result.peer_us += scope.peer_us;
         history.append(plan.ids,r.committed);
         output.insert(output.end(),plan.ids+1,plan.ids+r.committed);
         output.push_back(r.predictions[r.committed-1]);
