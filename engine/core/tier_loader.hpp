@@ -121,13 +121,13 @@ constexpr int layer_device(Topology t, int layer) {
     return t == Topology::B25 && layer >= split_layer ? 1 : 0;
 }
 constexpr int tail_device(Topology t) { return layer_device(t,moe_layers); }
-constexpr size_t host_ceiling = 57 * GiB;
+constexpr size_t host_ceiling = 58 * GiB; // includes reserve; still bounded by live RAM/cgroup
 
 struct Budget {
     std::array<size_t, 2> gpu_reserve{768 * MiB, 768 * MiB};
     size_t host_reserve = 2 * GiB;
     unsigned readers = 8;
-    size_t host_limit = host_ceiling; // can lower, never raise; includes reserve
+    size_t host_limit = 57 * GiB; // opt in to the headless ceiling explicitly
     bool omit_vision = false;
     bool omit_draft = false;
     // Optional half-open layer slice for checkpointed, watchdog-bounded inference.

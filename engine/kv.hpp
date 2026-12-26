@@ -10,6 +10,8 @@
 #endif
 
 namespace hy4 {
+// Supported end-to-end context (prompt + generation), not the RoPE limit.
+constexpr int max_context = 204800;
 enum class KVFormat : uint8_t { fp32, bf16, q8_0_v1 };
 
 // One FP16 scale followed by 32 signed codes. No row padding. Only DSA

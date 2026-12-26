@@ -281,7 +281,9 @@ void preflight(const Budget& b, Placement& p, const Shape& s, bool entries_built
     charge = plus(charge,b.extra_host_bytes);
     const size_t limit = ram_limit(b);
     if (b.host_reserve > limit || charge > limit-b.host_reserve)
-        throw std::runtime_error("RAM budget: RAM cap exceeded; reduce context or workspace");
+        throw std::runtime_error("RAM budget: "+std::to_string(charge/MiB)+" MiB plus "+
+                                 std::to_string(b.host_reserve/MiB)+" MiB reserve exceeds "+
+                                 std::to_string(limit/MiB)+" MiB cap");
     p.host_charge = charge+b.host_reserve;
     check_ram(entries_built ? charge-entry_bytes : charge,b.host_reserve);
 }

@@ -215,7 +215,7 @@ __global__ void choose(const float* scores, int tokens, int* ids, Selection* tmp
 
 void select_tile(const float* q, const float* heads, const float* pooled, int tokens,
                  int queries, float* scores, int* ids, hipStream_t stream) {
-    if (tokens <= 2048 || queries < 1 || tokens+queries-1 > 131072)
+    if (tokens <= 2048 || queries < 1 || tokens > max_context-(queries-1))
         throw std::invalid_argument("IndexPool tile");
     // The score stride is the last query's complete history. The radix
     // selector only visits floor(position/4) strictly earlier groups per row.

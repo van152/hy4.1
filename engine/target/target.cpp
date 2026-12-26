@@ -4,6 +4,7 @@
 #include "../core/expert_morph.hpp"
 #include "../kernels/cold_mixedbit.hpp"
 #include <cmath>
+#include <cstdio>
 
 namespace hy4::target {
 void head_norm(const float*, float*, BF, int, Stream);
@@ -388,8 +389,8 @@ struct Target::Impl {
 };
 
 Target::Target(const Catalog& c, const Model& m, int cap, PlacementFn p, RouteFn f, Config cfg) {
-    if (cap < 1 || cap > 131072 || cfg.chunk < 0 || cfg.chunk > 1024)
-        throw std::invalid_argument("expected context 1..131072, chunk 0..1024");
+    if (cap < 1 || cap > max_context || cfg.chunk < 0 || cfg.chunk > 1024)
+        throw std::invalid_argument("expected context 1.."+to_string(max_context)+", chunk 0..1024");
     if (cfg.chunk && (p || f)) throw std::invalid_argument("custom hooks require decode-only mode");
     DeviceGuard guard;
     HY4_HIP(hipSetDevice(0));
@@ -493,6 +494,53 @@ vector<float> Target::prefill(const vector<int>& ids, bool final) {
         if (impl_->back) impl_->drain();
         rewind(0);
         throw;
+    }
+}
+
+// Only nonfinal prefill boundaries: no logits, speculative tail or output
+// lease crosses processes. The next real prompt row rebuilds the capture.
+void Target::prefix_file(const char* path, const vector<int>& prompt, bool save) {
+    auto& c = impl_->front.cache;
+    if (!impl_->bulk || c.format != KVFormat::q8_0_v1 || c.capacity <= 4096 ||
+        c.image.height || impl_->last || (save ? c.history != prompt : length() != 0))
+        throw std::invalid_argument("prefix requires fresh A0 Q8 long text prefill");
+    DeviceGuard guard;
+    HY4_HIP(hipSetDevice(0));
+    std::unique_ptr<FILE,decltype(&std::fclose)> file(std::fopen(path,save ? "wbx" : "rb"),std::fclose);
+    if (!file) throw std::runtime_error("cannot open prefix file");
+    auto io = [&](void* p, size_t bytes) {
+        if ((save ? std::fwrite(p,1,bytes,file.get()) : std::fread(p,1,bytes,file.get())) != bytes)
+            throw std::runtime_error("short prefix transfer");
+    };
+    int n = length();
+    io(&n,sizeof(n));
+    if (n <= 0 || n > c.capacity || n%impl_->chunk || (!save && size_t(n) >= prompt.size()))
+        throw std::invalid_argument("expected a strict prompt prefix");
+    vector<int> ids(save ? 0 : n);
+    io(save ? c.history.data() : ids.data(),size_t(n)*sizeof(int));
+    if (!save && !std::equal(ids.begin(),ids.end(),prompt.begin()))
+        throw std::invalid_argument("prefix token mismatch");
+    vector<std::byte> buf(4*MiB);
+    auto transfer = [&](void* p, size_t bytes) {
+        for (size_t off = 0; off < bytes; off += buf.size()) {
+            size_t count = std::min(buf.size(),bytes-off);
+            auto dst = static_cast<std::byte*>(p)+off;
+            if (save) download(buf.data(),dst,count);
+            io(buf.data(),count);
+            if (!save) upload(dst,buf.data(),count);
+        }
+    };
+    for (auto& l : c.layer) {
+        transfer(l->data.p,std::min(n,l->rows)*kv_stride(l->format));
+        if (!l->dsa) continue;
+        transfer(l->pooled.p,(n/4)*128*sizeof(float));
+        transfer(l->tokens.p,std::min(n,l->recent)*128*sizeof(float));
+    }
+    if (std::fclose(file.release())) throw std::runtime_error("prefix close failed");
+    if (!save) {
+        c.history = std::move(ids);
+        c.high_water = n;
+        ++*impl_->epoch;
     }
 }
 

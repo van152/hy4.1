@@ -1,4 +1,4 @@
-"""Single-sequence greedy Hy4.1 Chat / Messages (one inline PNG/JPEG, 1 MiB total JSON) on 127.0.0.1. On oak-direct use
+"""Single-sequence greedy Hy4.1 Chat / Messages (one inline PNG/JPEG, 1 MiB JSON; 2 MiB for >128K text) on 127.0.0.1. On oak-direct use
 bin/hy4-server defaults to a guarded W4 code worker (use --vision for images). Reuse
 requires the same trusted X-Hy-Session header and reasoning_effort.
 With --profile NAME --allow-profile-morph, POST {"profile":"zh"} as JSON to /v1/expert-profile
@@ -21,7 +21,7 @@ async def main():
     p.add_argument("--model", type=Path, required=True)
     p.add_argument("--target", type=Path, default=Path(__file__).resolve().parents[1]/"target/build/target")
     p.add_argument("--port", type=int, default=8080)
-    p.add_argument("--capacity", type=int, default=4096)
+    p.add_argument("--capacity", "--max-ctx", type=int, default=os.getenv("HY4_MAX_CTX", "4096"))
     p.add_argument("--profile", choices=PROFILES, action="append")
     p.add_argument("--text-only", action="store_true",
                    help="reject images and use the smaller W4 text worker budget")
@@ -39,8 +39,8 @@ async def main():
         p.error("profile conflicts with explicit order, map or ranks")
     if args.profile is not None and args.profile not in PROFILES:
         p.error("invalid HY4_EXPERT_PROFILE")
-    if not 2 <= args.capacity <= 131072:
-        p.error("capacity must be 2..131072")
+    if not 2 <= args.capacity <= 204800:
+        p.error("capacity must be 2..204800")
     codec = HyCodec(args.model)
     mode = "serve-text" if args.text_only else "serve"
     command = [str(args.target.resolve()), str(args.model), mode, str(args.capacity)]

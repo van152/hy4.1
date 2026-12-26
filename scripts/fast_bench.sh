@@ -9,6 +9,7 @@ Usage: scripts/fast_bench.sh [TARGET] [code|math|zh|en|all] [CAPACITY]
 Defaults: engine/target/build/target, code (Fib96 + LIS64), 4096.
   scripts/fast_bench.sh all
   scripts/fast_bench.sh code 32768
+  scripts/fast_bench.sh all 204800
 Each case uses a fresh prompt. "all" changes expert profiles on one load.
 HELP
     exit 0
@@ -20,9 +21,9 @@ esac
 [[ $HY4_SAFE_CORES == 12 ]] || usage_error 'fast_bench requires 12 physical cores'
 target=${1:-$root/engine/target/build/target}
 profile=${2:-code}
-capacity=${3:-${HY4_CAPACITY:-4096}}
+capacity=${3:-${HY4_MAX_CTX:-${HY4_CAPACITY:-4096}}}
 model=${HY4_MODEL:-${MODEL:-/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4}}
 [[ $target == /* ]] || target="$PWD/$target"
 [[ $model == /* ]] || model="$PWD/$model"
-number "$capacity" 131072 || usage_error 'bad capacity'
+number "$capacity" "$max_context" && (( capacity >= 2 )) || usage_error 'bad capacity'
 run_worker "$python" -m engine.server.bench "$target" "$model" "$profile" "$capacity"
