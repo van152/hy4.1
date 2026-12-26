@@ -129,6 +129,7 @@ int main(int argc, char** argv) try {
     cout << "{\"load_s\":" << elapsed(start)/1.e6 << ",\"gpu_experts\":["
          << p.gpu_experts[0] << ',' << p.gpu_experts[1] << "],\"expert_slots\":["
          << p.gpu_slots[0] << ',' << p.gpu_slots[1] << "],\"kv\":\"" << name(layout.format)
+         << "\",\"cold_format\":\"" << (p.cold_format == ColdFormat::mixedbit ? "mixedbit" : "w4")
          << "\",\"host_bytes\":" << p.host_bytes << "}\n";
     affinity.restore();
     Weights w{catalog,model};

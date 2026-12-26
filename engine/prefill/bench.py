@@ -2,7 +2,7 @@
 Use --segment to fit each load + computation inside the 60 s GPU lease.
 HY4_PREFILL_OVERLAP=1 tests shared FFN overlap; the default is original order.
 
-HY4_KV=q8_0 HY4_CHUNK=512 HY4_COLD=split python bench.py needle --length 32768 --segment 2
+HY4_KV=q8_0 HY4_CHUNK=512 HY4_COLD_FORMAT=w4 HY4_COLD=split python bench.py needle --length 32768 --segment 2
 
 python bench.py trace  # offline; compile check.cpp first with make check
 python bench.py parity --exact  # require bitwise equality, not just L4 tolerances
@@ -156,6 +156,7 @@ def execute(args, work, ids, answer, tok, fixture):
 
     runs, peaks, loads = [], [], []
     requested_kv = os.getenv("HY4_KV")
+    cold_format = os.getenv("HY4_COLD_FORMAT", "w4")
     overlap = int(os.getenv("HY4_PREFILL_OVERLAP", "0"))
     started = time.perf_counter()
     for lo in range(0, 42, args.segment):
@@ -168,6 +169,8 @@ def execute(args, work, ids, answer, tok, fixture):
         load, = [x for x in data if "load_s" in x]
         if requested_kv is None:
             requested_kv = load["kv"]
+        if load["cold_format"] != cold_format:
+            raise ValueError("unexpected cold format")
         if load["kv"] != requested_kv or run["shared_overlap"] != overlap:
             raise ValueError("unexpected KV format or overlap setting")
         if run["blocks"] != (n+batch-1)//batch or sum(run["hits"]) != n*16*(hi-max(lo, 1)):
@@ -195,7 +198,7 @@ def execute(args, work, ids, answer, tok, fixture):
         raise ValueError("inconsistent final prediction")
     sec = total("wall_us")/1e6
     result = dict(mode=args.mode, policy=args.policy, tokens=n, batch=batch, audit=args.audit,
-                  segments=len(runs), kv=requested_kv, shared_overlap=overlap,
+                  segments=len(runs), kv=requested_kv, cold_format=cold_format, shared_overlap=overlap,
                   process_wall_s=process_s, active_s=sec, io_wait_us=total("io_wait_us"),
                   load_s=sum(x["load_s"] for x in loads), init_ms=total("init_ms"),
                   router_ready_us=total("router_ready_us"), moe_path_us=total("moe_path_us"),

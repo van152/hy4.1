@@ -14,12 +14,13 @@ from engine.prefill import bench
 
 class Accounting(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.dict(os.environ, HY4_KV="q8_0", HY4_PREFILL_OVERLAP="0"))
+        self.enterContext(patch.dict(os.environ, HY4_KV="q8_0", HY4_COLD_FORMAT="w4",
+                                     HY4_PREFILL_OVERLAP="0"))
         self.enterContext(patch.object(bench, "emit"))
         self.work = Path(self.enterContext(tempfile.TemporaryDirectory(dir=bench.HERE)))
         self.args = SimpleNamespace(mode="prefill", batch=2, policy="cpu", audit=False,
                                     segment=21, model=self.work)
-        self.load = dict(load_s=2, kv="q8_0")
+        self.load = dict(load_s=2, kv="q8_0", cold_format="w4")
         self.peak = dict(vram_peak_bytes=[2, 3], maxrss_KiB=57 << 20, min_available_bytes=1)
 
     def launch(self, args, work, mode, batch, lo, hi):
@@ -56,6 +57,13 @@ class Accounting(unittest.TestCase):
         result = self.measure()
         self.assertNotIn("warm_ttft_s", result)
         self.assertNotIn("segmented_ttft_s", result)
+
+    def test_cold_format(self):
+        self.load["cold_format"] = "mixedbit"
+        with self.assertRaisesRegex(ValueError, "cold format"):
+            self.measure()
+        os.environ["HY4_COLD_FORMAT"] = "mixedbit"
+        self.assertEqual(self.measure()["cold_format"], "mixedbit")
 
     def test_require_kv_and_rss(self):
         self.load["kv"] = "bf16"

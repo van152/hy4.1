@@ -17,9 +17,8 @@ exec systemd-run --user --scope --quiet --expand-environment=no \
     -p AllowedCPUs="$mask" -p MemoryHigh=56G -p MemoryMax=57G -p MemorySwapMax=0 -- \
     taskset -c "$mask" flock -x "$lock" \
     timeout 60s bash -euc '
-        cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
-        [[ $(<"$cg/memory.high") == 60129542144 && $(<"$cg/memory.max") == 61203283968 &&
-           $(<"$cg/memory.swap.max") == 0 && $(awk "/^Cpus_allowed_list:/{print \$2}" /proc/self/status) == 0-8,12-20 ]]
+        source ../../control/oak_scope.sh
+        scope_ok 0-8,12-20 || { echo "Missing verified CPU/memory scope" >&2; exit 1; }
         source ../core/gpu_idle.sh
         idle || exit 75
         exec ../target/build/safe build/prefill "$@"
