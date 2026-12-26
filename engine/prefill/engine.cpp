@@ -11,8 +11,7 @@ namespace hy4::prefill {
 namespace {
 constexpr int Q = 32, wide = 64*256, dense = 13824;
 
-// The standard target remains a reference build. The turbo build opts
-// into the approximation only for full W4/Q8 text sessions on oak.
+// Only full W4/Q8 sessions use turbo by default. HY4_PP_TURBO=0 opts out.
 bool use_turbo(Weights w, const Context& c, int first, int end, bool audit) {
     auto flag = std::getenv("HY4_PP_TURBO");
 #ifdef HY4_TURBO_HIP
