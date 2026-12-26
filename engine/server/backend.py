@@ -2,7 +2,7 @@
 import asyncio
 
 from .codec import EOS, loads
-from .vision import ImagePrompt
+from .vision import ImagePrompt, warmup
 
 PROFILES = ("global", "code", "math", "zh", "en", "chat", "code_zh")
 
@@ -40,6 +40,8 @@ class Worker:
                 self.slots = slots
             self.chunk = info.get("chunk", 0)
             self.vision = info.get("vision") is True
+            if self.vision:
+                await asyncio.to_thread(warmup)
             self.full_prefill = info.get("full_prefill") is True
             if type(self.chunk) is not int or not 0 <= self.chunk <= 1024:
                 raise RuntimeError("Bad prefill chunk")
