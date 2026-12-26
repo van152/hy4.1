@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <numeric>
+#include <immintrin.h>
 
 namespace hy4::target {
 void merge_shards(float*, const float*, const float*, bool, int, Stream);
@@ -130,8 +131,60 @@ struct Layer {
 
 } // namespace
 
+// The fast packet already contains sigmoid probabilities. Scan it once
+// and keep two short sorted lists instead of partially sorting 512 IDs
+// twice. Process in ID order so that ties prefer the smaller ID.
+static void ranked_routes(const float* prob, const float* bias, int* ids, float* gains,
+                          const int* cold, int keep) {
+    struct Top {
+        float score[routes+1];
+        int id[routes+1];
+        int n = 0;
+        float floor() const { return n < routes ? -INFINITY : score[routes-1]; }
+        void insert(int e, float v) {
+            if (v <= floor()) return;
+            int j = n;
+            while (j && score[j-1] < v) {
+                score[j] = score[j-1];
+                id[j] = id[j-1];
+                --j;
+            }
+            score[j] = v;
+            id[j] = e;
+            n += n < routes;
+        }
+    } hot, host;
+    static_assert(experts%8 == 0);
+    for (int i = 0; i < experts; i += 8) {
+        auto s = _mm256_add_ps(_mm256_loadu_ps(prob+i),_mm256_loadu_ps(bias+i));
+        auto magnitude = _mm256_andnot_ps(_mm256_set1_ps(-0.f),s);
+        if (_mm256_movemask_ps(_mm256_cmp_ps(magnitude,_mm256_set1_ps(INFINITY),_CMP_NLT_UQ)))
+            throw std::runtime_error("nonfinite router score");
+        auto local = _mm256_castsi256_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(cold+i)));
+        auto cut = _mm256_blendv_ps(_mm256_set1_ps(host.floor()),_mm256_set1_ps(hot.floor()),local);
+        unsigned active = _mm256_movemask_ps(_mm256_cmp_ps(s,cut,_CMP_GT_OQ));
+        for (; active; active &= active-1) {
+            int e = i+__builtin_ctz(active);
+            (cold[e] < 0 ? hot : host).insert(e,prob[e]+bias[e]);
+        }
+    }
+    // First take the best unrestricted routes, then prefer residents.
+    int a = 0, b = 0;
+    for (int j = 0; j < routes; ++j) {
+        bool local = a < hot.n && (j >= keep || b == host.n ||
+            hot.score[a] > host.score[b] ||
+            (hot.score[a] == host.score[b] && hot.id[a] < host.id[b]));
+        ids[j] = local ? hot.id[a++] : host.id[b++];
+    }
+    std::sort(ids,ids+routes);
+    float total = 0;
+    for (int j = 0; j < routes; ++j) total += prob[ids[j]];
+    for (int j = 0; j < routes; ++j) gains[j] = (prob[ids[j]]/(total+1.e-20f))*3.998f;
+}
+
 static void select_routes(const float* logits, const float* bias, int* ids, float* gains,
                           const int* cold, bool probabilities = false, int keep = 12) {
+    if (cold) return ranked_routes(logits,bias,ids,gains,cold,keep);
     float prob[experts], score[experts];
     int order[experts];
     std::iota(order,order+experts,0);
@@ -144,15 +197,7 @@ static void select_routes(const float* logits, const float* bias, int* ids, floa
     auto better = [&](int a,int b) {
         return score[a] == score[b] ? a < b : score[a] > score[b];
     };
-    if (cold) {
-        // Keep the strongest routes regardless of location. Fill the rest
-        // from resident panels before charging the missing-mass budgets.
-        std::partial_sort(order,order+keep,order+experts,better);
-        std::partial_sort(order+keep,order+routes,order+experts,[&](int a,int b) {
-            if ((cold[a] < 0) != (cold[b] < 0)) return cold[a] < 0;
-            return better(a,b);
-        });
-    } else std::partial_sort(order,order+routes,order+experts,better);
+    std::partial_sort(order,order+routes,order+experts,better);
     std::sort(order,order+routes);
     float total = 0;
     for (int j = 0; j < routes; ++j) total += prob[order[j]];
@@ -275,6 +320,19 @@ struct Routing::Impl {
         auto scope = DecodeScope::current;
         const bool fast = scope && scope->policy.fast && !r.profile && !r.trace &&
                           topology == Topology::A0 && !observe;
+        // Resolve once per request, after any profile morph. Preserve the
+        // tighter code budget for raw completion and all manual overrides.
+        if (fast && !scope->tuned && !explicit_prune && !explicit_rank && !explicit_bias) {
+            scope->tuned = true;
+            const auto& profile = weights.m.placement().expert_profile;
+            auto& p = scope->policy;
+            if (profile == "code" && scope->chat)
+                p = {.42f,.46f,4,.14f,.05f,true,false,8,.025f};
+            else if (profile == "zh")
+                p = {.37f,.38f,4,.15f,.045f,true,p.phrase,8,.015f};
+            else if (profile == "en")
+                p = {.38f,.45f,4,.17f,.055f,true,p.phrase,8,.03f};
+        }
         double prior = r.stats ? r.stats->wait_us : 0;
         Stream dma = r.overlap ? (owner ? remote.s : copy.s) : r.s;
         auto& published = owner ? tail_latent : latent;

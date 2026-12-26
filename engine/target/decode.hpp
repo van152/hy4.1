@@ -40,22 +40,23 @@ struct PhraseScore {
     int rank;
 };
 
-// Only the first deviation can be rescued. Charge its log-odds gap
-// plus uncertainty. One very strong hit can repay a near tie; otherwise
-// require a longer run. Never count the unproposed bonus row.
+// One deviation per round. Restrict lexical alternatives to the same
+// paraphrase group; only layout may change between non-word tokens.
 inline bool rescue(const runtime::HybridPlan& plan, const Round& r, int j,
-                   const PhraseScore* scores, const runtime::Piece* words, const uint8_t* groups) {
+                   const PhraseScore* scores, const runtime::Piece* words, const uint8_t* groups,
+                   const uint8_t* layout) {
     if (j+2 >= plan.rows) return false;
     int id = plan.ids[j+1], best = r.predictions[j];
-    if (!groups[id] || groups[id] != groups[best] ||
-        !runtime::prose(words[id]) || words[id] != words[best]) return false;
+    bool style = layout && layout[id] && layout[id] == layout[best];
+    if (!style && (!groups[id] || groups[id] != groups[best] ||
+                   !runtime::prose(words[id]) || words[id] != words[best])) return false;
     auto s = scores[j];
-    if (s.rank < 1 || s.rank > 3 || !(s.gap <= 1.5f && s.nll <= 2.3f)) return false;
-    float debt = s.gap+.25f*s.nll;
+    if (s.rank < 1 || s.rank > 3 || !(s.gap <= 2.4f && s.nll <= 2.9f)) return false;
+    float debt = s.gap+.15f*s.nll;
     for (int t = j+1; t+1 < plan.rows; ++t) {
-        if (plan.ids[t+1] != r.predictions[t] || scores[t].nll > 1.f) break;
-        debt -= .85f-scores[t].nll;
-        if (debt <= 0 && (t >= j+2 || (s.rank <= 2 && scores[t].nll < .15f))) return true;
+        if (plan.ids[t+1] != r.predictions[t] || !(scores[t].nll < .85f)) break;
+        debt -= (style ? 1.6f : 1.25f)-scores[t].nll;
+        if (debt <= 0 && (t >= j+2 || (s.rank <= 2 && scores[t].nll < .4f))) return true;
     }
     return false;
 }
@@ -74,7 +75,9 @@ struct DecodeScope {
     inline static thread_local DecodeScope* current = nullptr;
     DecodeScope* previous = current;
     DecodePolicy policy;
+    bool chat = false, tuned = false;
     PhraseScore* scoring = nullptr;
+    const uint8_t* layout = nullptr;
     double router_us = 0, peer_us = 0;
     explicit DecodeScope(DecodePolicy p) : policy(p) { current = this; }
     ~DecodeScope() { current = previous; }
@@ -281,8 +284,10 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         return !result.cancelled;
     };
     DecodeScope scope(opt.policy);
+    scope.policy.phrase &= opt.groups != nullptr;
+    scope.chat = prompt.front() == 120000;  // Hy4 chat BOS, absent for raw completion.
     Forecast forecast;
-    forecast.row_ms = opt.policy.row_ms;
+    forecast.row_ms = opt.policy.fast ? 4 : opt.policy.row_ms;
     DraftGate gate;
     auto started = Clock::now();
     // One producer for every physical row. A full bulk tip includes its own
@@ -416,7 +421,9 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         auto verify = Clock::now();
         PhraseScore scores[max_batch]{};
         bool phrase = prose && plan.rows >= 3 &&
-                      std::any_of(plan.ids+1,plan.ids+plan.rows-1,[&](int id){ return opt.groups[id]; });
+                      std::any_of(plan.ids+1,plan.ids+plan.rows-1,[&](int id) {
+                          return opt.groups[id] || (scope.layout && scope.layout[id]);
+                      });
         result.phrase_checks += phrase;
         scope.scoring = phrase ? scores : nullptr;
         r.predictions = greedy({plan.ids,plan.ids+plan.rows},r.stats,&r);
@@ -425,7 +432,7 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         // Proposals exclude EOS. The last emitted argmax (correction or
         // bonus) is the next pending anchor, not a cached input this round.
         r.committed = 1+plan.accepted(r.predictions.data());
-        if (phrase && rescue(plan,r,r.committed-1,scores,opt.words,opt.groups)) {
+        if (phrase && rescue(plan,r,r.committed-1,scores,opt.words,opt.groups,scope.layout)) {
             r.rescued = true;
             r.relaxed = 1;
         }

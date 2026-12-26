@@ -4,6 +4,19 @@
 #include "../core/expert_morph.hpp"
 #include "../kernels/cold_mixedbit.hpp"
 #include <cmath>
+#include <filesystem>
+#if __has_include(<jansson.h>)
+#include <jansson.h>
+#else
+extern "C" {
+struct json_t;
+struct json_error_t;
+json_t* json_load_file(const char*,size_t,json_error_t*);
+void json_delete(json_t*);
+json_t* json_object_get(const json_t*,const char*);
+int json_unpack(json_t*,const char*,...);
+}
+#endif
 
 namespace hy4::target {
 void head_norm(const float*, float*, BF, int, Stream);
@@ -12,6 +25,39 @@ constexpr int batch = max_batch, wide = 64*256, dense_width = 13824;
 
 string prefix(int i) { return "model.layers."+to_string(i)+"."; }
 string tag(int i) { return "L"+to_string(i)+"."; }
+
+// ByteLevel layout tokens are not words. Resolve variants against the
+// checkpoint rather than assuming punctuation has a fixed numeric ID.
+vector<uint8_t> layout_groups(const Catalog& c) {
+    auto path = std::filesystem::path(c.at("model.embed_tokens.weight").file->path)
+                    .parent_path()/"tokenizer.json";
+    std::unique_ptr<json_t,decltype(&json_delete)> doc(
+        json_load_file(path.c_str(),0,nullptr),json_delete);
+    auto model = doc ? json_object_get(doc.get(),"model") : nullptr;
+    auto dict = model ? json_object_get(model,"vocab") : nullptr;
+    vector<uint8_t> table(vocab);
+    if (!dict) return table;
+    uint8_t group = 0;
+    auto add = [&](std::initializer_list<const char*> marks) {
+        ++group;
+        for (string mark : marks)
+            for (auto pre : {"",u8"Ġ",u8"ĠĠ"})
+                for (auto post : {"",u8"Ċ",u8"ĊĊ"}) {
+                    auto token = json_object_get(dict,(pre+mark+post).c_str());
+                    int id;
+                    if (token && !json_unpack(token,"i",&id) && runtime::SuffixIndex::text(id))
+                        table[id] = group;
+                }
+    };
+    add({""});
+    add({"**"});
+    // ByteLevel forms of 。 ： ， 、, including attached Markdown.
+    add({".",":","!",u8"ãĢĤ",u8"ï¼ļ"});
+    add({",",u8"ï¼Į",u8"ãĢģ"});
+    add({"###","##","---"});
+    add({"**,", "**.", "**:",u8"**ãĢĤ",u8"**ï¼ļ",u8"**ï¼Į"});
+    return table;
+}
 
 // One pair per SWA layer and active width. The variable-length MLA stays
 // between captures: its split count and each row's causal mask change
@@ -321,6 +367,7 @@ struct Target::Impl {
     std::shared_ptr<uint64_t> epoch = std::make_shared<uint64_t>(1);
     std::unique_ptr<HeadReadback> readback;
     Pinned scores{batch*sizeof(PhraseScore)};
+    vector<uint8_t> layout;
     bool overlap;
     int last = 0, chunk;
     Stage& tail() { return back ? *back : front; }
@@ -371,6 +418,10 @@ struct Target::Impl {
         if (!output) { r.wait(r.s); return {}; }
         t.head(r);
         auto scope = DecodeScope::current;
+        if (scope && scope->policy.phrase && !scope->layout) {
+            if (layout.empty()) layout = layout_groups(front.w.c);
+            scope->layout = layout.data();
+        }
         if (predictions && scope && scope->scoring && r.k > 1) {
             // Q is dead after the head. Enqueue the small score packet before
             // the existing greedy wait; never transfer a full vocabulary.
