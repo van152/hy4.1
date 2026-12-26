@@ -101,6 +101,27 @@ void accuracy() {
 }
 
 void geometry() {
+    Layout short_text{512,0,KVFormat::fp32};
+    Budget cli;
+    cli.omit_vision = true;
+    cli.extra_host_bytes = 192*MiB;
+    cli.gpu_overhead = 512*MiB;
+    Budget worker = cli;
+    short_text.reserve(cli);
+    short_text.reserve(worker,true);
+    check(cli.host_reserve == 2*GiB && cli.extra_host_bytes == 192*MiB &&
+          worker.host_reserve == cli.host_reserve &&
+          worker.extra_host_bytes == cli.extra_host_bytes+2*GiB,"text vs HTTP/ViT charge");
+    check(cli.gpu_reserve[0] == short_text.cache()+896*MiB &&
+          worker.gpu_reserve[0] == short_text.cache()+448*MiB &&
+          cli.gpu_reserve[1] == worker.gpu_reserve[1],"A0 runtime workspace");
+    // A tighter user cap and a larger host floor must survive text planning.
+    cli.host_limit = 56*GiB;
+    cli.host_reserve = 3*GiB;
+    cli.gpu_reserve[0] = 2*GiB;
+    short_text.reserve(cli);
+    check(cli.host_limit == 56*GiB && cli.host_reserve == 3*GiB &&
+          cli.gpu_reserve[0] == 2*GiB,"weakened caller limit");
     for (int n : {32768,131072}) {
         Layout bf{n,128,KVFormat::bf16}, q8{n,128,KVFormat::q8_0_v1};
         Budget a,b;

@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iomanip>
 #include <numeric>
+#include <optional>
 #include "../core/cpu_affinity.hpp"
 
 namespace {
@@ -19,11 +20,15 @@ using std::cout;
 void ready(const Budget& budget, const Placement& placement) {
     if (placement.host_charge > budget.host_limit || available_ram() < 2*GiB)
         throw std::runtime_error("target host budget exhausted");
+    std::array<size_t,2> free{};
     for (int d : {0,1}) {
         const auto g = gpu_info(d);
-        if (std::min(g.hip_free,g.total-g.used) < 768*MiB)
-            throw std::runtime_error("target runtime VRAM reserve exhausted on "+g.name);
+        free[d] = std::min(g.hip_free,g.total-g.used);
+        if (free[d] < 768*MiB)
+            throw std::runtime_error("target runtime VRAM reserve exhausted on "+g.name+
+                                     ": "+std::to_string(free[d]/MiB)+" MiB free");
     }
+    std::cerr << "target ready free bytes: " << free[0] << ',' << free[1] << '\n';
 }
 struct Measurement {
     bool profile, replay;
@@ -156,7 +161,8 @@ void exercise(Target& target, const vector<int>& prompt, int blocks, const Trace
 void report(const Generation& g, const string& mode) {
     size_t cold = 0, copies = 0, waits = 0, screened = 0, pruned = 0, legs = 0;
     double screen_us = 0;
-    double cpu = 0, sync = 0;
+    double cpu = 0, sync = 0, aio = 0, draft = 0, verify = 0;
+    size_t heads = 0, drafts = 0, rows = 0;
     for (const auto& r : g.rounds) {
         cold += r.stats.cold_jobs*g.panel_bytes;
         copies += r.stats.bytes;
@@ -167,6 +173,12 @@ void report(const Generation& g, const string& mode) {
         pruned += r.pruned_rows;
         cpu += r.stats.cpu_us;
         sync += r.stats.wait_us;
+        aio += r.stats.aio_wait_us;
+        draft += r.draft_us;
+        verify += r.verify_us;
+        drafts += r.drafted;
+        heads += r.stats.head_bytes;
+        rows += r.predictions.size();
         if (mode == "serial") continue;
         cout << R"({"pos":)" << r.position << R"(,"anchor":)" << r.anchor
              << R"(,"width":)" << r.predictions.size() << R"(,"commit":)" << r.committed
@@ -226,6 +238,10 @@ void report(const Generation& g, const string& mode) {
          << R"(,"bulk_rows":)" << g.bulk_rows << R"(,"bulk_chunks":)" << g.bulk_chunks
          << R"(,"wall_us":)" << g.decode_us << R"(,"cpu_us":)" << cpu
          << R"(,"sync_us":)" << sync << R"(,"waits":)" << waits
+         << R"(,"host_wait_us":)" << sync << R"(,"aio_wait_us":)" << aio
+         << R"(,"draft_us":)" << draft << R"(,"draft_calls":)" << drafts
+         << R"(,"verify_us":)" << verify << R"(,"verify_rows":)" << rows
+         << R"(,"head_bytes":)" << heads
          << R"(,"cold_bytes":)" << cold << R"(,"copy_bytes":)" << copies
          << R"(,"data_legs":)" << legs << R"(,"screen_rounds":)" << screened
          << R"(,"screen_us":)" << screen_us << R"(,"pruned_rows":)" << pruned
@@ -250,10 +266,11 @@ int main(int argc, char** argv) try {
     using namespace hy4::target;
     cout << std::unitbuf << std::setprecision(12);
     const char* selected = profile_option(argc,argv);
-    if (argc < 4) throw std::invalid_argument("target [--profile NAME] MODEL parity DIR | bench BLOCKS | speed BLOCKS | serve CAP | {decode|spec|check|check8|audit} N ID...");
+    if (argc < 4) throw std::invalid_argument("target [--profile NAME] MODEL parity DIR | bench BLOCKS | speed BLOCKS | serve CAP | {decode|spec|check|check8|check-width|check-beam|audit} N ID...");
     string mode = argv[2];
     bool worker = mode == "serve";
-    bool speculative = worker || mode == "spec" || mode == "check" || mode == "check8" || mode == "audit";
+    const bool compare = mode == "check-width" || mode == "check-beam";
+    bool speculative = worker || compare || mode == "spec" || mode == "check" || mode == "check8" || mode == "audit";
     Trace trace;
     int count = 1;
     vector<int> prompt{802,8778,299,12749,341};
@@ -316,12 +333,19 @@ int main(int argc, char** argv) try {
         else if (policy == "stream") cfg.policy = prefill::Policy::stream;
         else if (policy != "split") throw std::invalid_argument("HY4_COLD: cpu | split | stream");
     }
+    bool online = false;
+    if (const char* arg = std::getenv("HY4_VEFF")) {
+        if (string(arg) == "online") online = true;
+        else if (string(arg) != "legacy") throw std::invalid_argument("HY4_VEFF: online | legacy");
+    }
     const char* size = std::getenv("HY4_LC_BEAM");
     const char* swap = std::getenv("HY4_LC_LEAF_SWAP");
     int beam = size ? number(size) : 1;
     int leaf = swap ? number(swap) : 0;
     if ((beam != 1 && beam != 2 && beam != 4) || (leaf && (leaf != 1 || beam == 1)))
         throw std::invalid_argument("HY4_LC_BEAM=1|2|4; HY4_LC_LEAF_SWAP=1 requires beam 2/4");
+    if (compare && (screening || (mode == "check-beam" && (beam != 1 || leaf))))
+        throw std::invalid_argument("comparisons require unscreened verification; check-beam starts at B=1");
     const auto cores = affinity::startup();
     const char* requested = std::getenv("HY4_SAFE_CORES");
     if ((requested && string(requested) != "9" && string(requested) != "10") ||
@@ -347,7 +371,7 @@ int main(int argc, char** argv) try {
                 if (!(file >> rank)) throw std::runtime_error("missing expert ranks");
         if (!(file >> std::ws).eof()) throw std::runtime_error("extra expert ranks");
     }
-    budget.ring_slots = target_ring(budget);
+    budget.ring_slots = !worker && topo == Topology::A0 ? 32 : target_ring(budget);
     Layout layout{cap,cfg.chunk,cfg.format};
     layout.reserve(budget,worker);
     Model model(catalog,budget);
@@ -377,7 +401,10 @@ int main(int argc, char** argv) try {
          << R"(,"load_jobs":)" << p.load.jobs << R"(,"load_spans":)" << p.load.spans
          << R"(,"cores":)" << cores.count << R"(,"lc_beam":)" << beam
          << R"(,"leaf_swap":)" << leaf << R"(,"capacity":)" << cap << R"(,"chunk":)" << cfg.chunk
-         << R"(,"full_prefill":true,"vision":true,"kv":")" << name(cfg.format)
+         << R"(,"full_prefill":true,"vision":)" << (worker ? "true" : "false")
+         << R"(,"veff":")" << (online ? "online" : "legacy") << '"'
+         << R"(,"resident_draft":)" << (budget.omit_draft ? "false" : "true")
+         << R"(,"kv":")" << name(cfg.format)
          << R"(","mla_bytes":)" << layout.mla() << R"(,"kv_credit":)" << budget.kv_credit << "}\n";
     Target target(catalog,model,cap,{},{},cfg);
     if (const char* graphs = std::getenv("HY4_GRAPH")) target.enable_graphs(string(graphs) == "1");
@@ -388,13 +415,15 @@ int main(int argc, char** argv) try {
     if (speculative) {
         HY4_HIP(hipSetDevice(target.tail()));
         hy4::runtime::Weights w(catalog,&model);
-        hy4::runtime::DFly draft(w,hy4::runtime::Activations::dynamic_fp8,beam);
+        std::optional<hy4::runtime::DFly> draft;
+        draft.emplace(w,hy4::runtime::Activations::dynamic_fp8,beam);
         ready(budget,p);
         if (worker) {
             hy4::server::serve(target,cap,[&](const vector<int>& ids, int n, Options opt) {
+                opt.online_width = online;
                 opt.cascade = screening;
                 opt.leaf_swap = leaf;
-                return generate(target,ids,n,&draft,opt);
+                return generate(target,ids,n,&*draft,opt);
             },std::cin,cout,[&](const string& name) { return target.morph(model,name); });
             return 0;
         }
@@ -403,10 +432,11 @@ int main(int argc, char** argv) try {
         opt.leaf_swap = leaf;
         opt.trace_appends = true;
         opt.adaptive = mode != "check8";
+        opt.online_width = online && opt.adaptive && !screening && mode != "audit";
         opt.audit = mode == "audit";
         if (const char* input = std::getenv("HY4_PRE_NORM")) opt.pre_norm = string(input) == "1";
         if (opt.audit) {
-            report(generate(target,prompt,count,&draft,opt),"audit");
+            report(generate(target,prompt,count,&*draft,opt),"audit");
             monitor.report();
             return 0;
         }
@@ -415,14 +445,34 @@ int main(int argc, char** argv) try {
         if (mode != "spec") {
             reference = generate(target,prompt,count);
             report(reference,"serial");
-            target.rewind(0);
         }
-        auto result = generate(target,prompt,count,&draft,opt);
-        report(result,screening ? "cascade" : mode == "check8" ? "full" : "adaptive");
-        if (mode != "spec") {
+        // Hold placement, serial labels and prompt constant. Rebuild history,
+        // KV and causal forecasts for every trial; never reuse a verified tip.
+        auto trial = [&] {
+            if (mode != "spec") target.rewind(0);
+            if (compare)
+                cout << R"({"trial":true,"lc_beam":)" << beam << R"(,"leaf_swap":)" << opt.leaf_swap
+                     << R"(,"veff":")" << (opt.online_width ? "online" : "legacy") << "\"}\n";
+            auto result = generate(target,prompt,count,&*draft,opt);
+            report(result,screening ? "cascade" : mode == "check8" ? "full" : "adaptive");
+            if (mode == "spec") return;
             if (reference.tokens != result.tokens)
                 throw std::runtime_error("speculative greedy mismatch");
             cout << R"({"matched":)" << result.tokens.size() << "}\n";
+        };
+        trial();
+        if (mode == "check-width") {
+            opt.online_width = !opt.online_width;
+            trial();
+        } else if (mode == "check-beam") {
+            for (int size : {2,4}) {
+                beam = size;
+                draft.emplace(w,hy4::runtime::Activations::dynamic_fp8,beam);
+                ready(budget,p);
+                trial();
+            }
+            opt.leaf_swap = true;
+            trial();
         }
     } else if (mode == "decode") {
         int id = generate(target,prompt,1).tokens.front();

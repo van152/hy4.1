@@ -101,6 +101,7 @@ struct VerifyCost {
     double tokens_per_ms, bytes_per_ms = 46.4443e6;  // L1 DDR proxy, not wall
     double cold_bytes[block]{}, other_ms[block]{};
     double draft_ms = 0;  // optional causal forecast, only before calling DFly
+    bool maximize_rate = false;  // requires an absolute (not marginal) time forecast
 
     // R2 flat 384-expert cold tail, hot route fraction h and copy rate rho.
     VerifyCost(double lambda, double h, double rho = 0) : tokens_per_ms(lambda) {
@@ -130,7 +131,8 @@ struct VerifyCost {
                 reward += survival;
             }
             double ms = other_ms[i]+cold_bytes[i]/bytes_per_ms+(i ? launch_ms : 0);
-            double score = reward - tokens_per_ms*ms;
+            if (maximize_rate && !(ms > 0)) return 1;
+            double score = maximize_rate ? reward/ms : reward - tokens_per_ms*ms;
             if (!std::isfinite(score) || cold_bytes[i] < 0 || other_ms[i] < 0) return 1;
             if (!i || score > best) {
                 best = score;
