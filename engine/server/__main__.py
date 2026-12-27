@@ -20,6 +20,7 @@ async def main():
     p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     p.add_argument("--model", type=Path, required=True)
     p.add_argument("--target", type=Path, default=Path(__file__).resolve().parents[1]/"target/build/target")
+    p.add_argument("--host", default=os.getenv("HY4_HOST", "127.0.0.1"))
     p.add_argument("--port", type=int, default=8080)
     p.add_argument("--capacity", "--max-ctx", type=int, default=os.getenv("HY4_MAX_CTX", "4096"))
     p.add_argument("--profile", choices=PROFILES, action="append")
@@ -61,7 +62,7 @@ async def main():
         print("hy4 target:", json.dumps({k: worker.info.get(k) for k in fields}),
               file=sys.stderr, flush=True)
         service = Service(worker, codec, allow_profile_morph=args.allow_profile_morph)
-        async with await service.listen(args.port) as listener:
+        async with await service.listen(args.port, args.host) as listener:
             print("hy_v4 ready:", listener.sockets[0].getsockname(), flush=True)
             await listener.serve_forever()
     finally:

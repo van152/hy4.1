@@ -10,7 +10,7 @@ from jsonschema import Draft202012Validator, SchemaError
 EOS = 120025
 THINK = "<think:opensource>"
 END_THINK = "</think:opensource>"
-NAME = re.compile(r"[a-zA-Z0-9_-]{1,64}")
+NAME = re.compile(r"[a-zA-Z0-9_.:-]{1,128}")
 
 
 class Invalid(ValueError):
@@ -58,19 +58,16 @@ def fields(obj, allowed):
 
 
 def messages(raw, images, vision=True):
-    require(isinstance(raw, list) and 0 < len(raw) <= 256, "Expected 1..256 messages")
+    require(isinstance(raw, list) and 0 < len(raw) <= 4096, "Expected 1..4096 messages")
     pending, seen = set(), set()
-    for i, m in enumerate(raw):
-        require(isinstance(m, dict), "Invalid message")
+    cleaned = []
+    for i, orig in enumerate(raw):
+        require(isinstance(orig, dict), "Invalid message")
+        m = dict(orig)
         role = m.get("role")
+        if role == "developer":
+            role = m["role"] = "system"
         require(role in ("user", "assistant", "tool", "system"), "Unknown role")
-        extra = ""
-        if role == "assistant":
-            extra = "reasoning reasoning_content tool_calls"
-        elif role == "tool":
-            extra = "tool_call_id"
-        fields(m, "role content " + extra)
-        require(role != "system" or i == 0, "System message must be first")
         if role == "tool":
             key = m.get("tool_call_id")
             require(isinstance(key, str) and key in pending, "Unmatched tool response")
@@ -78,23 +75,29 @@ def messages(raw, images, vision=True):
         else:
             require(not pending, "Missing tool response")
         content = m.get("content")
+        if content is None:
+            m["content"] = content = ""
         if isinstance(content, list):
             has_image = False
-            for j, part in enumerate(content):
+            parts = []
+            for part in content:
                 if isinstance(part, dict) and part.get("type") == "image_url":
                     require(vision, "Images disabled on text-only worker")
                     require(role == "user" and not images, "Expected one user image")
                     from .vision import image_bytes
                     images.append(image_bytes(part))
-                    content[j] = {"type": "image"}
+                    parts.append({"type": "image"})
                     has_image = True
+                elif isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+                    parts.append({"type": "text", "text": part["text"]})
+                elif isinstance(part, str):
+                    parts.append({"type": "text", "text": part})
                 else:
-                    fields(part, "type text")
-                    require(part.get("type") == "text" and isinstance(part.get("text"), str),
-                            "Invalid text part")
+                    raise Invalid("Invalid content part")
             if has_image:
-                continue
-            m["content"] = content = "".join(p["text"] for p in content)
+                m["content"] = parts
+            else:
+                m["content"] = content = "".join(p["text"] for p in parts)
         if role == "assistant":
             for k in ("reasoning", "reasoning_content"):
                 require(m.get(k) is None or isinstance(m[k], str), "Invalid reasoning history")
@@ -102,27 +105,37 @@ def messages(raw, images, vision=True):
             if calls is None:
                 calls = []
             require(isinstance(calls, list) and len(calls) <= 64, "Invalid tool_calls")
-            if calls and content is None:
-                m["content"] = content = ""
+            norm_calls = []
             for call in calls:
-                fields(call, "id type function")
+                require(isinstance(call, dict), "Invalid tool call")
                 key, f = call.get("id"), call.get("function")
-                require(call.get("type") == "function" and isinstance(key, str) and
+                require(call.get("type", "function") == "function" and isinstance(key, str) and
                         key.strip() and key not in seen, "Invalid or reused tool call id or type")
                 pending.add(key)
                 seen.add(key)
-                fields(f, "name arguments")
+                require(isinstance(f, dict), "Invalid tool function")
                 require(isinstance(f.get("name"), str) and NAME.fullmatch(f["name"]),
                         "Invalid tool name")
                 args = f.get("arguments")
                 if isinstance(args, str):
-                    args = loads(args)
+                    args = loads(args) if args.strip() else {}
+                elif args is None:
+                    args = {}
                 require(isinstance(args, dict), "Tool arguments must encode an object")
-                f["arguments"] = args
-        require(isinstance(content, str), "Message content must be text")
-    require(not pending and raw[-1]["role"] in ("user", "tool"),
+                norm_calls.append({"id": key, "type": "function",
+                                   "function": {"name": f["name"], "arguments": args}})
+            m["tool_calls"] = norm_calls
+        if not isinstance(m["content"], list):
+            require(isinstance(m["content"], str), "Message content must be text")
+        if role == "system" and cleaned:
+            if cleaned[0]["role"] == "system" and isinstance(cleaned[0]["content"], str):
+                cleaned[0]["content"] = (cleaned[0]["content"] + "\n\n" + m["content"]).strip()
+                continue
+            m["role"] = "user"
+        cleaned.append(m)
+    require(not pending and cleaned and cleaned[-1]["role"] in ("user", "tool"),
             "Expected a final user or tool message")
-    return raw
+    return cleaned
 
 
 @dataclass
@@ -142,12 +155,14 @@ class Chat:
 
 
 def validate_schema(schema):
-    # Do not let a request resolve arbitrary files or URLs, directly or via
-    # nested schemas. Only self-contained, reference-free schemas are supported.
+    # Reject external URL/file schema references; allow local #/$defs refs.
     def check(node):
         if isinstance(node, dict):
-            require(not (node.keys() & {"$ref", "$dynamicRef", "$recursiveRef"}),
-                    "Tool schema references are unsupported")
+            for rk in ("$ref", "$dynamicRef", "$recursiveRef"):
+                rv = node.get(rk)
+                if rv is not None:
+                    require(isinstance(rv, str) and rv.startswith("#"),
+                            "External tool schema references are unsupported")
             for v in node.values():
                 check(v)
         elif isinstance(node, list):
@@ -160,58 +175,79 @@ def validate_schema(schema):
         raise Invalid("Invalid tool schema") from exc
 
 
+def _normalize_effort(val):
+    if val is None or val in ("none", "off", "minimal", "no_think"):
+        return "no_think"
+    if val in ("low", "medium", "high", "xhigh", "max", "persistent"):
+        return "high"
+    raise Invalid(f"Unsupported reasoning_effort: {val}")
+
+
 def parse(data, model, *, vision=True):
-    fields(data, "model messages tools tool_choice reasoning_effort chat_template_kwargs "
-                 "max_completion_tokens max_tokens stop stream stream_options n temperature")
-    require(data.get("model") == model, "Unknown model")
+    require(isinstance(data, dict), "Expected a JSON object")
+    req_model = data.get("model")
+    require(isinstance(req_model, str) and req_model.lower() in (model.lower(), "hy4.1-flash-int4", "hy4-flash"),
+            "Unknown model")
     require(type(data.get("n", 1)) is int and data.get("n", 1) == 1, "Only n=1 is supported")
-    temp = data.get("temperature", 0)
-    require(type(temp) in (float, int) and temp == 0, "Only greedy temperature=0 is supported")
+    temp = data.get("temperature")
+    if temp is not None:
+        require(type(temp) in (float, int) and math.isfinite(temp) and 0 <= temp <= 2,
+                "Invalid temperature")
     stream = data.get("stream", False)
-    opts = data.get("stream_options", {})
-    fields(opts, "include_usage")
+    opts = data.get("stream_options") or {}
+    require(isinstance(opts, dict), "Invalid stream_options")
     usage = opts.get("include_usage", False)
-    require(type(stream) is bool and type(usage) is bool and (stream or not opts),
+    require(type(stream) is bool and type(usage) is bool,
             "Invalid streaming options")
-    kwargs = data.get("chat_template_kwargs", {})
-    fields(kwargs, "reasoning_effort preserved_thinking")
-    effort = data.get("reasoning_effort", kwargs.get("reasoning_effort", "high"))
-    require(effort in ("high", "no_think") and kwargs.get("reasoning_effort", effort) == effort,
-            "Use one consistent reasoning_effort: high or no_think")
-    require(type(kwargs.get("preserved_thinking", False)) is bool, "Invalid preserved_thinking")
-    limit = data.get("max_completion_tokens", data.get("max_tokens", 128))
-    require(type(limit) is int and limit > 0 and type(data.get("max_tokens", limit)) is int
-            and data.get("max_tokens", limit) == limit, "Invalid or conflicting token limits")
+    kwargs = dict(data.get("chat_template_kwargs") or {})
+    require(isinstance(kwargs, dict), "Invalid chat_template_kwargs")
+    raw_effort = data.get("reasoning_effort")
+    if raw_effort is None and isinstance(data.get("reasoning"), dict):
+        raw_effort = data["reasoning"].get("effort")
+    if raw_effort is None:
+        raw_effort = kwargs.get("reasoning_effort", "high")
+    effort = _normalize_effort(raw_effort)
+    kwargs.pop("reasoning_effort", None)
+    if "preserved_thinking" in kwargs:
+        require(type(kwargs["preserved_thinking"]) is bool, "Invalid preserved_thinking")
+    limit = data.get("max_completion_tokens")
+    if limit is None:
+        limit = data.get("max_tokens", 4096)
+    require(type(limit) is int and limit > 0, "Invalid token limit")
     stops = data.get("stop")
     if isinstance(stops, str):
         stops = [stops]
     if stops is None:
         stops = []
-    require(isinstance(stops, list) and len(stops) <= 4 and
+    require(isinstance(stops, list) and len(stops) <= 8 and
             all(isinstance(s, str) and 1 <= len(s) <= 256 for s in stops), "Invalid stop strings")
-    tools = data.get("tools", [])
-    require(isinstance(tools, list) and len(tools) <= 64, "Invalid tools")
-    choice = data.get("tool_choice", "auto" if tools else "none")
-    require(choice == "none" or (choice == "auto" and tools), "Unsupported tool_choice")
+    raw_tools = data.get("tools") or []
+    require(isinstance(raw_tools, list) and len(raw_tools) <= 128, "Invalid tools")
+    choice = data.get("tool_choice", "auto" if raw_tools else "none")
+    if isinstance(choice, dict):
+        choice = "auto" if raw_tools else "none"
+    elif choice == "required":
+        choice = "auto" if raw_tools else "none"
+    require(choice in ("none", "auto"), "Unsupported tool_choice")
     schemas = {}
-    for tool in tools:
-        fields(tool, "type function")
+    tools = []
+    for tool in raw_tools:
+        require(isinstance(tool, dict) and tool.get("type") == "function", "Invalid tool entry")
         f = tool.get("function")
-        fields(f, "name description parameters strict")
+        require(isinstance(f, dict), "Invalid tool function")
         name = f.get("name")
-        require(tool.get("type") == "function" and isinstance(name, str) and
-                NAME.fullmatch(name) and name not in schemas, "Invalid or duplicate function")
-        require(f.get("strict", False) is False and isinstance(f.get("description", ""), str),
-                "Only non-strict functions are supported")
-        schema = f.get("parameters", {})
-        require(isinstance(schema, dict) and schema.get("type", "object") == "object"
-                and isinstance(schema.get("properties", {}), dict)
-                and all(isinstance(v, dict) for v in schema.get("properties", {}).values())
-                and isinstance(schema.get("required", []), list)
-                and all(isinstance(k, str) for k in schema.get("required", [])),
-                "Expected object parameters")
+        require(isinstance(name, str) and NAME.fullmatch(name) and name not in schemas,
+                "Invalid or duplicate function")
+        desc = f.get("description") or ""
+        require(isinstance(desc, str), "Invalid function description")
+        schema = f.get("parameters")
+        if schema is None:
+            schema = {"type": "object", "properties": {}}
+        require(isinstance(schema, dict), "Expected object parameters")
         validate_schema(schema)
         schemas[name] = schema
+        tools.append({"type": "function",
+                      "function": {"name": name, "description": desc, "parameters": schema}})
     if choice == "none":
         tools, schemas = [], {}
     images = []

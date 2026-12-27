@@ -18,7 +18,12 @@ run_worker() {
     unset KMP_AFFINITY GOMP_CPU_AFFINITY OMP_NUM_THREADS OMP_PLACES OMP_PROC_BIND
     export -f idle
     cd "$root"
-    exec flock -x /home/oak/aiproj_linux/qwen4-infra2-cache/gpu.lock timeout 120s \
+    local to_cmd=()
+    local timeout_spec=${HY4_TIMEOUT:-120s}
+    if [[ -n $timeout_spec && $timeout_spec != 0 && $timeout_spec != none ]]; then
+        to_cmd=(timeout "$timeout_spec")
+    fi
+    exec flock -x /home/oak/aiproj_linux/qwen4-infra2-cache/gpu.lock "${to_cmd[@]}" \
         taskset -c 0-11 bash -euc '
             # VRAM can clear before the last owner releases its host pages.
             # Give W4 a short grace period; the loader owns the actual budget.

@@ -1,6 +1,7 @@
 """Bounded, loopback-only HTTP/1.1 service for a single target sequence."""
 import asyncio
 import json
+import sys
 import time
 import uuid
 
@@ -12,8 +13,8 @@ from .vision import prepare
 from .codec import EOS, Invalid, loads, parse, require
 from .parser import OutputError, Parser
 
-MAX_HEAD = 16 << 10
-MAX_BODY = 1 << 20
+MAX_HEAD = 64 << 10
+MAX_BODY = 16 << 20
 MAX_CONNECTIONS = 16
 
 
@@ -81,7 +82,7 @@ class HTTP:
         if end:
             self.writer.write(self.conn.send(h11.EndOfMessage()))
         try:
-            await asyncio.wait_for(self.writer.drain(), 3)
+            await asyncio.wait_for(self.writer.drain(), 15)
         except asyncio.TimeoutError as exc:
             raise ConnectionError("Egress deadline") from exc
         self.last = time.monotonic()
@@ -195,11 +196,13 @@ class Service:
         self.clients = set()
 
     async def route(self, http):
-        # 200K text can exceed 1 MiB even before JSON escaping. Keep the
-        # image and short-context limits unchanged; token count is checked below.
-        long_text = not self.worker.vision and self.worker.capacity > 128*1024
-        request, body = await asyncio.wait_for(http.read(2*MAX_BODY if long_text else MAX_BODY), 10)
+        # Allow up to 16 MiB for long-context agent sessions; token count is checked below.
+        long_text = not self.worker.vision and self.worker.capacity > 32*1024
+        request, body = await asyncio.wait_for(http.read(MAX_BODY if long_text else (4 << 20)), 30)
         path = request.target.split(b"?", 1)[0]
+        if request.method == b"OPTIONS":
+            http.start(204)
+            return await http.send(end=True)
         if request.method == b"GET" and path == b"/v1/models":
             model = {"id": self.model, "object": "model", "owned_by": "tencent", "created": 0}
             return await http.reply(200, {"object": "list", "data": [model]})
@@ -216,8 +219,8 @@ class Service:
         headers = dict(request.headers)
         mime = headers.get(b"content-type", b"application/json").split(b";", 1)[0]
         require(mime.strip().lower() == b"application/json", "Expected application/json")
-        session = headers.get(b"x-hy-session")
-        require(not session or len(session) <= 128, "Session key too long")
+        session = headers.get(b"x-hy-session") or b"default"
+        require(len(session) <= 128, "Session key too long")
         self.active = True
         try:
             data = loads(body.decode("utf-8"))
@@ -243,7 +246,9 @@ class Service:
                 return http.writer.is_closing() or http.reader.exception() is not None
             prompt = await asyncio.to_thread(prepare, chat, self.codec, self.worker.capacity,
                                              self.tower, cancelled)
-            require(prompt and len(prompt)+chat.limit <= self.worker.capacity, "Context limit exceeded")
+            require(prompt and len(prompt) < self.worker.capacity, "Context limit exceeded")
+            if len(prompt) + chat.limit > self.worker.capacity:
+                chat.limit = self.worker.capacity - len(prompt)
             await http.probe()
             # Never match by pad IDs. Both sides retire image turns; no
             # image KV is reusable even by the same session.
@@ -271,15 +276,18 @@ class Service:
             except TooLarge:
                 await http.reply(413, error(413, "Request too large"))
             except (Invalid, UnicodeDecodeError, h11.RemoteProtocolError) as exc:
+                print("hy4 400:", repr(exc), file=sys.stderr, flush=True)
                 await http.reply(400, error(400, str(exc) if isinstance(exc, Invalid) else "Bad request"))
-            except OutputError:
-                await http.reply(502, error(502, "Malformed model output"))
+            except OutputError as exc:
+                print("hy4 502:", repr(exc), file=sys.stderr, flush=True)
+                await http.reply(502, error(502, f"Malformed model output: {exc}"))
             except asyncio.TimeoutError:
                 status = 504 if http.started else 408
                 await http.reply(status, error(status, "Deadline exceeded"))
             except (ValueError, RuntimeError, OSError, ImportError, ArithmeticError) as exc:
                 if isinstance(exc, ConnectionError):
                     raise
+                print("hy4 503:", repr(exc), file=sys.stderr, flush=True)
                 await http.reply(503, error(503, "Target unavailable"))
         except (OSError, h11.ProtocolError):
             pass  # Peer left. Worker.run drains before propagating a failed write.
@@ -291,5 +299,5 @@ class Service:
             except (OSError, asyncio.TimeoutError):
                 writer.transport.abort()
 
-    async def listen(self, port):
-        return await asyncio.start_server(self.connect, "127.0.0.1", port, limit=MAX_HEAD)
+    async def listen(self, port, host="127.0.0.1"):
+        return await asyncio.start_server(self.connect, host, port, limit=MAX_HEAD)
