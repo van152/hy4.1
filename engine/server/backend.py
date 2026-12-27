@@ -13,6 +13,7 @@ class Worker:
         self.capacity = capacity
         self.profile = None
         self.epoch = 0
+        self.checkpoint = 0
         self.healthy = False
 
     @property
@@ -43,6 +44,9 @@ class Worker:
             self.full_prefill = info.get("full_prefill") is True
             if type(self.chunk) is not int or not 0 <= self.chunk <= 2048:
                 raise RuntimeError("Bad prefill chunk")
+            self.prefix_chunk = info.get("prefix_chunk", 0)
+            if self.prefix_chunk and (self.prefix_chunk != self.chunk or self.vision or not self.full_prefill):
+                raise RuntimeError("Bad cache geometry")
             self.healthy = True
             return self
         except BaseException:
@@ -68,11 +72,33 @@ class Worker:
         self.proc.stdin.write((line+"\n").encode("ascii"))
         await asyncio.wait_for(self.proc.stdin.drain(), 5)
 
-    async def _cancel(self):
+    async def _cancel(self, boundary):
         await self._send("cancel")
-        if await self._read() != "done 0":
+        if await self._read() != f"done {boundary}":
             raise RuntimeError("Target failed to drain")
+        self.checkpoint += bool(boundary)
         self.healthy = True
+
+    async def cache_history(self, prompt, suffix, probe):
+        # Native done retained the complete non-final tiles only. Re-evaluate
+        # the tail in cold-prefill geometry, never the whole conversation.
+        chunk = self.prefix_chunk
+        start = (len(prompt)-1)//chunk*chunk
+        tail = prompt[start:]+suffix
+        for off in range(0, len(tail)-chunk+1, chunk):
+            pos = start+off
+            if pos+chunk >= self.capacity:
+                break
+            await probe()
+            self.healthy = False
+            try:
+                await self._send(" ".join(map(str, ("cache", pos, *tail[off:off+chunk]))))
+                if await self._read() != f"cached {pos+chunk}":
+                    raise RuntimeError("Target failed to commit history")
+                self.healthy = True
+            except BaseException:
+                await self.close()
+                raise
 
     async def morph(self, name):
         if not self.ready or not self.profile or name not in PROFILES:
@@ -132,6 +158,7 @@ class Worker:
         cached = int(count)
         if kind != "begin" or not 0 <= cached < len(prompt) or (not reuse and cached):
             raise RuntimeError("Bad prefix acknowledgement")
+        boundary = cached if self.prefix_chunk else 0
         generated = 0
         remaining = len(prompt)-cached
         if self.chunk and not self.full_prefill:
@@ -147,6 +174,7 @@ class Worker:
                 if ids:
                     raise RuntimeError("Premature prefill output")
                 prefill -= 1
+                boundary += self.prefix_chunk
             elif not ids or (not generated and len(ids) != 1):
                 raise RuntimeError("Missing or invalid prefill argmax")
             generated += len(ids)
@@ -156,15 +184,18 @@ class Worker:
             try:
                 more = await consume(cached, ids)
             except BaseException:
-                await self._cancel()
+                await self._cancel(boundary)
                 raise
             if not more:
-                await self._cancel()
+                await self._cancel(boundary)
                 return
             await self._send("go")
             if generated == limit or (ids and ids[-1] == EOS):
                 break
         tip = 0 if isinstance(prompt, ImagePrompt) else len(prompt)+generated-1
+        if self.prefix_chunk:
+            tip = boundary
         if await self._read() != f"done {tip}":
             raise RuntimeError("Target prefix invariant failed")
+        self.checkpoint += bool(boundary)
         self.healthy = True

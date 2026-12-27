@@ -136,7 +136,7 @@ struct Engine::Impl {
         c.index(r,w,p,input,cache.group.p,keys.p);
         if (r.pos+r.k <= 2048) return;
         linear(r,p+"query_projection",qa.p,index_q.p,2048,1024);
-        rotate(index_q.p,128,16,cache.dsa.p+r.pos*64,r.k,r.s);
+        rotate(index_q.p,128,16,cache.dsa_angles(r.pos),r.k,r.s);
         linear(r,p+"head_weight_projection",input,factors.p,16,width);
     }
 
@@ -189,7 +189,7 @@ struct Engine::Impl {
         int h = c.dsa ? 32 : 64, size = h*256;
         auto kv = c.project(r,staged.p);
         auto p = prefix(i)+"self_attn.";
-        auto rot = (c.dsa ? cache.dsa.p : cache.swa.p)+r.pos*64;
+        auto rot = c.dsa ? cache.dsa_angles(r.pos) : cache.swa.p+r.pos*64;
         linear(r,p+"q_a_proj",input,qa.p,1024,width);
         rms(qa.p,w.bf(p+"q_a_layernorm.weight",1024),1024,1024,r.k,r.s);
         linear(r,p+"q_b_proj",qa.p,q,size,1024);

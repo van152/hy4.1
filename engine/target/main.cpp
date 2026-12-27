@@ -565,6 +565,9 @@ int main(int argc, char** argv) try {
         cfg.chunk = cfg.policy == prefill::Policy::stream || !cold::prefill_policy().up_rows
             ? 512 : 2*prefill::device_rows;
     Layout layout{cap,cfg.chunk,cfg.format};
+    layout.prefix = text_worker && !check_worker && topo == Topology::A0 &&
+                    cfg.format == KVFormat::q8_0_v1 && cfg.chunk && cfg.chunk%4 == 0;
+    cfg.prefix = layout.prefix = layout.spare_rows() >= runtime::window;
     if (auto_slots) {
         if (oak_text && cap == 4096) budget.base_slots = {1400,4150};
         if (oak_text && cap == 32768) budget.base_slots = {1280,4150};
@@ -610,6 +613,8 @@ int main(int argc, char** argv) try {
          << R"(,"load_jobs":)" << p.load.jobs << R"(,"load_spans":)" << p.load.spans
          << R"(,"cores":)" << threads << R"(,"load_cores":)" << cores.count << R"(,"lc_beam":)" << beam
          << R"(,"leaf_swap":)" << leaf << R"(,"capacity":)" << cap << R"(,"chunk":)" << cfg.chunk
+         << R"(,"prefix_chunk":)" << (cfg.prefix ? cfg.chunk : 0)
+         << R"(,"cache_bytes":)" << layout.cache()
          << R"(,"full_prefill":true,"vision":)" << (worker && !text_worker ? "true" : "false")
          << R"(,"veff":")" << (online ? (span ? "span" : "online") : "legacy") << '"'
          << R"(,"stack":)" << stack << R"(,"accept_margin":)" << margin
@@ -704,7 +709,7 @@ int main(int argc, char** argv) try {
                 }
                 return result;
             },std::cin,cout,[&](const string& name) { return target.morph(model,name); },
-               !text_worker,reference);
+               !text_worker,reference,cfg.prefix);
             return 0;
         }
         // CLI only: advance a long prompt across watchdog windows. Never

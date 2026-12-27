@@ -101,6 +101,7 @@ struct Options {
     // Called only after a complete append and rewind. Empty span = prefill
     // checkpoint. Return false to drain without publishing this request's tip.
     std::function<bool(const int*,int)> progress;
+    bool retain_prompt = false;
     bool trace_appends = false;
     bool span = false;
     float margin = 0;
@@ -275,7 +276,7 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
     };
     auto publish = [&](int n) {
         if (opt.progress && !opt.progress(output.data()+output.size()-n,n)) {
-            target.rewind(0);
+            if (!opt.retain_prompt) target.rewind(0);
             result.cancelled = true;
         }
         return !result.cancelled;

@@ -99,6 +99,8 @@ def messages(raw, images, vision=True):
             else:
                 m["content"] = content = "".join(p["text"] for p in parts)
         if role == "assistant":
+            if not (m.get("reasoning") or m.get("reasoning_content")) and isinstance(m.get("thinking"), str):
+                m["reasoning_content"] = m["thinking"]
             for k in ("reasoning", "reasoning_content"):
                 require(m.get(k) is None or isinstance(m[k], str), "Invalid reasoning history")
             calls = m.get("tool_calls")
@@ -210,6 +212,9 @@ def parse(data, model, *, vision=True):
     kwargs.pop("reasoning_effort", None)
     if "preserved_thinking" in kwargs:
         require(type(kwargs["preserved_thinking"]) is bool, "Invalid preserved_thinking")
+    # The checkpoint otherwise drops earlier reasoning when tools are
+    # absent. Respect an explicit opt-out and never reconstruct omitted text.
+    kwargs.setdefault("preserved_thinking", True)
     limit = data.get("max_completion_tokens")
     if limit is None:
         limit = data.get("max_tokens", 4096)
@@ -301,6 +306,28 @@ class HyCodec:
         require(ids and all(0 <= t < 120832 and t not in (120002, 120124) for t in ids)
                 and ids.count(120120) == int(chat.image is not None),
                 "Unsupported text token")
+        return ids
+
+    def history_suffix(self, chat, message):
+        # Encode just the new assistant turn. The generation prompt ends
+        # with a special token, so BPE cannot merge across this boundary.
+        # Use the checkpoint's own markup and JSON serialization, including
+        # nested tool arguments, rather than concatenating decoded pieces.
+        turn = dict(message)
+        if calls := turn.get("tool_calls"):
+            turn["tool_calls"] = [
+                dict(call, function=dict(call["function"], arguments=loads(call["function"]["arguments"])))
+                for call in calls]
+        options = dict(reasoning_effort=chat.effort, tools=[],
+                       preserved_thinking=chat.template["preserved_thinking"])
+        start = self.template.render(messages=[], add_generation_prompt=True, **options)
+        full = self.template.render(messages=[turn], add_generation_prompt=False, **options)
+        if not full.startswith(start):
+            return []
+        encoded = self.tokenizer.encode(full[len(start):], add_special_tokens=False)
+        ids = list(getattr(encoded, "ids", encoded))
+        if any(t in (120002, 120120, 120124) or not 0 <= t < 120832 for t in ids):
+            return []
         return ids
 
     def piece(self, token):
