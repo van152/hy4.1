@@ -37,6 +37,7 @@ struct Config {
     prefill::Policy policy = prefill::Policy::split;
     GreedyMode greedy = GreedyMode::host;
     bool overlap = false;
+    bool prefix = false;
 };
 
 class Target {
@@ -68,6 +69,7 @@ public:
     // Trusted, same-build A0 Q8 text prefix between bounded CLI runs.
     void prefix_file(const char* path, const std::vector<int>& prompt, bool save);
     bool reusable(int length) const;
+    int matched_prefix(const std::vector<int>& prompt) const;
     int length() const;
     // Keeping a nonempty prefix of the last append also trims its capture.
     void rewind(int length);

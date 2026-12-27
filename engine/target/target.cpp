@@ -120,7 +120,7 @@ struct Stage {
     Stage(Weights weights, int n, Config cfg, int lo, int hi, Routing& routes,
           const std::shared_ptr<runtime::Engram>& io)
         : w(weights), first(lo), end(hi), queue(w.device),
-          cache(w.c,n,cfg.chunk,cfg.format,lo,hi), scores(cache.groups),
+          cache(w.c,n,cfg.chunk,cfg.format,lo,hi,cfg.prefix), scores(cache.groups),
           ids(n > 2048 ? (hi-lo)*batch*2048 : 1),
           memory(w,batch,lo,hi,io), routing(routes) {
         hipDeviceProp_t prop{};
@@ -151,7 +151,7 @@ struct Stage {
         // unused queries, but keep advancing the compressed-key cache.
         if (end <= 2048 && !r.trace) return;
         w.linear(r,p+"query_projection",a.qa.p,a.index_q.p,2048,1024);
-        rotate(a.index_q.p,128,16,cache.dsa.p+r.pos*64,r.k,r.s);
+        rotate(a.index_q.p,128,16,cache.dsa_angles(r.pos),r.k,r.s);
         w.linear(r,p+"head_weight_projection",a.mix.p,a.factors.p,16,width);
         if (r.trace && i < 3) r.dump(tag(i)+"index_q",a.index_q.p,2048);
     }
@@ -179,7 +179,7 @@ struct Stage {
         bool sparse = state.dsa;
         int h = sparse ? 32 : 64, size = h*256;
         auto p = prefix(i)+"self_attn.";
-        auto rot = (sparse ? cache.dsa.p : cache.swa.p)+r.pos*64;
+        auto rot = sparse ? cache.dsa_angles(r.pos) : cache.swa.p+r.pos*64;
         auto kv = dynamic ? a.kv_row.p : state.project(r,a.kv_row.p);
         auto proj = sparse ? Profile::dsa_proj : Profile::swa_proj;
         r.timed(proj,[&] {
@@ -265,7 +265,7 @@ struct Stage {
         auto attn = tile ? tile->input.run(r,input) : input();
         auto& state = *cache.layer[i];
         if (dynamic && state.dsa) {
-            auto rot = cache.dsa.p+r.pos*64;
+            auto rot = cache.dsa_angles(r.pos);
             rotate(a.q.p,256,32,rot,r.k,r.s);
             rotate(a.kv_row.p,576,1,rot,r.k,r.s);
             state.publish(r,a.kv_row.p);
@@ -529,6 +529,11 @@ vector<float> Target::prefill(const vector<int>& ids, bool final) {
     impl_->last = 0;
     try {
         if (impl_->bulk) {
+            if (final && front.cache.prefix_cache()) {
+                DeviceGuard guard;
+                HY4_HIP(hipSetDevice(0));
+                front.cache.window_copy(length(),true);
+            }
             prefill::LastRow row{front.a.mix.p,front.a.branch.p,{}};
             if (front.cache.capacity > 2048)
                 for (int i = 0; i < layers; ++i)
@@ -619,11 +624,40 @@ void Target::prefix_file(const char* path, const vector<int>& prompt, bool save)
 
 bool Target::reusable(int n) const {
     auto& cache = impl_->front.cache;
-    return !n || cache.capacity <= 4096 || n >= cache.high_water-max_batch;
+    if (!n || cache.capacity <= 4096 || n >= cache.high_water-max_batch) return true;
+    // Only a group-aligned cut can discard the 12-row IndexPool carry.
+    return cache.prefix_cache() && n%4 == 0 &&
+           (n >= cache.oldest_window() || n == cache.saved);
+}
+
+int Target::matched_prefix(const vector<int>& prompt) const {
+    const auto& cache = impl_->front.cache;
+    int keep = 0, limit = std::min(length(),int(prompt.size())-1);
+    while (keep < limit && cache.history[keep] == prompt[keep]) ++keep;
+    if (cache.prefix_cache()) {
+        // Turbo projections and expert dispatch depend on tile shape.
+        // Only reuse complete tiles from the same absolute chunk lattice.
+        keep -= keep%impl_->chunk;
+        if (!reusable(keep)) return cache.saved <= keep ? cache.saved : 0;
+    }
+    return reusable(keep) ? keep : 0;
 }
 
 void Target::rewind(int n) {
     if (n < 0 || n > length() || !reusable(n)) throw std::out_of_range("rewind");
+    auto& cache = impl_->front.cache;
+    if (cache.prefix_cache()) {
+        if (!n) cache.ring_floor = 0;
+        else if (n < cache.oldest_window()) {
+            DeviceGuard guard;
+            HY4_HIP(hipSetDevice(0));
+            cache.window_copy(n,false);
+        } else if (n < cache.high_water-max_batch) {
+            cache.ring_floor = cache.oldest_window();
+            cache.high_water = n+max_batch;
+        }
+        if (n < cache.saved) cache.saved = 0;
+    }
     ++*impl_->epoch;
     impl_->last = std::max(0,impl_->last-(length()-n));
     impl_->history.resize(n);

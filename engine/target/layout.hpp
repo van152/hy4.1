@@ -25,8 +25,23 @@ struct Layout {
     int capacity, chunk;
     KVFormat format;
 
+    // Trade only the linear DSA angle table for rewind storage. SWA angles
+    // stay fixed-address for graph replay. One saved window survives even
+    // an arbitrarily long generation; the rest extends the live SWA ring.
+    bool prefix = false;
+    static constexpr int angle_page = 4096, swa_layers = 30;
+    int spare_rows() const {
+        if (!prefix || capacity <= angle_page) return 0;
+        constexpr int bytes = swa_layers*kv_stride(KVFormat::bf16);
+        return (capacity-angle_page)*64*int(sizeof(float))/bytes/128*128;
+    }
+    int angle_rows() const { return prefix ? angle_page : capacity; }
     int kv_rows(bool sparse) const {
-        return sparse || capacity <= 4096 ? capacity : runtime::window+runtime::block;
+        if (sparse || capacity <= 4096) return capacity;
+        return runtime::window+runtime::block+(prefix ? spare_rows()-runtime::window : 0);
+    }
+    int allocated_rows(bool sparse) const {
+        return kv_rows(sparse)+(prefix && !sparse ? runtime::window : 0);
     }
     int key_rows() const { return capacity <= 4096 ? capacity : 4+runtime::block; }
 
@@ -34,13 +49,13 @@ struct Layout {
         size_t bytes = 0;
         for (int i = first; i < end; ++i) {
             bool sparse = runtime::dsa(i);
-            bytes += kv_rows(sparse)*kv_stride(layer_format(format,sparse));
+            bytes += allocated_rows(sparse)*kv_stride(layer_format(format,sparse));
         }
         return bytes;
     }
     size_t cache(int first = 0, int end = runtime::layers) const {
         size_t groups = (capacity+3)/4;
-        size_t bytes = mla(first,end)+(2*capacity+groups)*64*sizeof(float);
+        size_t bytes = mla(first,end)+(capacity+angle_rows()+groups)*64*sizeof(float);
         for (int i = first; i < end; ++i)
             if (runtime::dsa(i)) bytes += (groups+key_rows())*128*sizeof(float);
         return bytes;
@@ -119,7 +134,7 @@ struct Layout {
         b.kv_credit = 0;
         if (format == KVFormat::q8_0_v1) {
             // Available only to the marginal allocator; fixed maps cannot grow.
-            Layout ref{capacity,chunk,KVFormat::bf16};
+            Layout ref{capacity,chunk,KVFormat::bf16,prefix};
             b.kv_credit = ref.mla(b.first_layer,b.end_layer)-mla(b.first_layer,b.end_layer);
             // Named profiles withhold credit in expert_room, explicit orders
             // in plan_hot. The prefix/rank allocator otherwise spends it even

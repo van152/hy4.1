@@ -15,9 +15,9 @@ struct LayerState {
     Buffer<std::byte> data;
     Floats pooled, tokens;
 
-    LayerState(bool sparse, Layout layout)
+    LayerState(bool sparse, Layout layout, std::byte* arena = nullptr)
         : dsa(sparse), format(layer_format(layout.format,sparse)), rows(layout.kv_rows(sparse)),
-          recent(layout.key_rows()), data(rows*kv_stride(format)),
+          recent(layout.key_rows()), data(layout.allocated_rows(sparse)*kv_stride(format),arena),
           pooled(sparse ? (layout.capacity+3)/4*128 : 1), tokens(sparse ? recent*128 : 1) {}
     KVView view() const { return {data.p,format,rows}; }
 
@@ -74,11 +74,46 @@ struct LayerState {
 struct Context {
     int capacity, groups;
     KVFormat format;
+    std::unique_ptr<Buffer<std::byte>> windows;
     std::unique_ptr<LayerState> layer[layers];
     Floats swa, dsa, group;
     vector<int> history;
     int high_water = 0;
+    int angle_rows, angle_base = 0, window_rows;
+    int saved = 0, ring_floor = 0;
     Image image;
+
+    bool prefix_cache() const { return angle_rows < capacity; }
+    int oldest_window() const {
+        return std::max(ring_floor,high_water-(window_rows-runtime::window));
+    }
+    const float* dsa_angles(int pos) const { return dsa.p+(pos-angle_base)*64; }
+
+    // A checkpoint is always a group boundary, so no projected-key carry
+    // is needed. Pooled groups and MLA before it are immutable and linear.
+    void window_copy(int end, bool save) {
+        int count = std::min(end,runtime::window);
+        for (const auto& l : layer) {
+            if (l->dsa) continue;
+            size_t stride = kv_stride(l->format);
+            int slot = (end-count)%l->rows;
+            auto copy = [&](int from, int to, int n) {
+                if (!n) return;
+                auto ring = l->data.p+from*stride;
+                auto backup = l->data.p+(l->rows+to)*stride;
+                HY4_HIP(hipMemcpy(save ? backup : ring,save ? ring : backup,
+                                  n*stride,hipMemcpyDeviceToDevice));
+            };
+            int first = std::min(count,l->rows-slot);
+            copy(slot,0,first);
+            copy(0,first,count-first);
+        }
+        if (save) saved = end;
+        else {
+            ring_floor = end;
+            high_water = end+max_batch; // no projected keys preceding the cut
+        }
+    }
 
     void validate(const vector<int>& ids) const {
         int row = int(history.size());
@@ -89,7 +124,13 @@ struct Context {
         }
     }
 
-    void bind(Run& r) const {
+    void bind(Run& r) {
+        if (r.pos < angle_base || r.pos+r.k > angle_base+angle_rows) {
+            // Before launching any layer, never inside a captured graph.
+            int base = std::min(r.pos,capacity-angle_rows);
+            angles(dsa.p,angle_rows,1,1.e7f,image,base);
+            angle_base = base;
+        }
         r.image_start = image.start;
         r.image_end = image.end();
     }
@@ -119,16 +160,17 @@ struct Context {
 
     void positions(const Image& grid) {
         angles(swa.p,capacity,1,1.e4f,grid);
-        angles(dsa.p,capacity,1,1.e7f,grid);
+        angle_base = 0;
+        angles(dsa.p,angle_rows,1,1.e7f,grid);
         angles(group.p,groups,4,1.e7f,grid);
     }
 
-    void angles(float* dst, int count, int stride, float theta, const Image& grid) {
+    void angles(float* dst, int count, int stride, float theta, const Image& grid, int base = 0) {
         vector<float> table(count*64);
         for (int j = 0; j < 32; ++j) {
             float inv = 1.f/std::pow(theta,j/32.f);
             for (int i = 0; i < count; ++i) {
-                float angle = grid.position(i*stride,j)*inv;
+                float angle = grid.position(base+i*stride,j)*inv;
                 table[i*64+j] = std::cos(angle);
                 table[i*64+32+j] = std::sin(angle);
             }
@@ -136,8 +178,17 @@ struct Context {
         upload(dst,table.data(),table.size()*sizeof(float));
     }
 
-    Context(const Catalog& c, int n, int chunk, KVFormat f, int lo = 0, int hi = layers)
-        : capacity(n), groups((n+3)/4), format(f), swa(n*64), dsa(n*64), group(groups*64) {
+    Context(const Catalog& c, int n, int chunk, KVFormat f, int lo = 0, int hi = layers,
+            bool prefix = false)
+        : capacity(n), groups((n+3)/4), format(f), swa(n*64),
+          dsa((prefix ? Layout::angle_page : n)*64), group(groups*64),
+          angle_rows(prefix ? Layout::angle_page : n) {
+        Layout layout{n,chunk,f,prefix};
+        window_rows = layout.kv_rows(false);
+        // Avoid per-layer HIP allocation rounding above the 2 MiB boundary.
+        size_t stride = layout.allocated_rows(false)*kv_stride(layer_format(f,false));
+        if (prefix) windows = std::make_unique<Buffer<std::byte>>(Layout::swa_layers*stride);
+        int slot = 0;
         history.reserve(n);
         positions(image);
         for (int i = lo; i < hi; ++i) {
@@ -146,7 +197,8 @@ struct Context {
             auto& shape = c.at(key).shape;
             if (shape.size()!=1 || shape[0]!=(sparse ? 32 : 64))
                 throw std::runtime_error("unexpected attention layer: "+key);
-            layer[i] = std::make_unique<LayerState>(sparse,Layout{n,chunk,f});
+            auto view = windows && !sparse ? windows->p+stride*slot++ : nullptr;
+            layer[i] = std::make_unique<LayerState>(sparse,layout,view);
         }
     }
 };

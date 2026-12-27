@@ -151,8 +151,7 @@ async def complete(http, worker, codec, model, chat, prompt, reuse):
                 if chat.stream:
                     await emit(delta)
             if parser.stopped:
-                # Even a stop inside one accepted block retires the whole
-                # native tip. Never publish or bill its remaining tokens.
+                # Never publish, cache or bill the remainder of this block.
                 finish = "stop"
                 return False
             if chat.thinking_budget and count >= chat.thinking_budget and parser.state == "reasoning_content":
@@ -164,6 +163,9 @@ async def complete(http, worker, codec, model, chat, prompt, reuse):
     await worker.run(prompt, chat.limit, reuse, consume)
     deltas, reason, message = parser.finish(finish)
     reusable = not truncated and not parser.stopped and (reason == "tool_calls" or parser.state in parser.text)
+    if worker.prefix_chunk and reusable and finish == "stop":
+        suffix = await asyncio.to_thread(codec.history_suffix, chat, message)
+        await worker.cache_history(prompt, suffix, http.probe)
     if messages:
         if chat.stream:
             for delta in deltas:
@@ -256,11 +258,17 @@ class Service:
             if session and chat.image is None:
                 domain = (session, chat.effort, path, getattr(self.worker, "epoch", 0))
             reuse = domain is not None and domain == self.domain
-            # A native "done" is not yet a delivered assistant response.
-            # A failed final parse or write must leave the next turn cold.
+            # A confirmed long-text checkpoint contains only input tiles
+            # (plus fully parsed history). Even on disconnect it is safe
+            # to match exact IDs, but never inherit a previous domain's tip.
+            checkpoint = self.worker.checkpoint
             self.domain = None
-            if await complete(http, self.worker, self.codec, self.model, chat, prompt, reuse):
-                self.domain = domain
+            try:
+                if await complete(http, self.worker, self.codec, self.model, chat, prompt, reuse):
+                    self.domain = domain
+            finally:
+                if self.worker.ready and self.worker.checkpoint != checkpoint:
+                    self.domain = domain
         finally:
             self.active = False
 
