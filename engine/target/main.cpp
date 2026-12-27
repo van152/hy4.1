@@ -340,13 +340,12 @@ std::vector<uint8_t> phrase_groups(const string& model) {
 
 // Only regular A0 W4 generation opts into approximate routing. Controls,
 // custom maps, check modes and mixedbit retain their original contract.
-DecodePolicy policy_for(const string& profile, bool oak_text = false, size_t local_slots = SIZE_MAX) {
+DecodePolicy policy_for(const string& profile, bool oak_text = false, bool narrow = false) {
     // Tune both prompt and verification routes for the resident text worker.
     // In particular, too much local bias loses short code identifiers.
     if (oak_text) {
         // Long Q8 trades local panels for KV. Favor the remaining GPU0
         // experts during verification without biasing bulk prefill.
-        bool narrow = local_slots < 1024;
         if (profile == "code") return {.32f,.38f,4,narrow ? .15f : .12f,narrow ? .01f : .035f,true};
         if (profile == "math") return {.30f,.34f,3,.13f,.035f,true,false,9,.02f};
         if (profile == "zh") return {.27f,.30f,5,narrow ? .15f : .12f,narrow ? .01f : .035f,true,true,10,.012f};
@@ -681,7 +680,10 @@ int main(int argc, char** argv) try {
                 opt.online_width = online;
                 opt.span = online && span;
                 if (const char* input = std::getenv("HY4_PRE_NORM")) opt.pre_norm = string(input) == "1";
-                if (stack) opt.policy = policy_for(p.expert_profile,oak_text,p.gpu_slots[0]);
+                // The extra long-context placement bias is tuned for the base
+                // model. Keep the balanced routing margins for adapted logits.
+                if (stack) opt.policy = policy_for(p.expert_profile,oak_text,
+                                                   p.gpu_slots[0] < 1024 && !lora0.active);
                 // Only the long Q8 text worker and an open Hy4.1 thinking turn.
                 // Keep bulk prefill, no-think code and profile morphs independent.
                 if (agent_mode && oak_text && stack && cap == max_context && p.expert_profile == "code" &&

@@ -369,7 +369,7 @@ struct Dispatch::Impl {
 
     void run(const Run& r, int l, const float* logits, const float* x, float* merged, bool sweep,
              const std::function<void()>& shared, bool wide,
-             const std::function<void()>& ahead) {
+             const std::function<void()>& ahead, bool final) {
         auto start = Clock::now();
         int k = r.k;
         size_t bytes = k*dim*sizeof(float);
@@ -382,6 +382,10 @@ struct Dispatch::Impl {
         // Launch shared MLP before host routing; neither shard depends on it.
         shared();
         bool turbo = enabled && k >= 128 && !sweep;
+        // A short final chunk can still enter turbo (128..device_rows-1).
+        // Keep the instruction and generation boundary on all selected routes
+        // without splitting the batch or changing reusable prefix tiles.
+        const int trim_rows = final ? std::max(0,k-16) : k;
         const auto& limits = wide ? bulk : normal;
         const auto& owners = placement.owner[l-1];
         std::exception_ptr failure;
@@ -389,7 +393,7 @@ struct Dispatch::Impl {
         for (int t = 0; t < k; ++t) {
             try {
                 choose(router+t*experts,bias[l],ids.data()+t*routes,gains+t*routes);
-                if (turbo) trim(owners,ids.data()+t*routes,gains+t*routes,limits.cold,limits.tail);
+                if (turbo && t < trim_rows) trim(owners,ids.data()+t*routes,gains+t*routes,limits.cold,limits.tail);
             } catch (...) {
                 #pragma omp critical
                 failure = std::current_exception();
@@ -401,7 +405,7 @@ struct Dispatch::Impl {
             for (int j = 0; j < k*routes; ++j)
                 if (gains[j]) ++counts[ids[j]];
             #pragma omp parallel for
-            for (int t = 0; t < k; ++t)
+            for (int t = 0; t < trim_rows; ++t)
                 trim_rare(owners,counts,ids.data()+t*routes,gains+t*routes,limits.rare);
         }
         if (sweep) {
@@ -488,7 +492,7 @@ int Dispatch::tile_size() const { return p->local.tile; }
 float* Dispatch::scratch() { return p->local.scratch.p; }
 void Dispatch::run(const Run& r, int l, const float* logits, const float* x, float* y, bool sweep,
                    const std::function<void()>& shared, bool wide,
-                   const std::function<void()>& ahead) {
-    p->run(r,l,logits,x,y,sweep,shared,wide,ahead);
+                   const std::function<void()>& ahead, bool final) {
+    p->run(r,l,logits,x,y,sweep,shared,wide,ahead,final);
 }
 } // namespace hy4::prefill
