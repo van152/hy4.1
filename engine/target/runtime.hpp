@@ -187,7 +187,7 @@ class Memory {
 public:
     void prefetch(const Run&, const vector<int>& history, Memory* tail = nullptr);
     void drain() noexcept { if (producer.valid()) producer.wait(); }
-    static constexpr int row_floats = dim+6*width;
+    static constexpr int row_floats = dim+2*width; // prefill, no trace delta
     explicit Memory(Weights, int batch = max_batch, int first = 0, int end = layers,
                     std::shared_ptr<runtime::Engram> = {}, float* workspace = nullptr);
     // One outstanding producer per reader. apply() releases host staging
