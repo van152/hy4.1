@@ -519,4 +519,44 @@ void inject(float* streams, float* delta, const float* key, const float* value,
             BF norm, BF scale, int branch, int k, Stream s, int start, int end) {
     add_memory<<<k,256,0,s>>>(streams,delta,key,value,norm,scale,branch,start,end);
 }
+
+namespace {
+__global__ void lora_project_a(const float* __restrict__ a, const float* __restrict__ x,
+                               float* __restrict__ mid, int cols, int rank, float scale) {
+    int t = blockIdx.x;
+    int r = blockIdx.y;
+    const float* xr = x + size_t(t) * cols;
+    const float* ar = a + size_t(r) * cols;
+    float sum = 0.f;
+    for (int c = threadIdx.x; c < cols; c += blockDim.x)
+        sum += xr[c] * ar[c];
+    __shared__ float buf[256];
+    buf[threadIdx.x] = sum;
+    __syncthreads();
+    for (int step = 128; step > 0; step >>= 1) {
+        if (threadIdx.x < step) buf[threadIdx.x] += buf[threadIdx.x + step];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) mid[size_t(t) * rank + r] = buf[0] * scale;
+}
+
+__global__ void lora_project_b(const float* __restrict__ b, const float* __restrict__ mid,
+                               float* __restrict__ y, int rows, int rank) {
+    int o = blockIdx.x * blockDim.x + threadIdx.x;
+    int t = blockIdx.y;
+    if (o >= rows) return;
+    const float* mr = mid + size_t(t) * rank;
+    const float* br = b + size_t(o) * rank;
+    float sum = 0.f;
+    for (int r = 0; r < rank; ++r)
+        sum += br[r] * mr[r];
+    y[size_t(t) * rows + o] += sum;
+}
+} // namespace
+
+void lora_add(const float* a, const float* b, float* mid, const float* x, float* y,
+              int rows, int cols, int rank, float scale, int k, Stream s) {
+    lora_project_a<<<dim3(k, rank), 256, 0, s>>>(a, x, mid, cols, rank, scale);
+    lora_project_b<<<dim3((rows + 255) / 256, k), 256, 0, s>>>(b, mid, y, rows, rank);
+}
 } // namespace hy4::target

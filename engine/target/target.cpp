@@ -2,6 +2,7 @@
 #include "../prefill/turbo.hpp"
 #include "readback.hpp"
 #include "decode.hpp"
+#include "lora.hpp"
 #include "../core/expert_morph.hpp"
 #include "../kernels/cold_mixedbit.hpp"
 #include <cmath>
@@ -87,6 +88,7 @@ void linear_impl(const Weights& w, const Run& r, const string& path, const float
     } else {
         bf_linear(w.bf(name,rows*cols),x,y,rows,cols,r.k,r.s,bias ? w.bf(path+".bias",rows) : nullptr);
     }
+    LoraBank::instance(w.device).apply(path,x,y,rows,cols,r.k,r.s);
 }
 } // namespace
 

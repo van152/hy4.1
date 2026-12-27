@@ -1,6 +1,7 @@
 #include "runtime.hpp"
 #include "cold.hpp"
 #include "decode.hpp"
+#include "telemetry.hpp"
 #include <cmath>
 #include <cstdlib>
 #include <numeric>
@@ -415,6 +416,7 @@ struct Routing::Impl {
                 r.stats->active[d] += gains[j] != 0;
             }
         }
+        ExpertTelemetry::instance().record(layer, ids, gains, r.k*routes);
         const bool split = topology == Topology::B25;
         auto& device = owner ? second : first;
         const auto& plan = owner ? b : a;

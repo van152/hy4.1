@@ -30,4 +30,6 @@ void rotate(float* data, int channels, int heads, const float* angles, int k, St
 void swiglu(float* gate, const float* up, int elements, Stream s);
 void inject(float* streams, float* delta, const float* key, const float* value,
             BF query_norm, BF scale, int branch, int k, Stream s, int start, int end);
+void lora_add(const float* a, const float* b, float* mid, const float* x, float* y,
+              int rows, int cols, int rank, float scale, int k, Stream s);
 } // namespace hy4::target

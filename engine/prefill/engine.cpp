@@ -3,6 +3,7 @@
 #include "turbo.hpp"
 #endif
 #include "../target/context.hpp"
+#include "../target/lora.hpp"
 #include <future>
 #include <iostream>
 #include <numeric>
@@ -135,7 +136,9 @@ struct Engine::Impl {
                 matrix.weight = w.get<uint8_t>(name,DType::F8_E4M3,rows*cols);
                 matrix.scale = w.bf(t.scale,(rows/128)*(cols/128));
             } else matrix.weight = reinterpret_cast<const uint8_t*>(w.bf(name,rows*cols));
-            return matrix_linear(matrix,x,y,r.k,splits.p,r.s);
+            matrix_linear(matrix,x,y,r.k,splits.p,r.s);
+            target::LoraBank::instance(w.device).apply(path,x,y,rows,cols,r.k,r.s);
+            return;
         }
 #endif
         w.linear(r,path,x,y,rows,cols);

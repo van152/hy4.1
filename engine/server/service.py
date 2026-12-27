@@ -1,9 +1,11 @@
 """Bounded, loopback-only HTTP/1.1 service for a single target sequence."""
 import asyncio
 import json
+import os
 import sys
 import time
 import uuid
+from pathlib import Path
 
 import h11
 
@@ -20,6 +22,21 @@ MAX_CONNECTIONS = 16
 
 def dump(obj):
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+
+
+_TELEMETRY_PATH = os.environ.get("HY4_TELEMETRY_LOG", "").strip()
+
+
+def record_telemetry(entry):
+    if not _TELEMETRY_PATH:
+        return
+    try:
+        p = Path(_TELEMETRY_PATH)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with p.open("ab") as fh:
+            fh.write(dump(entry) + b"\n")
+    except OSError:
+        pass
 
 
 def error(status, message):
@@ -115,13 +132,17 @@ class HTTP:
             await self.send(b": alive\n\n")
 
 
-async def complete(http, worker, codec, model, chat, prompt, reuse):
+async def complete(http, worker, codec, model, chat, prompt, reuse, session=b"default", path=b"/v1/chat/completions"):
     base = {"id": "chatcmpl-"+uuid.uuid4().hex, "created": int(time.time()), "model": model}
     parser = Parser(chat)
     messages = Messages(http, model, len(prompt)) if http.messages else None
     truncated = False
     count = cached = 0
     finish = "length"
+    t_start = time.monotonic()
+    t_first = None
+    cancelled = False
+    tool_calls = 0
 
     async def emit(delta, reason=None):
         if messages:
@@ -137,11 +158,13 @@ async def complete(http, worker, codec, model, chat, prompt, reuse):
         await emit({"role": "assistant"})
 
     async def consume(hit, ids):
-        nonlocal count, cached, finish, truncated
+        nonlocal count, cached, finish, truncated, t_first
         cached = hit
         if messages and chat.stream and not http.started:
             await messages.start(hit)
         await http.probe()
+        if ids and t_first is None:
+            t_first = time.monotonic()
         for token in ids:
             count += 1
             if token == EOS:
@@ -160,32 +183,65 @@ async def complete(http, worker, codec, model, chat, prompt, reuse):
                 return False
         return True
 
-    await worker.run(prompt, chat.limit, reuse, consume)
-    deltas, reason, message = parser.finish(finish)
-    reusable = not truncated and not parser.stopped and (reason == "tool_calls" or parser.state in parser.text)
-    if worker.prefix_chunk and reusable and finish == "stop":
-        suffix = await asyncio.to_thread(codec.history_suffix, chat, message)
-        await worker.cache_history(prompt, suffix, http.probe)
-    if messages:
-        if chat.stream:
-            for delta in deltas:
-                await emit(delta)
-        await messages.finish(message, reason, parser.stop_sequence, cached, count)
+    reason = finish
+    try:
+        await worker.run(prompt, chat.limit, reuse, consume)
+        deltas, reason, message = parser.finish(finish)
+        tool_calls = len(message.get("tool_calls") or []) if isinstance(message, dict) else 0
+        reusable = not truncated and not parser.stopped and (reason == "tool_calls" or parser.state in parser.text)
+        if worker.prefix_chunk and reusable and finish == "stop":
+            suffix = await asyncio.to_thread(codec.history_suffix, chat, message)
+            await worker.cache_history(prompt, suffix, http.probe)
+        if messages:
+            if chat.stream:
+                for delta in deltas:
+                    await emit(delta)
+            await messages.finish(message, reason, parser.stop_sequence, cached, count)
+            return reusable
+        usage = {"prompt_tokens": len(prompt), "completion_tokens": count,
+                 "total_tokens": len(prompt)+count, "prompt_tokens_details": {"cached_tokens": cached}}
+        if not chat.stream:
+            choice = {"index": 0, "message": message, "finish_reason": reason}
+            await http.reply(200, dict(base, object="chat.completion", choices=[choice], usage=usage))
+            return reusable
+        for delta in deltas:
+            await emit(delta)
+        await emit({}, reason)
+        if chat.usage:
+            event = dict(base, object="chat.completion.chunk", choices=[], usage=usage)
+            await http.send(b"data: "+dump(event)+b"\n\n")
+        await http.send(b"data: [DONE]\n\n", end=True)
         return reusable
-    usage = {"prompt_tokens": len(prompt), "completion_tokens": count,
-             "total_tokens": len(prompt)+count, "prompt_tokens_details": {"cached_tokens": cached}}
-    if not chat.stream:
-        choice = {"index": 0, "message": message, "finish_reason": reason}
-        await http.reply(200, dict(base, object="chat.completion", choices=[choice], usage=usage))
-        return reusable
-    for delta in deltas:
-        await emit(delta)
-    await emit({}, reason)
-    if chat.usage:
-        event = dict(base, object="chat.completion.chunk", choices=[], usage=usage)
-        await http.send(b"data: "+dump(event)+b"\n\n")
-    await http.send(b"data: [DONE]\n\n", end=True)
-    return reusable
+    except BaseException:
+        cancelled = True
+        raise
+    finally:
+        t_end = time.monotonic()
+        total_ms = round((t_end - t_start) * 1000.0, 1)
+        ttft_ms = round((t_first - t_start) * 1000.0, 1) if t_first is not None else None
+        dec_s = (t_end - t_first) if t_first is not None else 0.0
+        prefill_s = (t_first - t_start) if t_first is not None else 0.0
+        new_prompt = max(len(prompt) - cached, 0)
+        info = getattr(worker, "info", {}) or {}
+        record_telemetry({
+            "ts": round(time.time(), 3),
+            "endpoint": path.decode("ascii", "replace"),
+            "session": session.decode("ascii", "replace"),
+            "profile": getattr(worker, "profile", None),
+            "lora": info.get("lora"),
+            "effort": chat.effort,
+            "prompt_tokens": len(prompt),
+            "cached_tokens": cached,
+            "cache_hit_pct": round(cached * 100.0 / len(prompt), 2) if prompt else 0.0,
+            "completion_tokens": count,
+            "ttft_ms": ttft_ms,
+            "total_ms": total_ms,
+            "prefill_tok_s": round(new_prompt / prefill_s, 1) if prefill_s > 0.005 else None,
+            "decode_tok_s": round(count / dec_s, 1) if dec_s > 0.005 and count > 0 else None,
+            "finish_reason": "cancelled" if cancelled else reason,
+            "tool_calls": tool_calls,
+            "cancelled": cancelled,
+        })
 
 
 class Service:
@@ -264,7 +320,7 @@ class Service:
             checkpoint = self.worker.checkpoint
             self.domain = None
             try:
-                if await complete(http, self.worker, self.codec, self.model, chat, prompt, reuse):
+                if await complete(http, self.worker, self.codec, self.model, chat, prompt, reuse, session=session, path=path):
                     self.domain = domain
             finally:
                 if self.worker.ready and self.worker.checkpoint != checkpoint:

@@ -2,6 +2,8 @@
 #include "layout.hpp"
 #include "../kernels/cold_mixedbit.hpp"
 #include "spec.hpp"
+#include "lora.hpp"
+#include "telemetry.hpp"
 #include "../server/worker.hpp"
 #include <cmath>
 #include <cstdlib>
@@ -632,6 +634,9 @@ int main(int argc, char** argv) try {
         cout << R"(,"fusion":"post","draft_policy":")"
              << (serial ? "off" : online && bypass ? "auto" : "always") << '"'
              << R"(,"check_serial":)" << check_worker;
+    const auto& lora0 = hy4::target::LoraBank::instance(0);
+    if (lora0.active)
+        cout << R"(,"lora":")" << lora0.source << R"(","lora_pairs":)" << lora0.pair_count;
     cout << R"(,"kv":")" << name(cfg.format)
          << R"(","mla_bytes":)" << layout.mla() << R"(,"kv_credit":)" << budget.kv_credit << "}\n";
     Target target(catalog,model,cap,{},{},cfg);
@@ -690,6 +695,7 @@ int main(int argc, char** argv) try {
                 opt.cascade = screening;
                 opt.leaf_swap = leaf;
                 auto result = generate(target,ids,n,serial ? nullptr : &*draft,opt);
+                hy4::target::ExpertTelemetry::instance().flush();
                 if (stats && !result.cancelled) {
                     size_t calls = 0, skipped = 0, rows = 0, injected = 0, relaxed = 0, wide = 0;
                     double cpu = 0, sync = 0, aio = 0, draft_time = 0, build = 0;
