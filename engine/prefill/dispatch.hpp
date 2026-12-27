@@ -21,6 +21,6 @@ public:
     float* scratch(); // GPU0, tile + phase arena; whole span reusable for Engram
     void run(const Run&, int layer, const float* router, const float* x, float* merged, bool sweep,
              const std::function<void()>& shared, bool wide,
-             const std::function<void()>& ahead);
+             const std::function<void()>& ahead, bool final);
 };
 } // namespace hy4::prefill

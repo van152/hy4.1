@@ -317,7 +317,7 @@ struct Engine::Impl {
     }
 
     void mlp(const Run& r, int i, int row, bool wide_batch, bool sweep,
-             const std::function<void()>& next = {}) {
+             const std::function<void()>& next = {}, bool final = false) {
         auto start = Clock::now();
         auto p = prefix(i);
         auto hc = hyper(r,p+"hc_mlp_layer.hc_pre.hc_",false,row);
@@ -356,7 +356,7 @@ struct Engine::Impl {
             linear(r,p+"gate",hc.mixed,router,experts,width);
             linear(r,p+"routed_expert_down_proj",hc.mixed,down,dim,width);
             split(r,start,ffn);
-            dispatch.run(r,i,router,down,merged,sweep && i==1,shared_mlp,wide_batch,next);
+            dispatch.run(r,i,router,down,merged,sweep && i==1,shared_mlp,wide_batch,next,final);
             start = Clock::now();
             linear(r,p+"routed_expert_up_proj",merged,branch_out,width,dim);
             rms(branch_out,w.bf(p+"combine_output_norm.weight",width),width,width,r.k,r.s,
@@ -432,7 +432,7 @@ struct Engine::Impl {
             }
             if (!overlap || !i) {
                 attention(r,i,0,k >= device_rows,last);
-                mlp(r,i,0,k >= device_rows,sweep);
+                mlp(r,i,0,k >= device_rows,sweep,{},last != nullptr);
                 continue;
             }
             // A(i), B(i), A(i+1), ... in strictly causal order per layer.
