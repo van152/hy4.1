@@ -221,6 +221,14 @@ inline int identifier(const Piece* pieces, int last, const SuffixMatch& s) {
     return snake || s.order >= 2 || s.shared ? n : 0;
 }
 
+// Hy4.1 end-think, tool_call(s) and argument delimiters. These are
+// ordinary, verifiable rows, not EOS, media placeholders or padding.
+// Keep them out of the suffix copier and the relaxed prose policy.
+inline bool protocol(int id) {
+    return id == 120030 || (id >= 120033 && id <= 120036) ||
+           (id >= 120040 && id <= 120043);
+}
+
 // Score the best LC path at *each* depth, not a truncation of the
 // depth-seven winner. Beam prefixes may differ. Prefix survival is a
 // tempered joint probability, not a product of unrelated beam winners.
@@ -230,7 +238,7 @@ HybridPlan span_plan(const SuffixIndex& history, int anchor, const VerifyCost& c
                      const Prior& prior) {
     HybridPlan out;
     out.ids[0] = anchor;
-    if (limit == 1 || !SuffixIndex::text(anchor)) return out;
+    if (limit == 1 || !(SuffixIndex::text(anchor) || protocol(anchor))) return out;
     auto m = history.span(out.ids,1);
     out.order = m.order;
     out.shared = m.shared;
@@ -251,7 +259,8 @@ HybridPlan span_plan(const SuffixIndex& history, int anchor, const VerifyCost& c
     double best = rate(0,1), reward = 1;
     for (int q = 1; q < limit; ++q) {
         const auto& path = d.winner[q-1];
-        if (!SuffixIndex::text(path.ids[q-1]) || !std::isfinite(path.logp)) break;
+        int id = path.ids[q-1];
+        if (!(SuffixIndex::text(id) || (d.beam == 1 && protocol(id))) || !std::isfinite(path.logp)) break;
         // Discount saturated LC peaks after actual misses in the same
         // confidence band, including the label at a clipped boundary.
         double survival = std::exp(1.2*path.logp);

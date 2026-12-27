@@ -35,7 +35,7 @@ struct MLA {
     const uint16_t* kv_b;  // [H,192+256,512], untransposed BF16
     KVView cache;
     const float *query, *gate, *sink; // [H,256] (last 64 rotated), [H,256], [H]
-    const int* ids;        // DSA: [2048], -1 pads; SWA: null
+    const int* ids;        // DSA: [batch,2048], -1 pads; SWA: null
     int heads, length; // SWA ring: absolute valid count incl current token
     float *absorbed, *parts, *context, *output; // [H,576], [H,S,514], [H,512], [H,256]
     int window = 512; // contiguous DSA prefix can use 2048 before pruning
@@ -43,7 +43,7 @@ struct MLA {
     const int* position = nullptr;
 };
 // One query. S = ceil(min(length,window)/64) for SWA, 32 for DSA.
-// For a contiguous linear prefix, batch queries end at p.length (inclusive
+// For both selected and dense attention, batch queries end at p.length (inclusive
 // count). Scratch and query/gate/output have an extra leading batch axis.
 // All rows use the final row's S; earlier rows mask any surplus tiles.
 void mla(MLA p, hipStream_t stream, int batch = 1);

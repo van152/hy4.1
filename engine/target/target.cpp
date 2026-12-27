@@ -1,4 +1,5 @@
 #include "../prefill/engine.hpp"
+#include "../prefill/turbo.hpp"
 #include "readback.hpp"
 #include "decode.hpp"
 #include "../core/expert_morph.hpp"
@@ -65,7 +66,8 @@ struct Workspace {
     Floats streams{batch*4*width}, mix{batch*width}, branch{batch*width};
     Floats post{batch*4}, partial{batch*9*32};
     Floats qa{batch*1024}, q{batch*wide}, gate{batch*wide}, attention{batch*wide};
-    Floats absorbed{batch*64*576}, splits{batch*64*32*514}, context{batch*64*512};
+    // Either FP32 split accumulators or half K + transposed V for a full DSA tile.
+    Floats absorbed{batch*64*576}, splits{batch*2048*(576+512)/2}, context{batch*64*512};
     Floats index_q{batch*2048}, factors{batch*16};
     Floats g{batch*dense_width}, up{batch*dense_width}, shared{batch*width};
     Floats packet{batch*(experts+dim)}, merged{batch*dim}, logits{batch*vocab};
@@ -101,7 +103,6 @@ struct Stage {
     int first, end;
     Queue queue;
     Context cache;
-    Floats scores;
     Buffer<int> ids;
     int* selection(int i, int b) const { return ids.p+((i-first)*batch+b)*2048; }
     Workspace a;
@@ -111,7 +112,7 @@ struct Stage {
     struct Tile { Segment input, output; };
     struct Full : Tile { Segment shared, finish; };
     Tile swa[layers][batch];
-    Full full[layers];
+    Full full[layers][batch];
     // RouterTap can update its frame and owner map between launches.
     const bool static_router = !std::getenv("HY4_PROMOTE_VII") &&
                                !std::getenv("HY4_COLD_RANK") && !std::getenv("HY4_SKETCH");
@@ -120,7 +121,7 @@ struct Stage {
     Stage(Weights weights, int n, Config cfg, int lo, int hi, Routing& routes,
           const std::shared_ptr<runtime::Engram>& io)
         : w(weights), first(lo), end(hi), queue(w.device),
-          cache(w.c,n,cfg.chunk,cfg.format,lo,hi,cfg.prefix), scores(cache.groups),
+          cache(w.c,n,cfg.chunk,cfg.format,lo,hi,cfg.prefix),
           ids(n > 2048 ? (hi-lo)*batch*2048 : 1),
           memory(w,batch,lo,hi,io), routing(routes) {
         hipDeviceProp_t prop{};
@@ -209,26 +210,38 @@ struct Stage {
         int h = sparse ? 32 : 64, size = h*256;
         auto p = prefix(i)+"self_attn.";
         if (sparse) r.timed(Profile::dsa_index,[&] { index(r,i,p+"compressed_indexer."); });
+        const auto scope = DecodeScope::current;
+        const bool tiled = matrix && scope && scope->policy.agent && r.pos >= 2048 &&
+                           !r.profile && !r.trace && !cache.image.height;
         auto kv_b = w.bf(p+"kv_b_proj.weight",448*h*512);
         auto sink = w.fp(p+"learnable_sink_param",h);
-        // One pair of K/V projection reads per block. At an eviction
-        // boundary each DSA row still gets its own selected history.
-        int group = sparse && r.pos+r.k > 2048 ? 1 : r.k;
-        for (int b = 0; b < r.k; b += group) {
+        // Only split a verifier at the dense/sparse boundary. Each selected
+        // row retains its own causal 2048 IDs, including rows later rewound.
+        for (int b = 0; b < r.k;) {
+            bool prune = sparse && r.pos+b >= 2048;
+            int group = sparse && !prune ? std::min(r.k-b,2048-r.pos-b) : r.k-b;
             int length = r.pos+b+group;
-            bool prune = sparse && length > 2048;
             if (prune) r.timed(Profile::dsa_index,[&] {
-                select_keys(a.index_q.p+b*2048,a.factors.p+b*16,
-                            state.pooled.p,length,
-                            scores.p,selection(i,b),r.s);
+                // Scores are dead before the first MLA partial is written.
+                static_assert((max_context+3)/4 <= 64*32*514);
+                select_tile(a.index_q.p+b*2048,a.factors.p+b*16,state.pooled.p,
+                            r.pos+b+1,group,a.splits.p,selection(i,b),r.s);
             });
             r.timed(sparse ? Profile::dsa_mla : Profile::swa_mla,[&] {
                 MLA job{kv_b,state.view(),a.q.p+b*size,a.gate.p+b*size,sink,
                         prune ? selection(i,b) : nullptr,h,length,
                         a.absorbed.p,a.splits.p,a.context.p,a.attention.p+b*size,
                         sparse ? 2048 : 512};
-                mla(job,r.s,group);
+                if (tiled) {
+                    // Matrix attention takes the FIRST length, not the last.
+                    // The head's scratch is idle and fits all probability rows.
+                    static_assert(vocab >= 32*2048 && vocab >= 64*576);
+                    job.length = r.pos+b+1;
+                    job.context = a.logits.p;
+                    prefill::matrix_attention(job,group,r.s);
+                } else mla(job,r.s,group);
             });
+            b += group;
         }
     }
 
@@ -320,9 +333,10 @@ struct Stage {
         if (history) memory.add(r,i,*history,a.streams.p);
         bool decode = history && !r.profile && !r.trace;
         // Keep the FP32 and matrix captures disjoint across profile changes.
-        // A one-off partial verifier must not pay graph instantiation costs.
         bool accelerated = matrix_profile();
-        auto fused = decode && graphs && accelerated && r.k == batch ? &full[i] : nullptr;
+        bool repeated = DecodeScope::current && DecodeScope::current->policy.agent;
+        auto fused = decode && graphs && accelerated && (r.k == batch || repeated)
+                   ? &full[i][r.k-1] : nullptr;
         bool dynamic = decode && (fused || !cache.layer[i]->dsa);
         Tile* tile = fused;
         if (dynamic && graphs && !accelerated)
