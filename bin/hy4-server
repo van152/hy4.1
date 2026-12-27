@@ -26,9 +26,10 @@ HY4_SERVER_STATS=1 logs per-turn decode counters to stderr (no token IDs).
 Profile changes via POST /v1/expert-profile require explicit opt-in.
 Loopback Chat and Messages on oak-direct. One sequence, no authentication.
 Prebuilt smoke: HY4_SAFE_CORES=12 (CPU 0-11), shared GPU lock, 120s including load.
-A0 W4 text Q8_0 slot caps: 4K 1400,4150; 32K 1280,4150; headless 200K 736,4370.
-200K defaults to 512-row turbo prefill. HY4_PP_TURBO=0 restores reference
-prefill (128 rows, 800,4355 slots). HY4_CHUNK=256 selects 784,4355 slots.
+A0 W4 text Q8_0 slot caps: 4K 1400,4150; 32K 1280,4150; 200K 756,4300.
+200K defaults to 2048-row turbo prefill with 256-row resident tiles.
+HY4_PP_PIPE=0 disables lookahead. HY4_PP_TRACE=1 logs chunk timings;
+HY4_PP_PROFILE=1 serializes stages for detailed timing instead of peak speed.
 HY4_BASE_SLOTS overrides automatic sizing; live VRAM/RAM checks still apply.
 HY4_SAFE_CORES=9 or 10 selects the legacy 30s launcher.
 MODEL defaults to /mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4; PYTHON to .venv/bin/python or python3.

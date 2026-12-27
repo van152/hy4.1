@@ -4,6 +4,10 @@
 
 namespace hy4::prefill {
 constexpr int panel = 4, device_rows = 1024;
+// Keep the DDR reuse window independent of the lifetime of GPU partials.
+constexpr int tile_rows = 256, max_tiles = 2*device_rows/tile_rows;
+constexpr int packed_routes = tile_rows*routes;
+constexpr int phase_floats = 16*2048*(576+512)/2;
 enum class Policy { cpu, stream, split };
 
 struct Packet {
@@ -14,7 +18,8 @@ struct Packet {
 struct Schedule {
     struct Station {
         std::vector<Job> jobs;
-        int hits = 0, first_jobs = 0;
+        int hits = 0;
+        std::array<int,max_tiles> ends{};
         void add(int slot, const std::vector<int>& rows) {
             for (int i = 0; i < int(rows.size()); i += max_batch) {
                 Job j{slot,std::min(max_batch,int(rows.size())-i),{}};
@@ -44,44 +49,46 @@ struct Schedule {
              const float* gains = nullptr, bool pair_local = false)
         : mask(k) {
         int active = 0;
-        std::array<std::vector<int>,experts> groups, tail;
+        std::array<std::vector<int>,experts> groups;
+        // Only the resident kernels use tile-relative token indices. Flush
+        // their lists at each boundary, retaining all CPU groups until the end.
+        bool tiled = pair_local && policy == Policy::cpu;
+        auto flush = [&](int tile) {
+            for (int e = 0; e < experts; ++e) {
+                auto& rows = groups[e];
+                if (owner[e] == -1 || rows.empty()) continue;
+                if (!cold_only) {
+                    auto& station = owner[e] == 0 ? local : peer;
+                    station.add(e,rows);
+                    if (pair_local && owner[e] == 0 && local.jobs.size()%2)
+                        local.jobs.push_back(Job{e,0,{}});
+                }
+                rows.clear();
+            }
+            local.ends[tile] = int(local.jobs.size());
+            peer.ends[tile] = int(peer.jobs.size());
+        };
+        if (k > 2*device_rows || (k > device_rows && policy != Policy::cpu))
+            throw std::invalid_argument("large chunks require CPU cold");
         for (int r = 0; r < k*routes; ++r) {
+            if (tiled && r && r%packed_routes == 0) flush(r/packed_routes-1);
             if (gains && !gains[r]) continue;
             ++active;
             int e = ids[r];
             if (e < 0 || e >= experts) throw std::invalid_argument("route ID");
-            // Bound both GPU workspaces. Keep CPU routes global so all
-            // 2048 rows can still reuse one cold stripe.
-            bool second = r >= device_rows*routes && owner[e] != -1;
-            auto& g = second ? tail[e] : groups[e];
-            if (second) {
-                g.push_back(r-device_rows*routes);
-                continue;
-            }
-            if (!g.empty() && g.back()/routes == r/routes) throw std::invalid_argument("duplicate route");
-            g.push_back(r);
+            auto& g = groups[e];
+            int index = tiled && owner[e] != -1 ? r%packed_routes : r;
+            if (!g.empty() && g.back()/routes == index/routes) throw std::invalid_argument("duplicate route");
+            g.push_back(index);
         }
-        auto resident = [&](int e, const std::vector<int>& rows) {
-            (owner[e] == 0 ? local : peer).add(e,rows);
-            // Keep the decode Job ABI; the WMMA path consumes pairs.
-            if (pair_local && owner[e] == 0 && local.jobs.size()%2)
-                local.jobs.push_back(Job{e,0,{}});
-        };
+        flush(tiled ? (k-1)/tile_rows : 0);
         std::vector<int> order;
         double cpu_us = 0;
         for (int e = 0; e < experts; ++e) if (!groups[e].empty()) {
             if (owner[e] == -1) {
                 order.push_back(e);
                 cpu_us += 70 + 13*groups[e].size();
-            } else if (!cold_only) resident(e,groups[e]);
-        }
-        local.first_jobs = int(local.jobs.size());
-        peer.first_jobs = int(peer.jobs.size());
-        if (k > device_rows) {
-            if (policy != Policy::cpu) throw std::invalid_argument("large chunks require CPU cold");
-            if (!cold_only)
-                for (int e = 0; e < experts; ++e)
-                    if (!tail[e].empty()) resident(e,tail[e]);
+            }
         }
         hot_tiles = int(peer.jobs.size());
         cold = int(order.size());

@@ -77,14 +77,18 @@ struct Engine::Impl {
     Stats& stats;
     Queue owner{0};
     Context& cache;
+    Dispatch dispatch;
+    int tile_rows_max;
     Floats staged, keys, scores;
     Buffer<std::byte> window_stage;
     Buffer<int> selected{Q*2048}, replay_ids{2048};
     Floats streams, mix, branch, post, partial, qa, index_q, factors;
-    Floats absorbed{Q*64*576}, splits{16*2048*(576+512)/2}, context{Q*64*512}, single{size_t(std::max(wide,(capacity+3)/4))};
-    Floats shared, router, down, merged, logits{max_batch*vocab};
+    // Engram owns the whole arena before attention. In attention the tile
+    // precedes the split-K buffers. During FFN those become MoE mid/part,
+    // FP8 activation packing and the shared/routed projections respectively.
+    Floats absorbed{Q*64*576}, splits, context{Q*64*576}, single{size_t(std::max(wide,(capacity+3)/4))};
+    Floats logits{max_batch*vocab};
     vector<float> shadow[layers];
-    Dispatch dispatch;
     Memory memory;
     vector<int>& history;
     bool failed = false;
@@ -92,30 +96,35 @@ struct Engine::Impl {
     Impl(Weights weights, Context& session, int k, int lo, int hi, Policy mode, bool check, Stats& counters)
         : w(weights), capacity(session.capacity), batch(k), first(lo), end(hi), audit(check),
           turbo(use_turbo(weights,session,lo,hi,check)), stats(counters),
-          cache(session), staged(k*576), keys((k+3)*128),
+          cache(session), dispatch(w,k,lo,hi,mode,stats,turbo),
+          tile_rows_max(std::min(k,dispatch.tile_size())),
+          staged(tile_rows_max*576), keys((tile_rows_max+3)*128),
           scores(Q*session.groups),
           window_stage(k > max_batch ? (window+k)*kv_stride(layer_format(session.format,false)) : 1),
           streams(k*4*width), mix(k*width), branch(k*width), post(k*4),
-          partial(k*9*32), qa(k*1024), index_q(k*2048), factors(k*16), shared(k*width),
-          router(k*experts), down(k*dim), merged(k*dim), dispatch(w,k,lo,hi,mode,stats,turbo),
+          partial(k*9*32), qa(tile_rows_max*1024), index_q(tile_rows_max*2048), factors(tile_rows_max*16),
+          splits(0,dispatch.scratch()+tile_rows_max*2*routes*dim),
           memory(w,k,lo,hi,{},dispatch.scratch()), history(session.history) {
-        // Only apply() uses device scratch, in order before attention on r.s.
-        static_assert(2*Memory::row_floats <= 2*routes*dim);
+        // Standalone FFN uses packed FP8 inputs; lookahead instead needs
+        // a 16-query, 512-key K/V tile alongside half as many FFN rows.
+        constexpr int ffn_half = device_rows*(width+experts+2*dim);
+        static_assert(8*MiB+2*ffn_half*sizeof(float) <= phase_floats*sizeof(float));
+        static_assert(16*512*(576+512)/2+ffn_half <= phase_floats);
         if (k > device_rows && (!turbo || mode == Policy::stream))
             throw std::invalid_argument("large chunks require turbo W4/Q8 with CPU cold");
     }
 
-    HC hyper(const Run& r, const string& base, bool final = false) {
+    HC hyper(const Run& r, const string& base, bool final = false, int row = 0) {
         int rows = final ? 4 : 8;
         HC hc{w.fp(base+"fn",rows*4*width),w.fp(base+"base",rows),w.fp(base+"scale",rows/4),
-              streams.p,partial.p,final ? nullptr : post.p,mix.p};
+              streams.p+row*4*width,partial.p,final ? nullptr : post.p+row*4,mix.p+row*width};
         hc_pre(hc,r.k,r.s);
         return hc;
     }
 
     void linear(const Run& r, const string& path, const float* x, float* y, int rows, int cols) {
 #ifdef HY4_TURBO_HIP
-        if (turbo && r.k >= 128 && !(r.k%32) &&
+        if (turbo && (r.k >= 128 || (r.pos >= device_rows && r.k >= 32)) && !(r.k%32) &&
             rows >= 1024 && !(rows%128) && !(cols%128) && cols <= wide) {
             auto name = path+".weight";
             const auto& t = w.c.at(name);
@@ -243,7 +252,7 @@ struct Engine::Impl {
                     h,pos+1,
                     absorbed.p,splits.p,context.p,attention+b*size,keep};
 #ifdef HY4_TURBO_HIP
-            if (turbo && r.k >= 128)
+            if (turbo && (r.k >= 128 || (r.pos >= device_rows && r.k >= 32)))
                 matrix_attention(job,count,r.s);
             else
 #endif
@@ -284,27 +293,39 @@ struct Engine::Impl {
         split(r,tick,projections);
     }
 
-    void layer(const Run& r, int i, bool sweep, LastRow* last) {
+    void attention(const Run& r, int i, int row, bool wide_batch, LastRow* last) {
         auto p = prefix(i);
-        auto hc = hyper(r,p+"hc_attn_layer.hc_pre.hc_");
-        rms(mix.p,w.bf(p+"input_layernorm.weight",width),width,width,r.k,r.s);
+        auto hc = hyper(r,p+"hc_attn_layer.hc_pre.hc_",false,row);
+        rms(hc.mixed,w.bf(p+"input_layernorm.weight",width),width,width,r.k,r.s);
         if (audit) sync(r.s);
         auto start = Clock::now();
-        for (int off = 0; off < r.k; off += device_rows) {
+        for (int off = 0; off < r.k; off += tile_rows_max) {
             Run tile = r;
-            tile.k = std::min(device_rows,r.k-off);
+            tile.k = std::min(tile_rows_max,r.k-off);
             tile.pos += off;
-            int budget = sparse ? sparse : (r.k >= device_rows ? 512 : 2048);
-            attend(tile,i,off+tile.k == r.k ? last : nullptr,off,budget);
+            int budget = sparse ? sparse : (wide_batch ? 512 : 2048);
+            attend(tile,i,off+tile.k == r.k ? last : nullptr,row+off,budget);
         }
         if (audit) {
             sync(r.s);
             stats.attention_us += elapsed(start);
         }
-        start = Clock::now();
-        hc_post(hc,branch.p,streams.p,r.k,r.s);
-        hc = hyper(r,p+"hc_mlp_layer.hc_pre.hc_");
-        rms(mix.p,w.bf(p+"post_attention_layernorm.weight",width),width,width,r.k,r.s);
+        hc_post(hc,branch.p+row*width,streams.p+row*4*width,r.k,r.s);
+    }
+
+    void mlp(const Run& r, int i, int row, bool wide_batch, bool sweep,
+             const std::function<void()>& next = {}) {
+        auto start = Clock::now();
+        auto p = prefix(i);
+        auto hc = hyper(r,p+"hc_mlp_layer.hc_pre.hc_",false,row);
+        auto branch_out = branch.p+row*width;
+        // Pack from the high end. A 1024-row half needs 26 MiB, leaving
+        // 42 MiB for the next attention (17 MiB for 16 x 512 K/V pairs).
+        auto shared = splits.p+phase_floats-r.k*(width+experts+2*dim);
+        auto router = shared+r.k*width;
+        auto down = router+r.k*experts;
+        auto merged = down+r.k*dim;
+        rms(hc.mixed,w.bf(p+"post_attention_layernorm.weight",width),width,width,r.k,r.s);
         p += "mlp.";
         int size = i ? dim : dense;
         auto base = i ? p+"shared_experts." : p;
@@ -312,33 +333,33 @@ struct Engine::Impl {
             // branch is dead until the routed up-projection. The dense first
             // layer has no dispatch and can borrow the larger attention space.
             static_assert(2*dim <= width);
-            for (int off = 0; off < r.k; off += device_rows) {
+            for (int off = 0; off < r.k; off += tile_rows_max) {
                 Run tile = r;
-                tile.k = std::min(device_rows,r.k-off);
+                tile.k = std::min(tile_rows_max,r.k-off);
                 tile.pos += off;
-                float* g = i ? branch.p : dispatch.scratch();
+                float* g = i ? branch_out : dispatch.scratch();
                 float* up = g+tile.k*size;
-                auto input = mix.p+off*width;
+                auto input = hc.mixed+off*width;
                 linear(tile,base+"gate_proj",input,g,size,width);
                 linear(tile,base+"up_proj",input,up,size,width);
                 swiglu(g,up,tile.k*size,r.s);
-                linear(tile,base+"down_proj",g,(i ? shared.p : branch.p)+off*width,width,size);
+                linear(tile,base+"down_proj",g,(i ? shared : branch_out)+off*width,width,size);
             }
         };
         if (!i) {
             shared_mlp();
-            rms(branch.p,w.bf(p+"post_fc2_norm.weight",width),width,width,r.k,r.s);
+            rms(branch_out,w.bf(p+"post_fc2_norm.weight",width),width,width,r.k,r.s);
         } else {
-            linear(r,p+"gate",mix.p,router.p,experts,width);
-            linear(r,p+"routed_expert_down_proj",mix.p,down.p,dim,width);
+            linear(r,p+"gate",hc.mixed,router,experts,width);
+            linear(r,p+"routed_expert_down_proj",hc.mixed,down,dim,width);
             split(r,start,ffn);
-            dispatch.run(r,i,router.p,down.p,merged.p,sweep && i==1,shared_mlp);
+            dispatch.run(r,i,router,down,merged,sweep && i==1,shared_mlp,wide_batch,next);
             start = Clock::now();
-            linear(r,p+"routed_expert_up_proj",merged.p,branch.p,width,dim);
-            rms(branch.p,w.bf(p+"combine_output_norm.weight",width),width,width,r.k,r.s,
-                1.e-5f,shared.p);
+            linear(r,p+"routed_expert_up_proj",merged,branch_out,width,dim);
+            rms(branch_out,w.bf(p+"combine_output_norm.weight",width),width,width,r.k,r.s,
+                1.e-5f,shared);
         }
-        hc_post(hc,branch.p,streams.p,r.k,r.s);
+        hc_post(hc,branch_out,streams.p+row*4*width,r.k,r.s);
         split(r,start,ffn);
     }
 
@@ -387,6 +408,16 @@ struct Engine::Impl {
                 cache.embed_rows(table,t,streams.p+b*4*width,n,r.s,r.pos+b,branch.p);
             }
         }
+        const char* pipe = std::getenv("HY4_PP_PIPE");
+        // Keep the reference MLA path (short tiles or large sparse budgets)
+        // out of the overlapping arena. Profiling fences serialize the stages.
+        const bool overlap = (!pipe || !std::strcmp(pipe,"1")) && turbo && !profile && !last &&
+                             (!sparse || sparse == 512) && k >= 2*device_rows-tile_rows/2;
+        Run a = r, b = r;
+        a.k = std::min(k,device_rows);
+        b.pos += a.k;
+        b.k -= a.k;
+        bool primed = false;
         for (int i = first; i < end; ++i) {
             if (site != w.c.tables().end() && i == site->first) {
                 auto start = Clock::now();
@@ -396,7 +427,18 @@ struct Engine::Impl {
                 ++site;
                 ahead();
             }
-            layer(r,i,sweep,last);
+            if (!overlap || !i) {
+                attention(r,i,0,k >= device_rows,last);
+                mlp(r,i,0,k >= device_rows,sweep);
+                continue;
+            }
+            // A(i), B(i), A(i+1), ... in strictly causal order per layer.
+            // Engram needs both halves and reuses the arena, so drain there.
+            if (!primed) attention(a,i,0,true,nullptr);
+            mlp(a,i,0,true,false,[&] { attention(b,i,a.k,true,nullptr); });
+            primed = i+1 < end && (site == w.c.tables().end() || site->first != i+1);
+            if (primed) mlp(b,i,a.k,true,false,[&] { attention(a,i+1,0,true,nullptr); });
+            else mlp(b,i,a.k,true,false);
         }
         if (output) r.copy(output,streams.p,bytes,hipMemcpyDeviceToHost,r.s);
         vector<float> result(rows*vocab);
@@ -420,7 +462,12 @@ struct Engine::Impl {
             projections = swa = dsa = indexer = ffn = 0;
         }
         if (profile || std::getenv("HY4_PP_TRACE")) {
-            std::cerr << "ready=" << (stats.ready_us-before.ready_us)/k
+            std::cerr << "pp @" << r.pos << " k=" << k << " pipe=" << overlap
+                      << " sched=" << (stats.schedule_us-before.schedule_us)/k
+                      << " cpu=" << (stats.cpu_us-before.cpu_us)/k
+                      << " wait7=" << (stats.peer_us-before.peer_us)/k
+                      << " merge=" << (stats.merge_us-before.merge_us)/k
+                      << " ready=" << (stats.ready_us-before.ready_us)/k
                       << " moe=" << (stats.moe_us-before.moe_us)/k
                       << " total=" << elapsed(t0)/k << "us; panels="
                       << stats.cold-before.cold << " streamed=" << stats.streamed-before.streamed

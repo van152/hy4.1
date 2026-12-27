@@ -384,12 +384,12 @@ __global__ void activate(float* gate, const float* up) {
 __global__ void add_memory(float* streams, float* delta, const float* key, const float* value,
                            BF query_norm, BF scale, int branch, int start, int end) {
     if (int(blockIdx.x) >= start && int(blockIdx.x) < end) {
-        for (int i = threadIdx.x; i < width; i += 256)
+        if (delta) for (int i = threadIdx.x; i < width; i += 256)
             delta[(blockIdx.x*4+branch)*width+i] = 0;
         return;
     }
     auto x = streams+(blockIdx.x*4+branch)*width;
-    auto out = delta+(blockIdx.x*4+branch)*width;
+    auto out = delta ? delta+(blockIdx.x*4+branch)*width : nullptr;
     int base = blockIdx.x*width;
     float ss = 0;
     for (int i = threadIdx.x; i < width; i += 256) ss = fmaf(x[i],x[i],ss);
@@ -401,8 +401,9 @@ __global__ void add_memory(float* streams, float* delta, const float* key, const
     float g = sigmoid(z == 0.f ? 0.f : copysignf(sqrtf(fmaxf(fabsf(z),1.e-6f)),z));
     for (int i = threadIdx.x; i < width; i += 256) {
         float v = value[base+i];
-        out[i] = g*v+bf(scale[i])*v;
-        x[i] += out[i];
+        float increment = g*v+bf(scale[i])*v;
+        if (out) out[i] = increment;
+        x[i] += increment;
     }
 }
 } // namespace

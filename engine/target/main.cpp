@@ -564,6 +564,8 @@ int main(int argc, char** argv) try {
         (!turbo || string(turbo) == "1"))
         cfg.chunk = cfg.policy == prefill::Policy::stream || !cold::prefill_policy().up_rows
             ? 512 : 2*prefill::device_rows;
+    const bool tiled = oak_text && reclaim(budget) && cfg.policy != prefill::Policy::stream &&
+                       (!turbo || string(turbo) == "1");
     Layout layout{cap,cfg.chunk,cfg.format};
     if (auto_slots) {
         if (oak_text && cap == 4096) budget.base_slots = {1400,4150};
@@ -574,15 +576,21 @@ int main(int argc, char** argv) try {
             Layout base{32768,cfg.chunk,cfg.format};
             size_t extra = layout.cache()-base.cache();
             size_t panels = (extra+expert_bytes-1)/expert_bytes;
-            // Keep L55's decode placement for wide turbo batches; only
-            // the prefill scratch changes. Live memory limits still apply.
-            if (cfg.chunk == 256) panels += 16;
-            if (cfg.chunk >= 512) panels += 64;
-            budget.base_slots = {1280-std::min<size_t>(1280,panels),
-                                 cfg.chunk >= 512 ? 4370u : 4355u};
+            if (tiled && cap > 128*1024) {
+                // Size the desktop slot ceiling for the largest supported
+                // prefill even with HY4_CHUNK set. Smaller tiles must not
+                // reinvest their slack or change decode expert ownership.
+                panels += (2*prefill::device_rows*76*KiB+expert_bytes-1)/expert_bytes;
+                budget.base_slots = {1280-std::min<size_t>(1280,panels),4300u};
+            } else {
+                if (cfg.chunk == 256) panels += 16;
+                if (cfg.chunk >= 512) panels += 64;
+                budget.base_slots = {1280-std::min<size_t>(1280,panels),
+                                     cfg.chunk >= 512 ? 4370u : 4355u};
+            }
         }
     }
-    layout.reserve(budget,worker,text_worker);
+    layout.reserve(budget,worker,text_worker,tiled);
     Model model(catalog,budget);
     auto& p = model.placement();
     cout << R"({"load_s":)" << elapsed(start)/1e6 << R"(,"ranked":)" << !budget.expert_rank.empty();

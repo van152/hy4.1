@@ -36,7 +36,8 @@ template<bool Value>
 __global__ void project(MLA p, int rows) {
     int h = blockIdx.y, l = threadIdx.x%16, part = threadIdx.x/16%2;
     int col = blockIdx.x*64+threadIdx.x/32*16+l;
-    int src = min(l,rows-1)*p.heads+h;
+    int base = blockIdx.z*16;
+    int src = min(base+l,rows-1)*p.heads+h;
     auto w = p.kv_b+h*448*512;
     F acc{};
     #pragma unroll 4
@@ -55,7 +56,7 @@ __global__ void project(MLA p, int rows) {
     }
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        int t = part*8+j;
+        int t = base+part*8+j;
         if (t >= rows) break;
         int head = t*p.heads+h;
         if constexpr (Value) {
@@ -464,20 +465,23 @@ void matrix_index(const float* q, const float* factors, const float* pooled, int
 }
 
 void matrix_attention(MLA p, int queries, hipStream_t s) {
-    for (int start = 0; start < queries; start += 16) {
-        int n = std::min(16,queries-start);
+    // SWA shares a single 576-key packed window across all 32 queries.
+    // Sparse attention still bounds per-query K/V scratch at 16 slices.
+    const int tile = p.heads == 64 && !p.ids && p.window == 512 ? 32 : 16;
+    for (int start = 0; start < queries; start += tile) {
+        int n = std::min(tile,queries-start);
         int valid = p.ids ? p.window : std::min(p.window,p.length)+n-1;
         int keys = (valid+63)/64*64;
         int slices = p.ids ? n : 1;
         auto value = reinterpret_cast<H*>(p.parts)+slices*keys*72;
-        project<false><<<dim3(8,p.heads),128,0,s>>>(p,n);
+        project<false><<<dim3(8,p.heads,(n+15)/16),128,0,s>>>(p,n);
         dim3 grid(keys/16,slices);
         if (p.cache.format == KVFormat::q8_0_v1) gather<true><<<grid,256,0,s>>>(p,keys,value,valid);
         else gather<false><<<grid,256,0,s>>>(p,keys,value,valid);
         scores<<<dim3(keys/64,p.heads/16,n),128,0,s>>>(p,keys);
         softmax<<<n*p.heads,256,0,s>>>(p,keys);
         weighted<<<dim3(2,p.heads/16,n),128,0,s>>>(p,keys,value);
-        project<true><<<dim3(4,p.heads),128,0,s>>>(p,n);
+        project<true><<<dim3(4,p.heads,(n+15)/16),128,0,s>>>(p,n);
         p.length += n;
         p.query += n*p.heads*256;
         p.gate += n*p.heads*256;

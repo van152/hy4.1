@@ -82,7 +82,9 @@ Memory::Memory(Weights weights, int batch, int first, int end, std::shared_ptr<r
       capacity(batch), features(batch*dim,workspace),
       key(batch*width,workspace ? features.p+batch*dim : nullptr),
       value(batch*width,workspace ? key.p+batch*width : nullptr),
-      delta(batch*4*width,workspace ? value.p+batch*width : nullptr),
+      // Only the traced decode path exports a separate delta. Bulk
+      // prefill injects directly into the four persistent streams.
+      delta(workspace ? 1 : batch*4*width,workspace),
       stage(batch == max_batch
           ? site_bytes+sizeof(FirstSite) : batch*dim*sizeof(float)) {
     if (batch == max_batch) new(stage.data()+site_bytes) FirstSite;
@@ -312,7 +314,8 @@ size_t Memory::prepare(const Run& r, int layer, const vector<int>& history) {
 }
 
 void Memory::apply(const Run& r, int layer, float* streams, bool release) {
-    if (r.k < 1 || r.k > capacity || !sites.count(layer)) throw std::invalid_argument("Engram site");
+    if (r.k < 1 || r.k > capacity || !sites.count(layer) || (r.trace && delta.device < 0))
+        throw std::invalid_argument("Engram site");
     auto z = staging(capacity == max_batch && pipeline(r),layer);
     r.copy(features.p,z,r.k*dim*sizeof(float),hipMemcpyHostToDevice,r.s);
     if (release) r.wait(r.s); // Let the next chunk producer reuse stage.
@@ -324,7 +327,7 @@ void Memory::apply(const Run& r, int layer, float* streams, bool release) {
             auto j = to_string(i);
             w.linear(r,p+"key_projs."+j,features.p,key.p,width,dim,true);
             rms(key.p,w.bf(p+"norm_key."+j+".weight",width),width,width,r.k,r.s,FLT_EPSILON);
-            inject(streams,delta.p,key.p,value.p,w.bf(p+"norm_query."+j+".weight",width),
+            inject(streams,r.trace ? delta.p : nullptr,key.p,value.p,w.bf(p+"norm_query."+j+".weight",width),
                    w.bf(p+"unified_per_hc_scales."+j,width),i,r.k,r.s,
                    r.image_start-r.pos,r.image_end-r.pos);
         }

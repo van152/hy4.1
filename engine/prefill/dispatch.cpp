@@ -50,41 +50,82 @@ struct Gpu {
     Buffer<Job> jobs;
     Pinned packed;
     Floats x, gains, scratch;
-    Gpu(int d, int k) : queue(d), jobs(k*routes), packed(k*routes*sizeof(Job)),
-        x(k*dim), gains(k*routes), scratch(2*std::min(k,device_rows)*routes*dim) {}
+    int tile;
+    // Diagnostic spans overlap across devices and the CPU; not additive.
+    bool profile = std::getenv("HY4_PP_PROFILE");
+    hipEvent_t marks[4]{};
+    double upload_us = 0, compute_us = 0, download_us = 0;
+    void mark(int i) {
+        if (profile) HY4_HIP(hipEventRecord(marks[i],queue.s));
+    }
+    void collect(int k, bool last) {
+        if (!profile) return;
+        HY4_HIP(hipSetDevice(queue.device));
+        auto span = [&](int i) {
+            float ms;
+            HY4_HIP(hipEventElapsedTime(&ms,marks[i],marks[i+1]));
+            return 1000.*ms;
+        };
+        upload_us += span(0);
+        compute_us += span(1);
+        if (queue.device) download_us += span(2);
+        if (last) {
+            std::cerr << "gpu" << queue.device << "[stage,moe,read]="
+                      << upload_us/k << "," << compute_us/k << "," << download_us/k << " ";
+            upload_us = compute_us = download_us = 0;
+        }
+    }
+    Gpu(int d, int k, int rows)
+        : queue(d), jobs(k*routes), packed(k*routes*sizeof(Job)),
+          x(k*dim), gains(k*routes),
+          scratch(d ? std::max(2*std::min(k,rows)*routes*dim,
+                               k >= tile_rows ? int(128*2*routes*dim+2*panel*sizeof(Expert)/sizeof(float)) : 0)
+                    : std::max(k*Memory::row_floats,2*std::min(k,rows)*routes*dim+phase_floats)),
+          tile(rows) {
+        if (profile) for (auto& event : marks) HY4_HIP(hipEventCreate(&event));
+    }
+    ~Gpu() {
+        if (profile) {
+            (void)hipSetDevice(queue.device);
+            for (auto event : marks) if (event) (void)hipEventDestroy(event);
+        }
+    }
 
     MoE begin(int l, int k, const Schedule::Station& station, const float* input,
               const float* scale, float* result) {
         HY4_HIP(hipSetDevice(queue.device));
         auto s = queue.s;
+        mark(0);
         if (!station.jobs.empty()) {
             size_t bytes = station.jobs.size()*sizeof(Job);
             std::memcpy(packed.data(),station.jobs.data(),bytes);
             HY4_HIP(hipMemcpyAsync(jobs.p,packed.data(),bytes,hipMemcpyHostToDevice,s));
         }
         HY4_HIP(hipMemcpyAsync(gains.p,scale,k*routes*sizeof(float),hipMemcpyHostToDevice,s));
-        auto part = scratch.p+std::min(k,device_rows)*routes*dim;
-        HY4_HIP(hipMemsetAsync(part,0,std::min(k,device_rows)*routes*dim*sizeof(float),s));
+        auto part = scratch.p+std::min(k,tile)*routes*dim;
+        HY4_HIP(hipMemsetAsync(part,0,std::min(k,tile)*routes*dim*sizeof(float),s));
         return {nullptr,jobs.p,input,gains.p,scratch.p,part,result,nullptr,views.p+l*experts};
     }
 
 #ifdef HY4_TURBO_HIP
     void resident(MoE m, int k, const Schedule::Station& station) {
         auto s = queue.s;
-        for (int off = 0; off < k; off += device_rows) {
-            int n = std::min(device_rows,k-off);
-            int count = off ? int(station.jobs.size())-station.first_jobs : station.first_jobs;
-            if (off) {
-                HY4_HIP(hipMemsetAsync(m.part,0,n*routes*dim*sizeof(float),s));
-                m.jobs += station.first_jobs;
-                m.x += off*dim;
-                m.out += off*dim;
-                m.gains += off*routes;
-            }
+        mark(1);
+        int done = 0;
+        for (int off = 0; off < k; off += tile) {
+            int n = std::min(tile,k-off);
+            int count = station.ends[off/tile]-done;
+            if (off) HY4_HIP(hipMemsetAsync(m.part,0,n*routes*dim*sizeof(float),s));
             if (queue.device) peer_tiles(m,x.p+off*dim,n,count,s);
             else owner_tiles(m,count/2,s);
             gpu_reduce(m,n,s);
+            done += count;
+            m.jobs += count;
+            m.x += n*dim;
+            m.out += n*dim;
+            m.gains += n*routes;
         }
+        mark(2);
     }
 #endif
 };
@@ -171,7 +212,15 @@ struct Dispatch::Impl {
     Limits bulk{std::getenv("HY4_PP_GATE") ? normal.gate : cold::GatePolicy{41,7},
                 budget("HY4_PP_COLD",.54f),budget("HY4_PP_TAIL",.60f),budget("HY4_PP_RARE",.16f)};
     bool trace = std::getenv("HY4_PP_TRACE") || std::getenv("HY4_PP_PROFILE");
-    double cpu_us = 0, peer_us = 0, schedule_us = 0, rest_us = 0;
+    static int resident_tile(bool turbo, Policy mode) {
+#ifdef HY4_TURBO_HIP
+        if (turbo && mode != Policy::stream) return tile_rows;
+#else
+        (void)turbo;
+        (void)mode;
+#endif
+        return device_rows;
+    }
     Policy policy;
     Stats& stats;
     const Placement& placement;
@@ -182,23 +231,25 @@ struct Dispatch::Impl {
     vector<int> ids;
     Pinned host_data;
     float *router, *input, *gains, *peer;
-    Gpu local, vii;
+    Gpu local;
+    Fence partials_ready;
+    Gpu vii;
     Queue dma{1};
     // Wide turbo batches run all misses on CPU. Only a short (<128)
     // reference tail can stream panels, so borrow the unused end of VII's arena.
     Expert* slot_view(int k, int i) {
-        if (k <= device_rows) return nullptr;
-        static_assert(2*panel*sizeof(Expert) <= (device_rows-128)*2*routes*dim*sizeof(float));
+        if (k < tile_rows || vii.tile != tile_rows) return nullptr;
         return reinterpret_cast<Expert*>(vii.scratch.p+128*2*routes*dim)+i*panel;
     }
     Slot slots[2];
 
     Impl(Weights w, int k, int first, int end, Policy mode, Stats& counters, bool turbo)
         : enabled(turbo), policy(mode), stats(counters), placement(w.m.placement()), table(layers*experts),
-          part((turbo && bulk.gate.up_rows ? std::min(k,device_rows) : k)*routes*dim),
+          part((turbo && bulk.gate.up_rows ? std::min(k,tile_rows) : k)*routes*dim),
           out(k*dim), ids(k*routes),
           host_data(k*(experts+2*dim+routes)*sizeof(float)),
-          local(0,k), vii(1,k), slots{Slot(slot_view(k,0)),Slot(slot_view(k,1))} {
+          local(0,k,resident_tile(turbo,mode)),
+          vii(1,k,local.tile), slots{Slot(slot_view(k,0)),Slot(slot_view(k,1))} {
         if (placement.cold_format == ColdFormat::mixedbit) {
             if (policy == Policy::stream) throw std::invalid_argument("cannot stream HYCB as W4");
             policy = Policy::cpu;
@@ -239,6 +290,7 @@ struct Dispatch::Impl {
         if (async) {
             vii.resident(m,k,a.peer);
             HY4_HIP(hipMemcpyAsync(peer,vii.x.p,bytes,hipMemcpyDeviceToHost,s));
+            vii.mark(3);
             return;
         }
 #endif
@@ -263,11 +315,11 @@ struct Dispatch::Impl {
         // The grouped gate pass consumes FP32 mid into Q8 before Down writes
         // any part. The reference path needs both arrays simultaneously.
         bool grouped = gate.up_rows != 0;
-        if (grouped && a.cpu.hits > device_rows*routes) {
+        if (grouped && a.cpu.hits > packed_routes) {
             // An unusually cold layer can exceed the packed arena. Split
             // the CPU pass only; the owner and peer jobs are already queued.
-            for (int t = 0; t < k; t += device_rows) {
-                int n = std::min(k-t,device_rows);
+            for (int t = 0; t < k; t += tile_rows) {
+                int n = std::min(k-t,tile_rows);
                 Schedule block(n,ids.data()+t*routes,placement.owner[l-1],Policy::cpu,
                                true,gains+t*routes);
                 residual(block,l,n,gate,t);
@@ -316,7 +368,8 @@ struct Dispatch::Impl {
     }
 
     void run(const Run& r, int l, const float* logits, const float* x, float* merged, bool sweep,
-             const std::function<void()>& shared) {
+             const std::function<void()>& shared, bool wide,
+             const std::function<void()>& ahead) {
         auto start = Clock::now();
         int k = r.k;
         size_t bytes = k*dim*sizeof(float);
@@ -329,7 +382,7 @@ struct Dispatch::Impl {
         // Launch shared MLP before host routing; neither shard depends on it.
         shared();
         bool turbo = enabled && k >= 128 && !sweep;
-        const auto& limits = k >= device_rows ? bulk : normal;
+        const auto& limits = wide ? bulk : normal;
         const auto& owners = placement.owner[l-1];
         std::exception_ptr failure;
         #pragma omp parallel for if(turbo)
@@ -352,6 +405,8 @@ struct Dispatch::Impl {
                 trim_rare(owners,counts,ids.data()+t*routes,gains+t*routes,limits.rare);
         }
         if (sweep) {
+            if (local.tile == tile_rows)
+                throw std::invalid_argument("crossover requires HY4_PP_TURBO=0");
             if (placement.cold_format == ColdFormat::mixedbit)
                 throw std::invalid_argument("stream crossover requires W4");
             if (k != 1024) throw std::invalid_argument("sweep needs 1024 rows");
@@ -365,7 +420,7 @@ struct Dispatch::Impl {
         Schedule a(k,ids.data(),owners,turbo && policy == Policy::split ? Policy::cpu : policy,
                    false,turbo ? gains : nullptr,paired);
         if (a.local.jobs.size() > size_t(k*routes)) throw std::logic_error("owner job capacity");
-        if (trace) schedule_us += elapsed(start);
+        if (trace) stats.schedule_us += elapsed(start);
         stats.cold += a.cold;
         stats.streamed += a.streamed;
         stats.hits[0] += a.local.hits;
@@ -388,6 +443,15 @@ struct Dispatch::Impl {
             bind_feeder();
             stream(a,l,k);
         });
+        if (ahead) {
+            // The next attention tile may recycle local mid/part, but not
+            // this half's shared result or its reduced expert output.
+            HY4_HIP(hipSetDevice(0));
+            partials_ready.record(local.queue.s);
+            partials_ready.join(r.s);
+            ahead();
+            HY4_HIP(hipSetDevice(1));
+        }
         auto begin = Clock::now();
         residual(a,l,k,turbo ? limits.gate : cold::GatePolicy{});
         auto cold_us = elapsed(begin);
@@ -397,8 +461,8 @@ struct Dispatch::Impl {
             HY4_HIP(hipSetDevice(0));
         }
         if (trace) {
-            cpu_us += cold_us;
-            peer_us += elapsed(begin)-cold_us;
+            stats.cpu_us += cold_us;
+            stats.peer_us += elapsed(begin)-cold_us;
         }
         begin = Clock::now();
         #pragma omp parallel for if(turbo)
@@ -408,14 +472,10 @@ struct Dispatch::Impl {
         add_shard(local.x.p,merged,k,r.s);
         sync(r.s);
         stats.moe_us += elapsed(start);
-        if (trace) {
-            rest_us += elapsed(begin);
-            if (l == layers-1) {
-                std::cerr << "pp @" << r.pos << " k=" << k << " sched=" << schedule_us/k
-                          << " cpu=" << cpu_us/k << " wait7=" << peer_us/k << " merge=" << rest_us/k
-                          << " us/tok ";
-                cpu_us = peer_us = schedule_us = rest_us = 0;
-            }
+        if (trace) stats.merge_us += elapsed(begin);
+        if (paired && !a.streamed && local.profile) {
+            vii.collect(k,l == layers-1);
+            local.collect(k,l == layers-1);
         }
     }
 };
@@ -424,9 +484,11 @@ Dispatch::Dispatch(Weights w, int k, int first, int end, Policy m, Stats& stats,
     : p(std::make_unique<Impl>(w,k,first,end,m,stats,turbo)) {}
 Dispatch::~Dispatch() = default;
 void Dispatch::rebind(const Model& model) { p->bind(model,1,layers); }
+int Dispatch::tile_size() const { return p->local.tile; }
 float* Dispatch::scratch() { return p->local.scratch.p; }
 void Dispatch::run(const Run& r, int l, const float* logits, const float* x, float* y, bool sweep,
-                   const std::function<void()>& shared) {
-    p->run(r,l,logits,x,y,sweep,shared);
+                   const std::function<void()>& shared, bool wide,
+                   const std::function<void()>& ahead) {
+    p->run(r,l,logits,x,y,sweep,shared,wide,ahead);
 }
 } // namespace hy4::prefill

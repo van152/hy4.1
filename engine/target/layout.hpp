@@ -82,7 +82,7 @@ struct Layout {
 
     // The text-only worker rejects the image protocol. Charge Python,
     // tokenizer and bounded HTTP buffers without the ViT and image pipe.
-    void reserve(Budget& b, bool server = false, bool text_only = false) const {
+    void reserve(Budget& b, bool server = false, bool text_only = false, bool tiled = false) const {
         if (capacity < 1 || capacity > max_context || chunk < 0 || chunk > 2*prefill::device_rows)
             throw std::invalid_argument("invalid session geometry");
         b.host_limit = std::min(b.host_limit,host_ceiling);
@@ -96,8 +96,10 @@ struct Layout {
         const size_t staging = chunk > runtime::block ?
             (runtime::window+chunk)*kv_stride(layer_format(format,false)) : 0;
         // Attention, local MoE and Engram reuse the same per-tile arena.
-        const auto tile = std::min(chunk,prefill::device_rows);
-        const size_t bulk = chunk ? 112*MiB+tile*192*KiB+chunk*132*KiB+staging : 0;
+        const auto tile = std::min(chunk,tiled ? prefill::tile_rows : prefill::device_rows);
+        // The tile and split arena is shared with the 30 KiB/row Engram site.
+        const size_t arena = std::max(tile*192*KiB+prefill::phase_floats*sizeof(float),chunk*30*KiB);
+        const size_t bulk = chunk ? 40*MiB+arena+chunk*84*KiB+staging : 0;
         // Keep the same safety and workspace above both formats. The credit
         // is a partition of GPU0's real free space, never added to free VRAM.
         // The CLI has neither the HTTP/ViT process nor the FP32 image pipe.
@@ -110,12 +112,15 @@ struct Layout {
         b.gpu_reserve[1] = std::max(b.gpu_reserve[1],384*MiB+tile*192*KiB+chunk*32*KiB);
         // Wide turbo batches reuse the FP32 gate buffer after packing Q8.
         const char* gate = std::getenv("HY4_PP_GATE");
-        bool grouped = chunk > prefill::device_rows && (!gate || (*gate && std::string_view(gate) != "0"));
+        bool grouped = tiled && chunk >= prefill::tile_rows && (!gate || (*gate && std::string_view(gate) != "0"));
         // At most one tile of packed routes (96 KiB FP32 + 36 KiB Q8
         // per 16 routes); token data, routing and Engram span the chunk.
-        const size_t host = grouped ? tile*132*KiB+chunk*48*KiB : chunk*256*KiB;
+        // Two 4-panel pinned slots, short tail and metadata fit in 64 MiB.
+        // Per row: latent input/return, router, CPU result, Engram and Q8 input.
+        const size_t host = grouped ? 64*MiB+tile*132*KiB+chunk*36*KiB
+                                    : 128*MiB+chunk*256*KiB;
         b.host_reserve = std::max(b.host_reserve,(server || text ? 2 : 4)*GiB+
-                                  (chunk ? 128*MiB+host : 0));
+                                  (chunk ? host : 0));
         b.kv_credit = 0;
         if (format == KVFormat::q8_0_v1) {
             // Available only to the marginal allocator; fixed maps cannot grow.
