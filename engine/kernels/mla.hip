@@ -10,13 +10,13 @@ __device__ inline float2 pair(const uint16_t* p, int i) {
     return make_float2(bf(w & 65535), __uint_as_float(w & 0xffff0000u));
 }
 
-enum class Access { indirect, contiguous_bf16, contiguous_q8 };
+enum class Access { indirect, contiguous_bf16, contiguous_q8, ring_bf16, selected_q8 };
 
 template<Access A>
 __device__ inline float2 cached(MLA p, int id, int i) {
-    if constexpr (A == Access::contiguous_bf16)
+    if constexpr (A == Access::contiguous_bf16 || A == Access::ring_bf16)
         return pair(static_cast<const uint16_t*>(p.cache.data)+id*576,i);
-    if constexpr (A == Access::contiguous_q8) {
+    if constexpr (A == Access::contiguous_q8 || A == Access::selected_q8) {
         auto& row = static_cast<const Q8Row*>(p.cache.data)[id];
         if (i >= 256) return pair(row.rope,i-256);
         auto& b = row.block[i/16];
@@ -130,7 +130,8 @@ __global__ void splits(MLA p) {
     if constexpr (!Sparse) {
         if (p.position) length = *p.position+1;
     }
-    constexpr bool dense = A != Access::indirect;
+    constexpr bool dense = A == Access::contiguous_bf16 || A == Access::contiguous_q8;
+    constexpr bool full = A == Access::ring_bf16;
     int valid = min(tile,max(0,length-rank*tile));
     if constexpr (!dense) {
         if (t < tile) {
@@ -184,9 +185,9 @@ __global__ void splits(MLA p) {
     __syncthreads();
     float a = 0, b = 0;
     int count = dense ? valid : Single ? min(tile,min(length,p.window)) : tile;
-    #pragma clang loop unroll_count(dense ? 4 : 1)
+    #pragma clang loop unroll_count(A == Access::indirect ? 1 : 4)
     for (int i = 0; i < count; ++i) {
-        if (dense || Single || slot[i] >= 0) {
+        if (dense || full || Single || slot[i] >= 0) {
             auto v = cached<A>(p,dense ? rank*tile+i : slot[i],t);
             a = fmaf(prob[i],v.x,a);
             b = fmaf(prob[i],v.y,b);
@@ -259,6 +260,12 @@ void attend(MLA p, int n, int queries, hipStream_t stream) {
     } else if (dense && p.cache.format == KVFormat::q8_0_v1) {
         if (n == 1) splits<false,true,Access::contiguous_q8><<<grid,256,0,stream>>>(p);
         else splits<false,false,Access::contiguous_q8><<<grid,256,0,stream>>>(p);
+    } else if (p.ids && p.cache.format == KVFormat::q8_0_v1 && queries <= max_batch) {
+        splits<true,false,Access::selected_q8><<<grid,256,0,stream>>>(p);
+    } else if (!p.ids && !p.position && p.cache.format == KVFormat::bf16 && queries <= max_batch &&
+               p.window == 512 && p.length-queries+1 >= p.window) {
+        // Every row fills all eight tiles, including across a ring wrap.
+        splits<false,false,Access::ring_bf16><<<grid,256,0,stream>>>(p);
     } else if (n == 1) splits<false,true><<<grid,256,0,stream>>>(p);
     else if (p.ids) splits<true><<<grid,256,0,stream>>>(p);
     else splits<false><<<grid,256,0,stream>>>(p);
@@ -297,8 +304,9 @@ void mla_tile(MLA p, int queries, hipStream_t stream) {
 }
 
 void mla(MLA p, hipStream_t stream, int batch) {
-    if (batch > 1 && (p.ids || p.position || p.length < batch || p.cache.capacity < std::min(p.window+batch-1,p.length)))
-        throw std::invalid_argument("batched MLA requires a complete unpruned window");
+    if (batch > 1 && (p.position || p.length < batch ||
+                      (!p.ids && p.cache.capacity < std::min(p.window+batch-1,p.length))))
+        throw std::invalid_argument("incomplete batched MLA window");
     if (p.window <= 0 || p.window > 2048) throw std::invalid_argument("MLA window");
     int count = p.ids ? 2048 : std::min(p.length,p.window);
     if (p.length <= 0 || p.cache.capacity < (p.ids ? p.length : count))

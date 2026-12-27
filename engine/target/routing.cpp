@@ -407,7 +407,14 @@ struct Routing::Impl {
             r.trace(p+"route_weights",gains,r.k*routes*sizeof(float));
         }
 
-        if (r.stats) r.stats->cold_jobs += c.jobs.size();
+        if (r.stats) {
+            r.stats->cold_jobs += c.jobs.size();
+            for (int j = 0; j < r.k*routes; ++j) {
+                int d = m.slot[0][ids[j]] >= 0 ? 0 : m.slot[1][ids[j]] >= 0 ? 1 : cpu;
+                ++r.stats->selected[d];
+                r.stats->active[d] += gains[j] != 0;
+            }
+        }
         const bool split = topology == Topology::B25;
         auto& device = owner ? second : first;
         const auto& plan = owner ? b : a;

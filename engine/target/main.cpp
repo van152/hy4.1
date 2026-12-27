@@ -655,11 +655,21 @@ int main(int argc, char** argv) try {
                 reference = [&](const vector<int>& ids, int n) { return generate(target,ids,n).tokens; };
             const auto log = std::getenv("HY4_SERVER_STATS");
             const bool stats = log && string(log) == "1";
+            const auto agent = std::getenv("HY4_AGENT");
+            if (agent && string(agent) != "0" && string(agent) != "1")
+                throw std::invalid_argument("HY4_AGENT: 0 | 1");
+            const bool agent_mode = agent && string(agent) == "1";
             hy4::server::serve(target,cap,[&](const vector<int>& ids, int n, Options opt) {
                 opt.online_width = online;
                 opt.span = online && span;
                 if (const char* input = std::getenv("HY4_PRE_NORM")) opt.pre_norm = string(input) == "1";
                 if (stack) opt.policy = policy_for(p.expert_profile,oak_text,p.gpu_slots[0]);
+                // Only the long Q8 text worker and an open Hy4.1 thinking turn.
+                // Keep bulk prefill, no-think code and profile morphs independent.
+                if (agent_mode && oak_text && stack && cap == max_context && p.expert_profile == "code" &&
+                    ids.size() >= 2048 && ids.back() == 120029) {
+                    opt.policy = {.38f,.42f,2.5f,.14f,.035f,true,false,9,.02f,true};
+                }
                 opt.margin = margin;
                 opt.words = words.data();
                 opt.groups = groups.empty() ? nullptr : groups.data();
@@ -670,8 +680,23 @@ int main(int argc, char** argv) try {
                 if (stats && !result.cancelled) {
                     size_t calls = 0, skipped = 0, rows = 0, injected = 0, relaxed = 0, wide = 0;
                     double cpu = 0, sync = 0, aio = 0, draft_time = 0, build = 0;
-                    size_t launches = 0, rescued = 0;
+                    size_t launches = 0, rescued = 0, cold_jobs = 0, accepted = 0;
+                    size_t selected[3]{}, active[3]{}, draft_rows = 0, draft_hits = 0;
+                    double verify = 0;
                     for (const auto& r : result.rounds) {
+                        verify += r.verify_us;
+                        accepted += r.committed-1;
+                        // Exclude suffix splices, sibling probes and near-tie rescues
+                        // from pure DFly acceptance. All rows still count in verify_rows.
+                        if (r.drafted && !r.injected && !r.leaf_hit && !r.relaxed) {
+                            draft_rows += r.predictions.size()-1;
+                            draft_hits += r.committed-1;
+                        }
+                        cold_jobs += r.stats.cold_jobs;
+                        for (int d = 0; d < 3; ++d) {
+                            selected[d] += r.stats.selected[d];
+                            active[d] += r.stats.active[d];
+                        }
                         cpu += r.stats.cpu_us;
                         sync += r.stats.wait_us;
                         aio += r.stats.aio_wait_us;
@@ -691,6 +716,12 @@ int main(int argc, char** argv) try {
                     std::cerr << R"(hy4 turn: {"decoded":)" << result.tokens.size()-1
                               << R"(,"serial_checked":)" << (check_worker ? result.tokens.size() : 0)
                               << R"(,"rounds":)" << result.rounds.size() << R"(,"verify_rows":)" << rows
+                              << R"(,"agent":)" << opt.policy.agent << R"(,"accepted":)" << accepted
+                              << R"(,"draft_rows":)" << draft_rows << R"(,"draft_hits":)" << draft_hits
+                              << R"(,"verify_us":)" << verify
+                              << R"(,"cold_jobs":)" << cold_jobs
+                              << R"(,"selected_routes":[)" << selected[0] << ',' << selected[1] << ',' << selected[2] << ']'
+                              << R"(,"active_routes":[)" << active[0] << ',' << active[1] << ',' << active[2] << ']'
                               << R"(,"draft_calls":)" << calls << R"(,"bypasses":)" << skipped
                               << R"(,"injected":)" << injected << R"(,"relaxed":)" << relaxed
                               << R"(,"k8":)" << wide << R"(,"prefill_us":)" << result.prefill_us
