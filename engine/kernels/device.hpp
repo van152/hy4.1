@@ -3,6 +3,10 @@
 #include "gpu.hpp"
 
 namespace hy4 {
+__device__ inline void kv_fault(KVFault* fault, int code) {
+    if (!atomicCAS(&fault->code,0,code)) *fault->report = code;
+}
+
 __device__ inline float bf(uint16_t v) { return __uint_as_float(unsigned(v)<<16); }
 __device__ inline float sigmoid(float v) { return 1.f / (1.f + expf(-v)); }
 

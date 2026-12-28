@@ -95,14 +95,27 @@ __global__ void index_scores(const float* q, const float* factors, const float* 
 // per-query lower bound too: the window slides when the ring is full.
 __device__ inline int first_key(MLA p) { return max(0,p.length-p.window); }
 
+__device__ inline bool valid_recall(MLA p, int q, int id) {
+    return unsigned(id) < unsigned(min(p.length+q,p.cache.capacity));
+}
+
 // Pack a causal slice once for all heads. K is [d/8,slot,8], V is
 // [slot/8,d,8]. The permanent ring/DSA cache is never expanded in place.
 template<bool Q8>
 __global__ void gather(MLA p, int keys, H* v, int valid) {
     __shared__ _Float16 sm[16][520];
     int t = threadIdx.x, q = blockIdx.y, key = blockIdx.x*16+t/16;
-    int id = p.ids ? p.ids[q*2048+key] : (first_key(p)+key)%p.cache.capacity;
-    if (key >= valid) id = -1;
+    int id = -1;
+    if (key < valid) {
+        if (!p.ids) id = (first_key(p)+key)%p.cache.capacity;
+        else {
+            id = p.ids[q*2048+key];
+            if (id != -1 && !valid_recall(p,q,id)) {
+                if (t%16 == 0) kv_fault(p.fault,-(p.length+q));
+                id = -1;
+            }
+        }
+    }
     auto k = reinterpret_cast<H*>(p.parts)+q*keys*72;
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -150,7 +163,7 @@ __global__ void scores(MLA p, int keys) {
     for (int i = 0; i < 72; i += 2)
         s = mm(a[(i+part)*p.heads],b[(i+part)*keys],s);
     int pos = first_key(p)+key;
-    bool valid = p.ids ? p.ids[q*2048+key] >= 0
+    bool valid = p.ids ? valid_recall(p,q,p.ids[q*2048+key])
                        : pos < p.length+q && pos >= p.length+q-p.window;
     #pragma unroll
     for (int i = 0; i < 8; ++i)
@@ -465,6 +478,10 @@ void matrix_index(const float* q, const float* factors, const float* pooled, int
 }
 
 void matrix_attention(MLA p, int queries, hipStream_t s) {
+    if (queries < 1 || queries > 32 || p.length < 1 || p.length > max_context-queries+1 ||
+        (p.ids && (!p.fault || p.length+queries-1 > p.cache.capacity ||
+                   (p.window != 512 && p.window != 1024 && p.window != 2048))))
+        throw std::invalid_argument("matrix attention geometry");
     // SWA shares a single 576-key packed window across all 32 queries.
     // Sparse attention still bounds per-query K/V scratch at 16 slices.
     const int tile = p.heads == 64 && !p.ids && p.window == 512 ? 32 : 16;

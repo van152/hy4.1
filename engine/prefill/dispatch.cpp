@@ -423,7 +423,8 @@ struct Dispatch::Impl {
 #endif
         Schedule a(k,ids.data(),owners,turbo && policy == Policy::split ? Policy::cpu : policy,
                    false,turbo ? gains : nullptr,paired);
-        if (a.local.jobs.size() > size_t(k*routes)) throw std::logic_error("owner job capacity");
+        if (a.local.jobs.size() > size_t(k*routes) || a.peer.jobs.size() > size_t(k*routes))
+            throw std::logic_error("prefill job capacity");
         if (trace) stats.schedule_us += elapsed(start);
         stats.cold += a.cold;
         stats.streamed += a.streamed;

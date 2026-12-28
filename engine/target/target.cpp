@@ -196,7 +196,7 @@ struct Stage {
                                   cache.swa.p,a.position.p,r.k,r.s);
             else if (!dynamic) {
                 rotate(kv,576,1,rot,r.k,r.s);
-                state.publish(r,kv);
+                state.publish(r,kv,cache.fault.p);
             }
             wide_linear(r,p+"linear_gate",a.mix.p,a.gate.p,size,width);
         });
@@ -233,7 +233,7 @@ struct Stage {
                 MLA job{kv_b,state.view(),a.q.p+b*size,a.gate.p+b*size,sink,
                         prune ? selection(i,b) : nullptr,h,length,
                         a.absorbed.p,a.splits.p,a.context.p,a.attention.p+b*size,
-                        sparse ? 2048 : 512};
+                        sparse ? 2048 : 512,nullptr,cache.fault.p};
                 if (tiled) {
                     // Matrix attention takes the FIRST length, not the last.
                     // The head's scratch is idle and fits all probability rows.
@@ -283,7 +283,7 @@ struct Stage {
             auto rot = cache.dsa_angles(r.pos);
             rotate(a.q.p,256,32,rot,r.k,r.s);
             rotate(a.kv_row.p,576,1,rot,r.k,r.s);
-            state.publish(r,a.kv_row.p);
+            state.publish(r,a.kv_row.p,cache.fault.p);
         }
         attend(r,i);
         return attn;
@@ -426,6 +426,11 @@ struct Target::Impl {
             w,front.cache,chunk,0,layers,cfg.policy,false,counters);
         HY4_HIP(hipSetDevice(tail().w.device));
         readback = std::make_unique<HeadReadback>(cfg.greedy);
+    }
+
+    void check_kv() const {
+        front.cache.check_kv();
+        if (back) back->cache.check_kv();
     }
 
     void drain() noexcept {
@@ -577,6 +582,7 @@ vector<float> Target::prefill(const vector<int>& ids, bool final) {
             impl_->history.insert(impl_->history.end(),ids.begin()+i,ids.begin()+i+k);
             bool tip = final && i+k == int(ids.size());
             auto out = impl_->forward(r,tile,tip);
+            impl_->check_kv();
             if (tip) {
                 logits.assign(out.end()-vocab,out.end());
                 impl_->last = k;
@@ -710,6 +716,7 @@ vector<float> Target::append_impl(const vector<int>& ids, Profile* prof, Trace t
     impl_->last = 0;
     try {
         auto result = impl_->forward(r,batch_ids,true,predictions);
+        impl_->check_kv();
         cache.high_water = std::max(cache.high_water,length());
         impl_->last = r.k;
         return result;
@@ -745,6 +752,7 @@ int Target::screen(const int* ids, int rows) {
         unsigned mask;
         r.copy(&mask,a.rejected.p,sizeof(mask),hipMemcpyDeviceToHost,r.s);
         r.wait(r.s);
+        t.cache.check_kv();
         if (stats.cold_jobs || stats.copies != 1 || stats.bytes != sizeof(mask))
             throw std::logic_error("unexpected host traffic during VRAM screen");
         // Logical rollback: only guard rows and unsealed/new groups were

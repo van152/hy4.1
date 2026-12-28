@@ -27,9 +27,9 @@ struct LayerState {
             return reinterpret_cast<float*>(data.p)+r.pos*576;
         return scratch;
     }
-    void publish(const Run& r, const float* src) {
+    void publish(const Run& r, const float* src, KVFault* fault) {
         if (format != KVFormat::fp32 || r.pos+r.k > rows)
-            store_kv(data.p,format,rows,r.pos,src,r.k,r.s);
+            store_kv(data.p,format,rows,r.pos,src,r.k,r.s,fault);
     }
 
     // Only the unsealed prefix of the current group is needed to pool the
@@ -77,11 +77,23 @@ struct Context {
     std::unique_ptr<Buffer<std::byte>> windows;
     std::unique_ptr<LayerState> layer[layers];
     Floats swa, dsa, group;
+    Pinned report{sizeof(int)};
+    Buffer<KVFault> fault{1};
     vector<int> history;
     int high_water = 0;
     int angle_rows, angle_base = 0, window_rows;
     int saved = 0, ring_floor = 0;
     Image image;
+
+    // Called after the writer stream has retired, before publishing history.
+    // A failed session stays poisoned, even if its logical tip is rewound.
+    void check_kv() const {
+        int code;
+        std::memcpy(&code,report.data(),sizeof(code));
+        if (code)
+            throw std::runtime_error(string(code > 0 ? "invalid Q8 KV" : "invalid DSA recall") +
+                                     " at position " + to_string(std::abs(code)-1));
+    }
 
     bool prefix_cache() const { return angle_rows < capacity; }
     int oldest_window() const {
@@ -92,6 +104,9 @@ struct Context {
     // A checkpoint is always a group boundary, so no projected-key carry
     // is needed. Pooled groups and MLA before it are immutable and linear.
     void window_copy(int end, bool save) {
+        if (!prefix_cache() || end < 0 || end > int(history.size()) ||
+            end%4 || (!save && end != saved))
+            throw std::logic_error("invalid SWA checkpoint");
         int count = std::min(end,runtime::window);
         for (const auto& l : layer) {
             if (l->dsa) continue;
@@ -125,6 +140,8 @@ struct Context {
     }
 
     void bind(Run& r) {
+        if (r.pos < 0 || r.k < 1 || r.k > angle_rows || r.pos > capacity-r.k)
+            throw std::out_of_range("context tile");
         if (r.pos < angle_base || r.pos+r.k > angle_base+angle_rows) {
             // Before launching any layer, never inside a captured graph.
             int base = std::min(r.pos,capacity-angle_rows);
@@ -183,6 +200,11 @@ struct Context {
         : capacity(n), groups((n+3)/4), format(f), swa(n*64),
           dsa((prefix ? Layout::angle_page : n)*64), group(groups*64),
           angle_rows(prefix ? Layout::angle_page : n) {
+        void* alias;
+        HY4_HIP(hipHostGetDevicePointer(&alias,report.data(),0));
+        KVFault status{0,static_cast<int*>(alias)};
+        std::memcpy(report.data(),&status.code,sizeof(status.code));
+        upload(fault.p,&status,sizeof(status));
         Layout layout{n,chunk,f,prefix};
         window_rows = layout.kv_rows(false);
         // Avoid per-layer HIP allocation rounding above the 2 MiB boundary.

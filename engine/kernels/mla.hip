@@ -31,16 +31,23 @@ __device__ inline float2 cached(MLA p, int id, int i) {
     return make_float2(c.load(id,2*i),c.load(id,2*i+1));
 }
 
-__global__ void store_rows(void* dst, KVFormat format, int capacity, int pos, const float* rows) {
+__global__ void store_rows(void* dst, KVFormat format, int capacity, int pos, const float* rows,
+                           KVFault* fault) {
     int b = blockIdx.x, t = threadIdx.x, slot = (pos+b)%capacity;
     auto src = rows+b*576;
     if (format == KVFormat::q8_0_v1) {
         auto& row = static_cast<Q8Row*>(dst)[slot];
-        // Fail the stream instead of publishing a corrupt nonzero block.
-        if (t < 16 && !pack_block(row.block[t],src+t*32)) __builtin_trap();
+        // Keep queued consumers safe until the host rejects the append.
+        if (t < 16 && !pack_block(row.block[t],src+t*32)) {
+            row.block[t] = {};
+            kv_fault(fault,pos+b+1);
+        }
         if (t < 64) {
             auto x = kv_bf(src[512+t]);
-            if (!isfinite(src[512+t]) || !isfinite(kv_float(x))) __builtin_trap();
+            if (!isfinite(kv_float(x))) {
+                x = 0;
+                kv_fault(fault,pos+b+1);
+            }
             row.rope[t] = x;
         }
     } else for (int d = t; d < 576; d += blockDim.x) {
@@ -139,6 +146,7 @@ __global__ void splits(MLA p) {
             if constexpr (Sparse) {
                 int id = p.ids[blockIdx.z*2048+i];
                 slot[t] = id >= 0 && id < length ? id : -1;
+                if (id != slot[t] && !blockIdx.y && p.fault) kv_fault(p.fault,-length);
             } else {
                 slot[t] = causal_slot(length,p.window,p.cache.capacity,i);
             }
@@ -281,12 +289,12 @@ void launch(MLA p, int n, hipStream_t stream) {
 } // namespace
 
 void store_kv(void* dst, KVFormat format, int capacity, int pos, const float* rows,
-              int count, hipStream_t stream) {
-    if (pos < 0 || count < 1 || count > capacity ||
-        (format == KVFormat::q8_0_v1 && pos+count > capacity))
+              int count, hipStream_t stream, KVFault* fault) {
+    if (pos < 0 || count < 1 || count > capacity || pos > max_context-count ||
+        (format == KVFormat::q8_0_v1 && (!fault || pos > capacity-count)))
         throw std::invalid_argument("invalid cache write");
     store_rows<<<count,format == KVFormat::q8_0_v1 ? 64 : 256,0,stream>>>(
-        dst,format,capacity,pos,rows);
+        dst,format,capacity,pos,rows,fault);
 }
 
 void mla_tile(MLA p, int queries, hipStream_t stream) {

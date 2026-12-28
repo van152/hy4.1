@@ -54,6 +54,8 @@ struct Device {
                 const float* local_x, float* merged, Stream s, bool residual = false) {
         int inputs = local_x && !residual ? 0 : r.k*dim;
         int floats = inputs+r.k*routes;
+        // The fast local packet lends its unused input tail to the CPU result.
+        if (plan.jobs.size() > size_t(r.k*routes)) throw std::logic_error("decode job capacity");
         size_t job_bytes = plan.jobs.size()*sizeof(Job);
         std::memcpy(staging+floats,plan.jobs.data(),job_bytes);
         r.copy(packet.p,staging,floats*sizeof(float)+job_bytes,hipMemcpyHostToDevice,s,inputs != 0);

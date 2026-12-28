@@ -28,8 +28,15 @@ void fp8_roundtrip(const float* x, float* y, int groups128, hipStream_t stream);
 // Per routed latent vector (1536 elements); x == y is allowed.
 void fp8_tokens(const float* x, float* y, int tokens, hipStream_t stream);
 
+// One latch per device/context; only the first failing lane writes mapped host memory.
+// Codes use one-based rows: positive for Q8 packing, negative for bad recall.
+struct KVFault {
+    int code;
+    int* report;
+};
+
 void store_kv(void* dst, KVFormat format, int capacity, int pos, const float* rows,
-              int count, hipStream_t stream);
+              int count, hipStream_t stream, KVFault* fault = nullptr);
 
 struct MLA {
     const uint16_t* kv_b;  // [H,192+256,512], untransposed BF16
@@ -41,6 +48,7 @@ struct MLA {
     int window = 512; // contiguous DSA prefix can use 2048 before pruning
     // Optional dense replay: position changes within the captured tile count.
     const int* position = nullptr;
+    KVFault* fault = nullptr;
 };
 // One query. S = ceil(min(length,window)/64) for SWA, 32 for DSA.
 // For both selected and dense attention, batch queries end at p.length (inclusive

@@ -224,7 +224,7 @@ struct Engine::Impl {
             view = {window_stage.p,c.format,window+batch};
             move(c.data.p,c.rows,window_stage.p,view.capacity,r.pos-old,old);
             store_kv(window_stage.p,c.format,view.capacity,r.pos,kv,r.k,r.s);
-        } else c.publish(r,kv);
+        } else c.publish(r,kv,cache.fault.p);
         linear(r,p+"linear_gate",input,gate,size,width);
         if (c.dsa) index(r,c,p+"compressed_indexer.",input);
         auto kv_b = w.bf(p+"kv_b_proj.weight",448*h*512);
@@ -253,7 +253,7 @@ struct Engine::Impl {
             }
             MLA job{kv_b,view,q+b*size,gate+b*size,sink,prune ? selected.p : nullptr,
                     h,pos+1,
-                    absorbed.p,splits.p,context.p,attention+b*size,keep};
+                    absorbed.p,splits.p,context.p,attention+b*size,keep,nullptr,cache.fault.p};
 #ifdef HY4_TURBO_HIP
             if (turbo && (r.k >= 128 || (r.pos >= device_rows && r.k >= 32)))
                 matrix_attention(job,count,r.s);
@@ -456,6 +456,7 @@ struct Engine::Impl {
             r.copy(result.data(),logits.p,result.size()*sizeof(float),hipMemcpyDeviceToHost,r.s);
         }
         sync(r.s);
+        cache.check_kv();
         cache.high_water = std::max(cache.high_water,int(history.size()));
         failed = false;
         if (profile) {
