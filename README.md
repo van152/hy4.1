@@ -1,6 +1,7 @@
 # hy4-infra
 
 > 公开文档中的 gpu-host、<gpu-host>、/home/user 是脱敏占位符，请替换成你的 SSH 别名和本机路径；可执行脚本中的本机路径需按实际环境调整。
+> 迁移提示：旧的 wt/... 实验工作树、构建产物和缓存已清理，下方命令中的 wt/... 路径不再存在，需要时请按历史提交自行重建。当前 main 顶部为 L80/L80b 研究代码，L28 内容属于历史验证说明。
 
 
 Single-sequence Hy4.1-flash-INT4 inference for **gpu-host**. The engine runs
@@ -42,7 +43,7 @@ anthropic SDKs against local fixtures.
 ## Quickstart on gpu-host
 
 Run only after site clearance, from the **verified**, same-OID checkout.
-Do not buildDo not build on the home filesystem. The wrappers require prebuilt
+Do not build on the home filesystem. The wrappers require prebuilt
 `safe` and `target` and never install dependencies or compile on startup.
 
 ```bash

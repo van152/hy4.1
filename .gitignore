@@ -6,3 +6,11 @@ build*/
 __pycache__/
 *.pyc
 .DS_Store
+# Local experiment artifacts (not source)
+.ref/
+.venv/
+*.log
+*.pid
+telemetry/
+bench/out/
+Thumbs.db
