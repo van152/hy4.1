@@ -90,6 +90,17 @@ struct Engine::Impl {
     Floats absorbed{Q*64*576}, splits, context{Q*64*576}, single{size_t(std::max(wide,(capacity+3)/4))};
     Floats logits{max_batch*vocab};
     vector<float> shadow[layers];
+    // Only bulk WMMA and the non-decode MLA strip need a temporary
+    // row-major view. One buffer is reused on the ordered compute stream.
+    std::unique_ptr<Buffer<uint16_t>> expanded;
+    BF row_major(const string& name, int count, bool kv, Stream s) {
+        bool packed = false;
+        auto src = w.bf(name,count,&packed);
+        if (!packed) return src;
+        if (!expanded) expanded = std::make_unique<Buffer<uint16_t>>(64*448*512);
+        restore_bf(src,expanded->p,count,kv,s);
+        return expanded->p;
+    }
     Memory memory;
     vector<int>& history;
     bool failed = false;
@@ -135,7 +146,7 @@ struct Engine::Impl {
             if (t.encoding == Encoding::fp8_block128) {
                 matrix.weight = w.get<uint8_t>(name,DType::F8_E4M3,rows*cols);
                 matrix.scale = w.bf(t.scale,(rows/128)*(cols/128));
-            } else matrix.weight = reinterpret_cast<const uint8_t*>(w.bf(name,rows*cols));
+            } else matrix.weight = reinterpret_cast<const uint8_t*>(row_major(name,rows*cols,false,r.s));
             matrix_linear(matrix,x,y,r.k,splits.p,r.s);
             target::LoraBank::instance(w.device).apply(path,x,y,rows,cols,r.k,r.s);
             return;
@@ -227,7 +238,7 @@ struct Engine::Impl {
         } else c.publish(r,kv);
         linear(r,p+"linear_gate",input,gate,size,width);
         if (c.dsa) index(r,c,p+"compressed_indexer.",input);
-        auto kv_b = w.bf(p+"kv_b_proj.weight",448*h*512);
+        auto kv_b = row_major(p+"kv_b_proj.weight",448*h*512,true,r.s);
         auto sink = w.fp(p+"learnable_sink_param",h);
         split(r,tick,projections);
         for (int b = 0; b < r.k;) {

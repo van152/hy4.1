@@ -1,4 +1,5 @@
 #include "device.hpp"
+#include "bf16_z0.hpp"
 #include <stdexcept>
 
 namespace hy4 {
@@ -46,6 +47,57 @@ __global__ void store_rows(void* dst, KVFormat format, int capacity, int pos, co
     } else for (int d = t; d < 576; d += blockDim.x) {
         if (format == KVFormat::fp32) static_cast<float*>(dst)[slot*576+d] = src[d];
         else static_cast<uint16_t*>(dst)[slot*576+d] = kv_bf(src[d]);
+    }
+}
+
+template<int B>
+__global__ void absorb_z0(MLA p) {
+    int h = blockIdx.y, col = blockIdx.x*64+threadIdx.x;
+    float a[B]{};
+    #pragma unroll 2
+    for (int d = 0; d < 192; d += 16) {
+        float w[16];
+        z0::unpack<true>(p.kv_b,h*448+d+col/32,col%32,w);
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            #pragma unroll
+            for (int b = 0; b < B; ++b)
+                a[b] = fmaf(w[j],p.query[(b*p.heads+h)*256+d+j],a[b]);
+        }
+    }
+    #pragma unroll
+    for (int b = 0; b < B; ++b) {
+        int head = b*p.heads+h;
+        p.absorbed[head*576+col] = a[b];
+        if (col < 64) p.absorbed[head*576+512+col] = p.query[head*256+192+col];
+    }
+}
+
+template<int B, int N>
+__global__ void expand_z0(MLA p) {
+    int lane = threadIdx.x%32, r = (blockIdx.x*4+threadIdx.x/32)*N, h = r/256;
+    float w[N][16], a[N][B]{};
+    #pragma unroll
+    for (int m = 0; m < N; ++m)
+        z0::unpack<true>(p.kv_b,h*448+192+r%256+m,lane,w[m]);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        #pragma unroll
+        for (int b = 0; b < B; ++b) {
+            auto v = reinterpret_cast<const float2*>(p.context+(b*p.heads+h)*512)[32*j+lane];
+            #pragma unroll
+            for (int m = 0; m < N; ++m)
+                a[m][b] = fmaf(w[m][2*j],v.x,fmaf(w[m][2*j+1],v.y,a[m][b]));
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < N; ++m) {
+        #pragma unroll
+        for (int b = 0; b < B; ++b) {
+            float z = sum<32>(a[m][b]);
+            int i = b*p.heads*256+r+m;
+            if (!lane) p.output[i] = z*sigmoid(p.gate[i]);
+        }
     }
 }
 
@@ -274,6 +326,13 @@ void attend(MLA p, int n, int queries, hipStream_t stream) {
 
 template<int B>
 void launch(MLA p, int n, hipStream_t stream) {
+    if (p.packed) {
+        constexpr int N = B >= 5 ? 2 : 1;
+        absorb_z0<B><<<dim3(8,p.heads),64,0,stream>>>(p);
+        attend(p,n,B,stream);
+        expand_z0<B,N><<<p.heads*64/N,128,0,stream>>>(p);
+        return;
+    }
     absorb<B><<<dim3(8,p.heads),64,0,stream>>>(p);
     attend(p,n,B,stream);
     expand_value<B><<<p.heads*32,256,0,stream>>>(p);

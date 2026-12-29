@@ -1,4 +1,5 @@
 #include "expert_morph.hpp"
+#include "bf16_pack.hpp"
 #include "mixedbit_cache.hpp"
 #include "cpu_affinity.hpp"
 #ifndef HY4_LOADER_TEST
@@ -123,9 +124,23 @@ size_t page_tables(size_t bytes) {
     return total;
 }
 
+// Plan the actual device size, including bounded exception storage. The
+// first shared layers have a second population of very small weights.
+size_t resident(const Budget& b, const std::string& name, const Tensor& t) {
+    if (!b.pack_bf16 || b.topology != Topology::A0 || t.dtype != DType::BF16 || t.encoding != Encoding::plain ||
+        t.shape.size() != 2 || name.rfind("model.layers.",0) != 0) return t.bytes;
+    auto suffix = std::string_view(name).substr(name.find('.',13));
+    const bool shared = suffix == ".mlp.shared_experts.gate_proj.weight" ||
+                        suffix == ".mlp.shared_experts.up_proj.weight" ||
+                        suffix == ".mlp.shared_experts.down_proj.weight";
+    if (!shared && suffix != ".mlp.routed_expert_up_proj.weight" &&
+        suffix != ".self_attn.kv_b_proj.weight") return t.bytes;
+    return t.bytes*3/4 + t.bytes/(shared && std::stoi(name.substr(13)) <= 4 ? 16 : 128);
+}
+
 struct Shape {
-    size_t jobs = 0, slices = 0, tensors = 0;
-    size_t spans() const { return plus(jobs,slices); }
+    size_t jobs = 0, slices = 0, tensors = 0, tails = 0;
+    size_t spans() const { return plus(plus(jobs,slices),tails); }
 };
 
 struct Run {
@@ -161,7 +176,9 @@ Shape shape(const Catalog& catalog, const Budget& b, const Placement& p,
         if (!sparse) s.jobs = plus(s.jobs,1+(t.bytes-1)/chunk);
         runs.clear();
         if (t.kind == Kind::hot) {
-            runs.push_back({storage_device(b,name),0,t.bytes});
+            auto bytes = resident(b,name,t);
+            if (bytes != t.bytes) s.tails += 1+(t.bytes-1)/chunk;
+            runs.push_back({storage_device(b,name),0,bytes});
         } else {
             const auto& row = p.owner.at(t.expert_layer-1);
             const size_t stride = t.bytes/experts;
@@ -252,6 +269,8 @@ struct ReadJob {
     const Shard* file;
     size_t offset, bytes, first, end;
     unsigned mask;
+    size_t tail = 0, start = 0;
+    bool kv = false;
 };
 // Sidecar index and identities plus independent decode and bulk view tables.
 size_t mixed_metadata(const Budget& b) {
@@ -326,7 +345,7 @@ Placement plan_placement(const Catalog& catalog, const Budget& budget) {
         case Kind::hot: {
             int d = storage_device(budget,name);
             auto& bytes = d == host ? p.host_bytes : hot.at(d);
-            bytes = plus(bytes,t.bytes);
+            bytes = plus(bytes,resident(budget,name,t));
             break;
         }
         case Kind::expert: {
@@ -442,6 +461,20 @@ struct Work {
     }
 
     void add(const Entry& e, bool mixed) {
+        if (e.tensor.encoding == Encoding::bf16_z0) {
+            const auto& s = e.slices.at(0);
+            auto dst = s.arena->ptr+s.start;
+            const size_t bytes = e.tensor.bytes, main = bytes*3/4;
+            const size_t divisor = bytes/(s.bytes-main);
+            for (size_t i = 0; i < bytes; i += chunk) {
+                size_t n = std::min(chunk,bytes-i), tail = main+i/divisor;
+                jobs.push_back({e.tensor.file.get(),e.tensor.offset+i,n,spans.size(),
+                                spans.size()+2,1u,tail,i,e.tensor.shape[1] == 512});
+                spans.push_back({dst+i*3/4,0,n*3/4,0});
+                spans.push_back({dst+tail,n*3/4,n/divisor,0});
+            }
+            return;
+        }
         if (mixed && e.tensor.kind == Kind::expert) {
             // Only hot runs survive shape(). Never bridge a hole with a raw read.
             for (const auto& s : e.slices) {
@@ -606,6 +639,11 @@ class Pipeline {
             auto start = Clock::now();
             s.data = j.file->read(j.offset,j.bytes,pool.data()+id*scratch_bytes,scratch_bytes);
             auto elapsed = nanos(start);
+            if (j.tail) {
+                auto dst = pool.data()+id*scratch_bytes;
+                z0::pack(s.data,dst,j.bytes,j.kv,j.start,j.tail,work.spans[j.first+1].bytes);
+                s.data = dst;
+            }
             if (j.file == work.cache.get()) {
                 const size_t i = j.offset/mixedbit::stride;
                 mixedbit::verify(s.data,work.stamps.at(i/experts),1+i/experts,i%experts);
@@ -1232,6 +1270,8 @@ struct Model::Impl {
         const auto sizes = shape(catalog,budget,layout,expected,
             [&](const std::string& name, const Tensor& t, const std::vector<Run>& runs) {
                 auto& e = entries.emplace(name,Entry{t,{}}).first->second;
+                if (t.kind == Kind::hot && runs.front().bytes != t.bytes)
+                    e.tensor.encoding = Encoding::bf16_z0;
                 e.slices.reserve(runs.size());
                 for (const auto& r : runs) {
                     auto& arena = arenas[{r.device,r.device == host ? "" : t.file->path}];
@@ -1467,7 +1507,8 @@ View Model::view(const std::string& name, int id) const {
     if (moe && placement().cold_format == ColdFormat::mixedbit &&
         placement().owner[e.tensor.expert_layer-1][id] == host)
         throw std::invalid_argument("mixedbit expert has no raw W4 view");
-    const size_t bytes = moe ? e.tensor.bytes/experts : e.tensor.bytes;
+    const size_t bytes = e.tensor.encoding == Encoding::bf16_z0 ? e.slices.front().bytes :
+                         moe ? e.tensor.bytes/experts : e.tensor.bytes;
     if (impl_->poisoned) throw ProfileFatal();
     if (impl_->mapped_embedding && name == embedding)
         return {impl_->mapped_embedding,bytes,0};

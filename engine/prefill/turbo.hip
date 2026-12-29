@@ -1,5 +1,6 @@
 #include "turbo.hpp"
 #include "../kernels/device.hpp"
+#include "../kernels/bf16_z0.hpp"
 
 namespace hy4::prefill {
 namespace {
@@ -32,7 +33,7 @@ __device__ inline H bf8(const uint16_t* x) {
 
 // Q W_K and context W_V^T share a 16-query tile. The rotated query
 // channels bypass W_K, and the output gate follows W_V, as in mla_tile.
-template<bool Value>
+template<bool Value, bool Packed = false>
 __global__ void project(MLA p, int rows) {
     int h = blockIdx.y, l = threadIdx.x%16, part = threadIdx.x/16%2;
     int col = blockIdx.x*64+threadIdx.x/32*16+l;
@@ -47,6 +48,12 @@ __global__ void project(MLA p, int rows) {
         if constexpr (Value) {
             x = half8(p.absorbed+src*512+i);
             y = bf8(w+(192+col)*512+i);
+        } else if constexpr (Packed) {
+            x = half8(p.query+src*256+i);
+            float a[16];
+            z0::unpack<true>(p.kv_b,h*448+k+col/32,col%32,a);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) y[j] = part ? a[8+j] : a[j];
         } else {
             x = half8(p.query+src*256+i);
             #pragma unroll
@@ -67,6 +74,43 @@ __global__ void project(MLA p, int rows) {
             dst[(col/8*p.heads+h)*8+col%8] = acc[j];
             if (col < 64) dst[((512+col)/8*p.heads+h)*8+col%8] = p.query[head*256+192+col];
         }
+    }
+}
+
+// One 16-column WMMA tile. Materialize the V permutation in LDS only,
+// in the K order of the original matrix path (also for a partial tile).
+__global__ void value_z0(MLA p, int rows) {
+    __shared__ __align__(16) _Float16 tile[16][520];
+    int t = threadIdx.x, h = blockIdx.y;
+    int col = blockIdx.x*16;
+    #pragma unroll 1
+    for (int m = 0; m < 16; m += 4) {
+        int r = m+t/32;
+        float a[16];
+        z0::unpack<true>(p.kv_b,h*448+192+col+r,t%32,a);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            auto v = tile[r]+j*64+t%32*2;
+            v[0] = a[2*j];
+            v[1] = a[2*j+1];
+        }
+    }
+    __syncthreads();
+    if (t >= 32) return;
+    int l = t%16, part = t/16;
+    auto x = p.absorbed+(min(l,rows-1)*p.heads+h)*512;
+    F acc{};
+    #pragma unroll 4
+    for (int k = 0; k < 512; k += 16) {
+        int i = k+part*8;
+        acc = mm(half8(x+i),*reinterpret_cast<const H*>(tile[l]+i),acc);
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        int q = part*8+j;
+        if (q >= rows) break;
+        int dst = (q*p.heads+h)*256+col+l;
+        p.output[dst] = acc[j]*sigmoid(p.gate[dst]);
     }
 }
 
@@ -474,14 +518,17 @@ void matrix_attention(MLA p, int queries, hipStream_t s) {
         int keys = (valid+63)/64*64;
         int slices = p.ids ? n : 1;
         auto value = reinterpret_cast<H*>(p.parts)+slices*keys*72;
-        project<false><<<dim3(8,p.heads,(n+15)/16),128,0,s>>>(p,n);
+        dim3 kg(8,p.heads,(n+15)/16), vg(4,p.heads,(n+15)/16);
+        if (p.packed) project<false,true><<<kg,128,0,s>>>(p,n);
+        else project<false><<<kg,128,0,s>>>(p,n);
         dim3 grid(keys/16,slices);
         if (p.cache.format == KVFormat::q8_0_v1) gather<true><<<grid,256,0,s>>>(p,keys,value,valid);
         else gather<false><<<grid,256,0,s>>>(p,keys,value,valid);
         scores<<<dim3(keys/64,p.heads/16,n),128,0,s>>>(p,keys);
         softmax<<<n*p.heads,256,0,s>>>(p,keys);
         weighted<<<dim3(2,p.heads/16,n),128,0,s>>>(p,keys,value);
-        project<true><<<dim3(4,p.heads,(n+15)/16),128,0,s>>>(p,n);
+        if (p.packed) value_z0<<<dim3(16,p.heads),128,0,s>>>(p,n);
+        else project<true><<<vg,128,0,s>>>(p,n);
         p.length += n;
         p.query += n*p.heads*256;
         p.gate += n*p.heads*256;

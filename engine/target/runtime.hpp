@@ -137,15 +137,19 @@ struct Weights {
     const Catalog& c;
     const Model& m;
     int device = 0;
-    template<class T> const T* get(const string& name, DType dtype, size_t count) const {
+    template<class T> const T* get(const string& name, DType dtype, size_t count, bool* packed = nullptr) const {
         const Tensor& t = c.at(name);
         if (t.dtype != dtype || t.bytes != count*sizeof(T) || t.kind != Kind::hot)
             throw std::runtime_error("unexpected weight: "+name);
         auto v = m.view(name);
         if (v.device != device) throw std::runtime_error("nonlocal weight: "+name);
+        if (packed) *packed = v.bytes != t.bytes;
+        else if (v.bytes != t.bytes) throw std::runtime_error("packed weight: "+name);
         return reinterpret_cast<const T*>(v.data);
     }
-    BF bf(const string& name, size_t n) const { return get<uint16_t>(name,DType::BF16,n); }
+    BF bf(const string& name, size_t n, bool* packed = nullptr) const {
+        return get<uint16_t>(name,DType::BF16,n,packed);
+    }
     const float* fp(const string& name, size_t n) const { return get<float>(name,DType::F32,n); }
     void linear(const Run&, const string&, const float*, float*, int rows, int cols,
                 bool bias = false) const;
