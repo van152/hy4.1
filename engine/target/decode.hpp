@@ -193,6 +193,7 @@ struct VerifyWall {
     static constexpr double seed[max_batch] = {31,34.5,39,44,47,50,53,57};
     double scale = 1;
     double residual[max_batch]{};
+    bool slow = false;
 
     double estimate(int i) const {
         return seed[i]*scale*(1+residual[i]);
@@ -205,7 +206,11 @@ struct VerifyWall {
         double ratio = r.verify_us/(1000*seed[i]);
         // Transfer context/placement changes to unseen K, but keep a
         // correction for a width's own graph and projection kernels.
-        double error = std::clamp(ratio/scale-1-residual[i],-.4,.4);
+        // A single AIO stall should not reprice all widths. Let consecutive
+        // slow samples track a real slowdown at the original EMA rate.
+        double delta = ratio/scale-1-residual[i];
+        double error = std::clamp(delta,-.4,slow ? .4 : .08);
+        slow = delta > .08;
         scale *= 1+.15*error;
         residual[i] = std::clamp(.95*residual[i]+.15*error,-.25,.25);
     }
