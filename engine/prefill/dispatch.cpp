@@ -234,7 +234,9 @@ struct Dispatch::Impl {
     Gpu local;
     Fence partials_ready;
     Gpu vii;
+    Fence peer_ready;
     Queue dma{1};
+    float* mapped_cpu = nullptr;
     // Wide turbo batches run all misses on CPU. Only a short (<128)
     // reference tail can stream panels, so borrow the unused end of VII's arena.
     Expert* slot_view(int k, int i) {
@@ -259,6 +261,13 @@ struct Dispatch::Impl {
         gains = input+k*dim;
         peer = gains+k*routes;
         HY4_HIP(hipSetDevice(0));
+#ifdef HY4_TURBO_HIP
+        if (enabled && k >= 128 && enable_peer_access(1,0)) {
+            void* alias;
+            HY4_HIP(hipHostGetDevicePointer(&alias,host_data.data(),0));
+            mapped_cpu = static_cast<float*>(alias)+(peer-router);
+        }
+#endif
         for (int l = std::max(first,1); l < end; ++l) {
             auto name = "model.layers."+to_string(l)+".mlp.gate.e_score_correction_bias";
             download(bias[l],w.fp(name,experts),sizeof(bias[l]));
@@ -281,16 +290,19 @@ struct Dispatch::Impl {
     ~Impl() { (void)hipSetDevice(1); }
 
     void stream(const Schedule& a, int l, int k, bool async = false) {
-        // Reduction follows the last expert read on the same stream.
-        auto m = vii.begin(l,k,a.peer,vii.x.p,gains,vii.x.p);
+        // Only resident turbo batches can bypass the host readback. The
+        // streamed and crossover paths still need the original host result.
+        bool direct = async && mapped_cpu;
+        auto m = vii.begin(l,k,a.peer,vii.x.p,gains,direct ? local.x.p : vii.x.p);
         auto s = vii.queue.s;
         size_t bytes = k*dim*sizeof(float);
         HY4_HIP(hipMemcpyAsync(vii.x.p,input,bytes,hipMemcpyHostToDevice,s));
 #ifdef HY4_TURBO_HIP
         if (async) {
             vii.resident(m,k,a.peer);
-            HY4_HIP(hipMemcpyAsync(peer,vii.x.p,bytes,hipMemcpyDeviceToHost,s));
+            if (!direct) HY4_HIP(hipMemcpyAsync(peer,vii.x.p,bytes,hipMemcpyDeviceToHost,s));
             vii.mark(3);
+            if (direct) peer_ready.record(s);
             return;
         }
 #endif
@@ -311,7 +323,7 @@ struct Dispatch::Impl {
         if (!async) sync(s);
     }
 
-    void residual(const Schedule& a, int l, int k, cold::GatePolicy gate = {}, int offset = 0) {
+    void residual(const Schedule& a, int l, int k, float* result, cold::GatePolicy gate = {}, int offset = 0) {
         // The grouped gate pass consumes FP32 mid into Q8 before Down writes
         // any part. The reference path needs both arrays simultaneously.
         bool grouped = gate.up_rows != 0;
@@ -322,13 +334,13 @@ struct Dispatch::Impl {
                 int n = std::min(k-t,tile_rows);
                 Schedule block(n,ids.data()+t*routes,placement.owner[l-1],Policy::cpu,
                                true,gains+t*routes);
-                residual(block,l,n,gate,t);
+                residual(block,l,n,result,gate,t);
             }
             return;
         }
         if (!grouped) mid.resize(k*routes*dim);
         MoE m{nullptr,a.cpu.jobs.data(),input+offset*dim,gains+offset*routes,
-              grouped ? part.data() : mid.data(),part.data(),out.data()+offset*dim,
+              grouped ? part.data() : mid.data(),part.data(),result+offset*dim,
               nullptr,table.data()+l*experts};
         if (grouped)
             cold::gate_grouped(m,a.offsets,a.mask.data(),k,gate);
@@ -342,7 +354,7 @@ struct Dispatch::Impl {
             Schedule a(k,ids.data(),placement.owner[l-1],Policy::cpu,true);
             Schedule b(k,ids.data(),placement.owner[l-1],Policy::stream,true);
             if (!a.cold || a.cpu.hits != b.peer.hits) throw std::logic_error("empty/mismatched sweep");
-            auto cpu = [&] { auto t = Clock::now(); residual(a,l,k); return elapsed(t); };
+            auto cpu = [&] { auto t = Clock::now(); residual(a,l,k,out.data()); return elapsed(t); };
             auto gpu = [&] { auto t = Clock::now(); stream(b,l,k); return elapsed(t); };
             cpu(); gpu();
             double ct[2], gt[2], err = 0, norm = 0, peak = 0;
@@ -457,23 +469,32 @@ struct Dispatch::Impl {
             HY4_HIP(hipSetDevice(1));
         }
         auto begin = Clock::now();
-        residual(a,l,k,turbo ? limits.gate : cold::GatePolicy{});
+        // The unused pinned readback is now the CPU partial. Both buffers
+        // remain live through the merge on r.s, including recursive tiles.
+        bool direct = turbo && !a.streamed && mapped_cpu;
+        residual(a,l,k,direct ? peer : out.data(),turbo ? limits.gate : cold::GatePolicy{});
         auto cold_us = elapsed(begin);
         if (feeder.valid()) feeder.get();
         else {
-            sync(vii.queue.s);
+            if (!direct || trace) sync(vii.queue.s);
             HY4_HIP(hipSetDevice(0));
+            if (direct) peer_ready.join(r.s);
         }
         if (trace) {
             stats.cpu_us += cold_us;
             stats.peer_us += elapsed(begin)-cold_us;
         }
         begin = Clock::now();
-        #pragma omp parallel for if(turbo)
-        for (int i = 0; i < k*dim; ++i) peer[i] += out[i];
-        HY4_HIP(hipMemcpyAsync(local.x.p,peer,bytes,hipMemcpyHostToDevice,r.s));
-        sync(local.queue.s);
-        add_shard(local.x.p,merged,k,r.s);
+        if (direct) {
+            sync(local.queue.s);
+            merge_shards(merged,local.x.p,mapped_cpu,true,k,r.s);
+        } else {
+            #pragma omp parallel for if(turbo)
+            for (int i = 0; i < k*dim; ++i) peer[i] += out[i];
+            HY4_HIP(hipMemcpyAsync(local.x.p,peer,bytes,hipMemcpyHostToDevice,r.s));
+            sync(local.queue.s);
+            add_shard(local.x.p,merged,k,r.s);
+        }
         sync(r.s);
         stats.moe_us += elapsed(start);
         if (trace) stats.merge_us += elapsed(begin);

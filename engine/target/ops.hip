@@ -157,11 +157,12 @@ __global__ void packet_words(uint32_t* dst, const uint32_t* src, unsigned count)
     if (i < count) dst[i] = src[i];
 }
 
-// Coalesce the two small projections into one system-memory write.
-__global__ void route_packet(const float* packet, float* host, int scores) {
+// Publish the CPU packet and stage one copy of x for every VII expert.
+__global__ void route_packet(const float* packet, float* host, float* peer_x, int scores) {
     int i = blockIdx.x*blockDim.x+threadIdx.x;
     float v = packet[i];
     host[i] = i < scores && isfinite(v) ? sigmoid(v) : v;
+    if (peer_x && i >= scores) peer_x[i-scores] = v;
 }
 
 __global__ void merge_residual(float* merged, const float* peer, const float* cpu, bool local) {
@@ -548,9 +549,9 @@ void pull_packet(void* dst, const void* src, size_t bytes, Stream s) {
                                              static_cast<const uint32_t*>(src),words);
 }
 
-void publish_router(const float* packet, float* host, int k, Stream s) {
+void publish_router(const float* packet, float* host, float* peer_x, int k, Stream s) {
     static_assert((experts+dim)%256 == 0);
-    route_packet<<<k*(experts+dim)/256,256,0,s>>>(packet,host,k*experts);
+    route_packet<<<k*(experts+dim)/256,256,0,s>>>(packet,host,peer_x,k*experts);
 }
 
 void merge_shards(float* merged, const float* peer, const float* cpu, bool local, int k, Stream s) {

@@ -27,8 +27,7 @@ struct Queue {
     ~Queue() { (void)hipSetDevice(device); (void)hipStreamDestroy(s); }
 };
 
-// Device-local dependency only. A host wait is needed for routing and
-// peer bounce, not to join independent GPU0 streams.
+// Record on the producer's device; join on the consumer's stream.
 struct Fence {
     int device;
     hipEvent_t event;
@@ -152,6 +151,7 @@ struct Weights {
                 bool bias = false) const;
 };
 
+bool enable_peer_access(int device, int peer);
 Resident from_model(const Model&, int layer, int id);
 void choose(const float* logits, const float* bias, int* ids, float* gains);
 
