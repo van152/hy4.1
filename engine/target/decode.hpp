@@ -66,7 +66,7 @@ struct DecodePolicy {
     bool fast = false, phrase = false;
     int unrestricted = 12;
     float reuse = 0;
-    bool agent = false;
+    bool agent = false, all_widths = false;
 };
 
 // The launcher owns one synchronous decode at a time. Routing and score

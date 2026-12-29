@@ -22,15 +22,16 @@ Profiled W4 text: Q8_0 KV, device greedy, span DFly, SWA graphs (HY4_GRAPH=0 opt
 HY4_DRAFT=auto|always|off: causal bypass, no bypass, or same-residency serial.
 HY4_DRAFT=check with --text-only verifies every emitted ID against a fresh K1
 pass on the same load (no prefix reuse; not for benchmarking TTFT).
-HY4_AGENT=1 opts 204800 Q8 code-profile thinking turns (>=2048 prompt tokens)
-into matrix attention, per-width graphs and a faster routed expert policy.
+HY4_AGENT=1 opts Q8 text thinking turns (>=2048 prompt tokens, any named profile)
+into matrix attention and a faster routed expert policy. Per-width graphs also
+apply to short fast-path text turns; HY4_GRAPH=0 disables graph capture.
 HY4_SERVER_STATS=1 logs per-turn decode counters to stderr (no token IDs).
 selected_routes / active_routes: GPU0, VII, CPU after placement bias, before / after pruning.
 draft_hits / draft_rows: pure DFly acceptance excluding history splices and relaxed rounds.
 Profile changes via POST /v1/expert-profile require explicit opt-in.
 Loopback Chat and Messages on oak-direct. One sequence, no authentication.
 Prebuilt smoke: HY4_SAFE_CORES=12 (CPU 0-11), shared GPU lock, 120s including load.
-A0 W4 text Q8_0 slot caps: 4K 1400,4150; 32K 1280,4150; 200K 756,4300.
+A0 W4 text Q8_0 slot caps: 4K 1250,4150; 32K 1280,4150; 200K 756,4300.
 200K defaults to 2048-row turbo prefill with 256-row resident tiles.
 HY4_PP_PIPE=0 disables lookahead. HY4_PP_TRACE=1 logs chunk timings;
 HY4_PP_PROFILE=1 serializes stages for detailed timing instead of peak speed.
@@ -66,9 +67,6 @@ fi
 (( ! ${#morph[@]} || ${#profile_args[@]} )) || usage_error 'morph requires a profile'
 if (( ${#morph[@]} )) && [[ ${HY4_COLD_FORMAT:-w4} != w4 ]]; then
     usage_error 'morph requires w4 cold experts'
-fi
-if [[ -n ${HY4_PROFILE_FILE:-} && $HY4_PROFILE_FILE != /* ]]; then
-    export HY4_PROFILE_FILE="$PWD/$HY4_PROFILE_FILE"
 fi
 [[ $model == /* ]] || model="$PWD/$model"
 cd "$root"

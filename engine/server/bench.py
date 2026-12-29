@@ -2,6 +2,7 @@
 import argparse
 import asyncio
 import json
+import os
 from pathlib import Path
 from time import perf_counter
 
@@ -56,6 +57,14 @@ async def turn(worker, codec, domain, limit):
                 e2e_tok_s=round(len(output)/(end-start), 2), text=text)
 
 
+def memory_usage(worker):
+    status = Path(f"/proc/{worker.proc.pid}/status").read_text().splitlines()
+    rss = next(int(line.split()[1]) for line in status if line.startswith("VmRSS:"))
+    cards = sorted(Path("/sys/class/drm").glob("card*/device/mem_info_vram_used"))
+    return dict(target_rss_mib=rss//1024,
+                vram_used_mib=[int(p.read_text())//1048576 for p in cards])
+
+
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target")
@@ -64,13 +73,17 @@ async def main():
     parser.add_argument("capacity", type=int)
     args = parser.parse_args()
     profiles = tuple(HARD) if args.profile in ("all", "hard") else (args.profile,)
+    # Workload selection is independent of the expert table under test.
+    fixed = os.getenv("HY4_EXPERT_PROFILE")
+    if fixed is not None and fixed not in PROFILES:
+        parser.error("invalid HY4_EXPERT_PROFILE")
     codec = HyCodec(args.model)
     worker = await Worker.launch([args.target, args.model, "serve-text", str(args.capacity),
-                                  "--profile", profiles[0]], args.capacity)
+                                  "--profile", fixed or profiles[0]], args.capacity)
     try:
         print(json.dumps(worker.info), flush=True)
         for profile in profiles:
-            if profile != worker.profile:
+            if not fixed and profile != worker.profile:
                 await worker.morph(profile)
             if args.profile == "hard":
                 cases = HARD[profile]
@@ -81,11 +94,7 @@ async def main():
             for domain, limit in cases:
                 row = await turn(worker, codec, domain, limit)
                 print(json.dumps(row, ensure_ascii=False), flush=True)
-        status = Path(f"/proc/{worker.proc.pid}/status").read_text().splitlines()
-        rss = next(int(line.split()[1]) for line in status if line.startswith("VmRSS:"))
-        cards = sorted(Path("/sys/class/drm").glob("card*/device/mem_info_vram_used"))
-        print(json.dumps(dict(target_rss_mib=rss//1024,
-                              vram_used_mib=[int(p.read_text())//1048576 for p in cards])), flush=True)
+        print(json.dumps(memory_usage(worker)), flush=True)
     finally:
         await worker.close()
 
