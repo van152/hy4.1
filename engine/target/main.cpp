@@ -683,6 +683,8 @@ int main(int argc, char** argv) try {
             hy4::server::serve(target,cap,[&](const vector<int>& ids, int n, Options opt) {
                 opt.online_width = online;
                 opt.span = online && span;
+                opt.wall_width = opt.span && stack && oak_text &&
+                                 (p.expert_profile == "zh" || p.expert_profile == "en");
                 if (const char* input = std::getenv("HY4_PRE_NORM")) opt.pre_norm = string(input) == "1";
                 // The extra long-context placement bias is tuned for the base
                 // model. Keep the balanced routing margins for adapted logits.
@@ -703,7 +705,7 @@ int main(int argc, char** argv) try {
                 auto result = generate(target,ids,n,serial ? nullptr : &*draft,opt);
                 hy4::target::ExpertTelemetry::instance().flush();
                 if (stats && !result.cancelled) {
-                    size_t calls = 0, skipped = 0, rows = 0, injected = 0, relaxed = 0, wide = 0;
+                    size_t calls = 0, skipped = 0, gated = 0, rows = 0, injected = 0, relaxed = 0, wide = 0;
                     double cpu = 0, sync = 0, aio = 0, draft_time = 0, build = 0;
                     size_t launches = 0, rescued = 0, cold_jobs = 0, accepted = 0;
                     size_t selected[3]{}, active[3]{}, draft_rows = 0, draft_hits = 0;
@@ -731,6 +733,7 @@ int main(int argc, char** argv) try {
                         draft_time += r.draft_us;
                         calls += r.drafted;
                         skipped += r.bypassed;
+                        gated += r.bypassed && !r.injected;
                         injected += r.injected;
                         relaxed += r.relaxed;
                         wide += r.predictions.size() == max_batch;
@@ -748,6 +751,7 @@ int main(int argc, char** argv) try {
                               << R"(,"selected_routes":[)" << selected[0] << ',' << selected[1] << ',' << selected[2] << ']'
                               << R"(,"active_routes":[)" << active[0] << ',' << active[1] << ',' << active[2] << ']'
                               << R"(,"draft_calls":)" << calls << R"(,"bypasses":)" << skipped
+                              << R"(,"gated":)" << gated
                               << R"(,"injected":)" << injected << R"(,"relaxed":)" << relaxed
                               << R"(,"k8":)" << wide << R"(,"prefill_us":)" << result.prefill_us
                               << R"(,"cpu_us":)" << cpu << R"(,"host_wait_us":)" << sync

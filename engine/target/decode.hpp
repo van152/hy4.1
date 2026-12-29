@@ -110,6 +110,7 @@ struct Options {
     const uint8_t* groups = nullptr;
     bool online_width = false;
     bool bypass = false;
+    bool wall_width = false;
 };
 
 inline runtime::TargetPrefix prefix(const Capture& c, bool pre_norm = false) {
@@ -178,6 +179,34 @@ struct DraftGate {
         // The hybrid planner can verify a repeated suffix without DFly.
         auto match = history.lookup(anchor);
         return match.order < 6 || match.shared < 3;
+    }
+};
+
+// A verifier sample covers the whole critical path. Shared projections,
+// local work, the VII return and CPU panels overlap differently per layer;
+// summing their counters (or subtracting cpu_us) misprices the next row.
+struct VerifyWall {
+    // oak-direct Q8, fast all 4096, 1250/4150. Round-weighted verify
+    // ms at K=1,2,4,8 (interpolate the gaps). Only code/math use the
+    // matrix projections at K>=5. Other profiles pay much more per row.
+    static constexpr double seed[max_batch] = {32,35,44,53.5,64.5,76,87,98};
+    double scale = 1;
+    double residual[max_batch]{};
+
+    double estimate(int i) const {
+        return seed[i]*scale*(1+residual[i]);
+    }
+    void observe(const Round& r) {
+        // Ignore multi-append siblings and one-time graph construction.
+        // Both still count in committed throughput.
+        if (r.leaf_hit || r.stats.graph_build_us || !(r.verify_us > 0)) return;
+        int i = int(r.predictions.size())-1;
+        double ratio = r.verify_us/(1000*seed[i]);
+        // Transfer context/placement changes to unseen K, but keep a
+        // correction for a width's own graph and projection kernels.
+        double error = std::clamp(ratio/scale-1-residual[i],-.4,.4);
+        scale *= 1+.15*error;
+        residual[i] = std::clamp(.95*residual[i]+.15*error,-.25,.25);
     }
 };
 
@@ -286,6 +315,8 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
     Forecast forecast;
     forecast.row_ms = opt.policy.row_ms;
     DraftGate gate;
+    VerifyWall wall;
+    runtime::SpanGate feedback;
     auto started = Clock::now();
     // One producer for every physical row. A full bulk tip includes its own
     // post-norm capture and recall; never rewind a ring to replay that row.
@@ -324,6 +355,11 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         r.anchor = output.back();
         int cap = std::min(max_batch,count-int(output.size()));
         auto cost = forecast.cost(result.panel_bytes,opt.online_width);
+        if (opt.wall_width) {
+            cost.committed = output.size()-1;  // token one belongs to prefill
+            cost.elapsed_ms = std::chrono::duration<double,std::milli>(begin-started).count();
+            for (int i = 0; i < max_batch; ++i) cost.wall_ms[i] = wall.estimate(i);
+        }
         runtime::Proposal proposal{};
         auto propose = [&](int anchor) {
             auto t = Clock::now();
@@ -350,9 +386,9 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
             r.audited = true;
         } else if (draft && opt.span && opt.adaptive && !opt.cascade) {
             plan = runtime::span_plan(history,r.anchor,cost,propose,cap,opt.bypass,opt.words,
-                                      forecast.prior);
+                                      forecast.prior,opt.wall_width && opt.bypass ? &feedback : nullptr);
             r.injected = plan.injected;
-            r.bypassed = r.injected && !r.drafted;
+            r.bypassed = plan.gated || (r.injected && !r.drafted);
         } else if (draft && opt.adaptive && !opt.cascade) {
             r.bypassed = opt.online_width && opt.bypass && cap > 1 && gate.skip(history,r.anchor);
             if (!r.bypassed) {
@@ -458,7 +494,12 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
             throw std::logic_error("broken speculative prefix");
         r.wall_us = us(begin);
         forecast.observe(r,opt.online_width);
-        if (opt.online_width && opt.bypass) gate.observe(r);
+        if (opt.wall_width) {
+            wall.observe(r);
+            if (opt.bypass && r.drafted && !r.injected && !r.relaxed && !r.leaf_hit)
+                feedback.observe(r.committed-1,r.greedy.confidence[0],r.logp[0],
+                                 r.greedy.ids[0] == r.predictions[0]);
+        } else if (opt.online_width && opt.bypass) gate.observe(r);
         if (!publish(r.committed)) break;
     }
     result.decode_us = us(started);
