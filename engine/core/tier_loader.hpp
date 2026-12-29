@@ -43,7 +43,7 @@ private:
 };
 
 enum class DType { BF16, F32, F8_E4M3, I32, I64 };
-enum class Encoding { plain, int4_group128, fp8_block128 };
+enum class Encoding { plain, int4_group128, fp8_block128, bf16_z0 };
 enum class Kind { hot, expert, engram };
 
 struct Tensor {
@@ -134,6 +134,7 @@ struct Budget {
     size_t host_limit = 57 * GiB; // opt in to the headless ceiling explicitly
     bool omit_vision = false;
     bool omit_draft = false;
+    bool pack_bf16 = false;
     // Optional half-open layer slice for checkpointed, watchdog-bounded inference.
     int first_layer = 0, end_layer = 42;
     std::array<size_t,2> expert_limit{experts,experts};
@@ -180,7 +181,7 @@ struct Placement {
     std::array<size_t, 2> gpu_experts{}; // legacy prefix columns only (zero for a map)
     std::array<size_t, 2> gpu_slots{};   // total layer-experts on each GPU, all policies
     std::array<std::array<int8_t, experts>, moe_layers> owner{}; // [layer-1][id], host/0/1
-    size_t packed_savings = 0;
+    size_t fp6_savings = 0, z0_savings = 0;
     size_t host_bytes = 0;
     size_t ssd_bytes = 0;
     std::string expert_profile;

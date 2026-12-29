@@ -43,6 +43,7 @@ struct MLA {
     int window = 512; // contiguous DSA prefix can use 2048 before pruning
     // Optional dense replay: position changes within the captured tile count.
     const int* position = nullptr;
+    bool packed = false; // kv_b uses the Z0 operand order instead of row-major BF16
 };
 // One query. S = ceil(min(length,window)/64) for SWA, 32 for DSA.
 // For both selected and dense attention, batch queries end at p.length (inclusive

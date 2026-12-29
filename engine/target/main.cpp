@@ -628,6 +628,13 @@ int main(int argc, char** argv) try {
             pack_fp6(src,dst,cols,first,n,static_cast<hipStream_t>(stream));
         };
     }
+    if (auto arg = std::getenv("HY4_BF16_PACK")) {
+        budget.pack_bf16 = string(arg) == "z0";
+        if (!budget.pack_bf16 && string(arg) != "0")
+            throw std::invalid_argument("HY4_BF16_PACK: 0 | z0");
+        if (budget.pack_bf16 && topo != Topology::A0)
+            throw std::invalid_argument("HY4_BF16_PACK=z0 requires A0");
+    }
     // Long Q8 sessions move W4 experts out of VRAM. Keep the live RAM
     // floor, but allow the extra GiB available on headless oak.
     if (threads == 12 && (!worker || text_worker) && !mixed && topo == Topology::A0 &&
@@ -698,8 +705,9 @@ int main(int argc, char** argv) try {
     layout.reserve(budget,worker,text_worker,tiled);
     Model model(catalog,budget);
     auto& p = model.placement();
-    if (p.packed_savings)
-        std::cerr << "hy4 packed savings: " << p.packed_savings << " bytes\n";
+    if (p.fp6_savings || p.z0_savings)
+        std::cerr << "hy4 packed savings: " << p.fp6_savings+p.z0_savings
+                  << " bytes (fp6=" << p.fp6_savings << " z0=" << p.z0_savings << ")\n";
     cout << R"({"load_s":)" << elapsed(start)/1e6 << R"(,"ranked":)" << !budget.expert_rank.empty();
     cout << R"(,"topology":")" << (topo == Topology::B25 ? "B25" : "A0")
          << R"(","cold_format":")" << (mixed ? "mixedbit" : "w4")

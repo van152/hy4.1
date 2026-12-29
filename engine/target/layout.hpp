@@ -114,7 +114,8 @@ struct Layout {
         const auto tile = std::min(chunk,tiled ? prefill::tile_rows : prefill::device_rows);
         // The tile and split arena is shared with the 30 KiB/row Engram site.
         const size_t arena = std::max(tile*192*KiB+prefill::phase_floats*sizeof(float),chunk*30*KiB);
-        const size_t bulk = chunk ? 40*MiB+arena+chunk*84*KiB+staging : 0;
+        const size_t restore = b.pack_bf16 ? 64*448*512*sizeof(uint16_t) : 0;
+        const size_t bulk = chunk ? 40*MiB+arena+chunk*84*KiB+staging+restore : 0;
         // Keep the same safety and workspace above both formats. The credit
         // is a partition of GPU0's real free space, never added to free VRAM.
         // The CLI has neither the HTTP/ViT process nor the FP32 image pipe.

@@ -1,4 +1,5 @@
 #include "../kernels/device.hpp"
+#include "../kernels/bf16_z0.hpp"
 #include "../core/expert_morph.hpp"
 #include "ops.hpp"
 #include "decode.hpp"
@@ -354,6 +355,61 @@ __global__ void sketch_merge(RouterTap tap, const float* x) {
     if (!lane) tap.work->merged[b][row] = x[b*dim+row]+delta;
 }
 
+template<int B, int N, bool Exact = true>
+__global__ void project_z0(BF __restrict__ w, const float* __restrict__ x, float* y,
+                           int rows, int cols, int k) {
+    int lane = threadIdx.x%32, row = (blockIdx.x*4+threadIdx.x/32)*N;
+    x += blockIdx.y*B*cols;
+    y += blockIdx.y*B*rows;
+    k -= blockIdx.y*B;
+    float acc[N][B]{};
+    for (int i = 0; i < cols/512; ++i) {
+        float a[N][16];
+        #pragma unroll
+        for (int m = 0; m < N; ++m)
+            z0::unpack<false>(w,(row+m)*(cols/512)+i,lane,a[m]);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            #pragma unroll
+            for (int b = 0; b < B; ++b) {
+                if (!Exact && b >= k) break;
+                auto v = reinterpret_cast<const float4*>(x+b*cols+i*512)[lane+32*j];
+                #pragma unroll
+                for (int m = 0; m < N; ++m) {
+                    auto p = a[m]+4*j;
+                    acc[m][b] = fmaf(p[0],v.x,fmaf(p[1],v.y,fmaf(p[2],v.z,fmaf(p[3],v.w,acc[m][b]))));
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < N; ++m) {
+        #pragma unroll
+        for (int b = 0; b < B; ++b) {
+            if (!Exact && b >= k) break;
+            float z = sum<32>(acc[m][b]);
+            if (!lane) y[b*rows+row+m] = z;
+        }
+    }
+}
+
+// Only the bulk path needs row-major BF16 for the existing WMMA tiles.
+template<bool KV>
+__global__ void restore(BF w, uint16_t* dst) {
+    int tile = blockIdx.x*4+threadIdx.x/32, lane = threadIdx.x%32;
+    float a[16];
+    z0::unpack<KV>(w,tile,lane,a);
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        int i = tile*512+lane*4+j%4+j/4*128;
+        if constexpr (KV) {
+            if (tile%448 < 192) i = tile/16*8192+tile%16*32+lane+j*512;
+            else i = tile*512+lane*2+j%2+j/2*64;
+        }
+        dst[i] = __float_as_uint(a[j])>>16;
+    }
+}
+
 // Each subwave loads a full 128-channel stripe. Reuse it across verify slots.
 // Adjacent BF16 output rows share one activation load for short proposals.
 template<int B, bool Exact = true, int Rows = 1>
@@ -639,7 +695,12 @@ void swa_rope(float* q, const float* kv, void* cache, KVFormat format, int rows,
         stage_swa<<<grid,32,0,s>>>(q,kv,static_cast<float*>(cache),rows,angles,position);
     else throw std::invalid_argument("unexpected SWA format");
 }
-void bf_linear(BF w, const float* x, float* y, int rows, int cols, int k, Stream s, BF bias) {
+void restore_bf(BF w, uint16_t* dst, int count, bool kv, Stream s) {
+    if (kv) restore<true><<<count/2048,128,0,s>>>(w,dst);
+    else restore<false><<<count/2048,128,0,s>>>(w,dst);
+}
+
+void bf_linear(BF w, const float* x, float* y, int rows, int cols, int k, Stream s, BF bias, bool packed) {
     if (rows%8 || cols%128) throw std::invalid_argument("BF16 projection shape");
     // Gate, routed down and routed up are identified by exact allocation.
     // Bulk tiles wider than the decode scratch take the normal W4 path.
@@ -648,6 +709,23 @@ void bf_linear(BF w, const float* x, float* y, int rows, int cols, int k, Stream
         if (tap.bank) {
             sketch_merge<<<dim3(dim/8,k),128,0,s>>>(tap,x);
             x = &tap.work->merged[0][0];
+        }
+    }
+    if (packed) {
+        if (bias || cols%512) throw std::invalid_argument("Z0 projection shape");
+        switch (k) {
+        case 1: project_z0<1,1><<<rows/4,128,0,s>>>(w,x,y,rows,cols,k); return;
+        case 2: project_z0<2,1><<<rows/4,128,0,s>>>(w,x,y,rows,cols,k); return;
+        case 3: project_z0<3,1><<<rows/4,128,0,s>>>(w,x,y,rows,cols,k); return;
+        case 4: project_z0<4,1><<<rows/4,128,0,s>>>(w,x,y,rows,cols,k); return;
+        case 5: project_z0<5,2><<<rows/8,128,0,s>>>(w,x,y,rows,cols,k); return;
+        case 6: project_z0<6,2><<<rows/8,128,0,s>>>(w,x,y,rows,cols,k); return;
+        case 7: project_z0<7,2><<<rows/8,128,0,s>>>(w,x,y,rows,cols,k); return;
+        case 8:
+            if (rows == dim && cols == width) project_z0<8,4><<<rows/16,128,0,s>>>(w,x,y,rows,cols,k);
+            else project_z0<8,2><<<rows/8,128,0,s>>>(w,x,y,rows,cols,k);
+            return;
+        default: project_z0<8,2,false><<<dim3(rows/8,(k+7)/8),128,0,s>>>(w,x,y,rows,cols,k); return;
         }
     }
     // Decode verification is never wider than eight. Specialize the
