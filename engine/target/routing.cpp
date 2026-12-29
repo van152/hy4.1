@@ -3,12 +3,27 @@
 #include "decode.hpp"
 #include "telemetry.hpp"
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <numeric>
 #include <immintrin.h>
 
 namespace hy4::target {
-void merge_shards(float*, const float*, const float*, bool, int, Stream);
+// Peer mappings are directional and shared by decode and prefill for the
+// lifetime of the HIP context. Never disable a mapping another user owns.
+bool enable_peer_access(int device, int peer) {
+    const char* mode = std::getenv("HY4_P2P");
+    if (mode && !std::strcmp(mode,"0")) return false;
+    DeviceGuard guard;
+    HY4_HIP(hipSetDevice(device));
+    HY4_HIP(hipGetLastError());
+    int can = 0;
+    auto status = hipDeviceCanAccessPeer(&can,device,peer);
+    if (status == hipSuccess && can) status = hipDeviceEnablePeerAccess(peer,0);
+    if (status != hipSuccess) (void)hipGetLastError();
+    return can && (status == hipSuccess || status == hipErrorPeerAccessAlreadyEnabled);
+}
+
 namespace {
 constexpr int n = max_batch*dim;
 constexpr int nr = max_batch*routes;
@@ -51,12 +66,17 @@ struct Device {
     }
 
     void launch(const Run& r, int layer, const Plan& plan, float* staging,
-                const float* local_x, float* merged, Stream s, bool residual = false) {
+                const float* local_x, float* merged, Stream s, bool residual = false,
+                const float* metadata = nullptr) {
         int inputs = local_x && !residual ? 0 : r.k*dim;
         int floats = inputs+r.k*routes;
         size_t job_bytes = plan.jobs.size()*sizeof(Job);
         std::memcpy(staging+floats,plan.jobs.data(),job_bytes);
-        r.copy(packet.p,staging,floats*sizeof(float)+job_bytes,hipMemcpyHostToDevice,s,inputs != 0);
+        size_t bytes = floats*sizeof(float)+job_bytes;
+        if (metadata) {
+            pull_metadata(packet.p,metadata,bytes,s);
+            if (r.stats) r.stats->bytes += bytes;
+        } else r.copy(packet.p,staging,bytes,hipMemcpyHostToDevice,s,inputs != 0);
         auto base = reinterpret_cast<const float*>(packet.p);
         auto jobs = reinterpret_cast<const Job*>(base+floats);
         if (r.profile) HY4_HIP(hipEventRecord(begin,s));
@@ -237,6 +257,8 @@ struct Routing::Impl {
     Queue remote{1};
     Fence peer_done, tail_latent, tail_plans;
     Device second{1};
+    bool peer_write = false;
+    float* peer_x = nullptr;
 
     Impl(Weights w, PlacementFn place, RouteFn trace)
         : weights(w), topology(w.m.placement().topology), observe(std::move(trace)), table(layers*experts), mid(n*routes), part(n*routes) {
@@ -252,6 +274,10 @@ struct Routing::Impl {
         }
         bind(place);
         if (topology == Topology::A0) {
+            peer_write = enable_peer_access(1,0);
+            if (peer_write && enable_peer_access(0,1)) peer_x = second.out.p;
+            if (std::getenv("HY4_SERVER_STATS"))
+                std::fprintf(stderr,"P2P: return=%d latent=%d\n",peer_write,peer_x != nullptr);
             for (int d : {1,0}) {
                 HY4_HIP(hipSetDevice(d));
                 void* alias;
@@ -333,7 +359,7 @@ struct Routing::Impl {
             published.join(dma);
         }
         if (fast) {
-            publish_router(packet,mapped_router,r.k,dma);
+            publish_router(packet,mapped_router,peer_x,r.k,dma);
             if (r.stats) {
                 r.stats->bytes += r.k*(experts+dim)*sizeof(float);
                 ++r.stats->data_legs;
@@ -421,12 +447,14 @@ struct Routing::Impl {
         auto& device = owner ? second : first;
         const auto& plan = owner ? b : a;
         bool home = !plan.jobs.empty(), away = !split && !b.jobs.empty();
-        // For A0, launch VII first. Its combine kernel writes the return
-        // directly into a portable host slot. The unused tail of the local
-        // metadata packet holds the CPU result; neither aliases x or gains.
+        // VII's combine writes GPU0 scratch directly or falls back to the
+        // portable host slot. The CPU partial stays in the metadata tail.
         if (fast && away) {
             HY4_HIP(hipSetDevice(1));
-            second.launch(r,layer,b,x,nullptr,mapped[1],remote.s);
+            // The routed event acquired both x copies before host selection.
+            // Pull only gains and jobs on the VII stream, not a second x.
+            second.launch(r,layer,b,peer_x ? gains : x,peer_x,peer_write ? first.out.p : mapped[1],
+                          remote.s,false,peer_x ? mapped[1]-(peer-gains) : nullptr);
             peer_done.record(remote.s);
             HY4_HIP(hipSetDevice(0));
         }
@@ -460,8 +488,8 @@ struct Routing::Impl {
             if (away) peer_done.join(r.s);
             if (r.overlap && home) hot_done.join(r.s);
             if (away || has_cpu || !home)
-                merge_shards(merged,away ? mapped[0] : nullptr,has_cpu ? mapped[0]-n : nullptr,
-                             home,r.k,r.s);
+                merge_shards(merged,away ? (peer_write ? first.out.p : mapped[0]) : nullptr,
+                             has_cpu ? mapped[0]-n : nullptr,home,r.k,r.s);
             return;
         }
         if (split) {

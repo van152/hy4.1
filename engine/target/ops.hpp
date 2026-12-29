@@ -11,7 +11,9 @@ struct Tokens { int id[max_batch]; };
 
 struct PhraseScore;
 void score_phrase(const float* logits, Tokens ids, PhraseScore* out, int k, Stream s);
-void publish_router(const float* packet, float* host, int k, Stream s);
+void merge_shards(float* merged, const float* peer, const float* cpu, bool local, int k, Stream s);
+void publish_router(const float* packet, float* host, float* peer_x, int k, Stream s);
+void pull_metadata(void* dst, const void* src, size_t bytes, Stream s);
 void greedy_reduce_rows(const float* logits, GreedyKey* tiles, GreedyKey* out, int k, Stream s);
 void lookup_rows(BF table, Tokens ids, uint16_t* rows, int k, Stream s, int pos, int* position);
 void expand_rows(BF rows, Tokens ids, float* streams, int k, Stream s, int pos, int* position,
