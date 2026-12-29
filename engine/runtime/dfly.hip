@@ -394,7 +394,7 @@ struct DFly::Impl {
     // One anchor at slot zero. Later slots preserve one unpruned greedy
     // control beside B search parents, all in the SAME weight pass.
     template<int B, int M>
-    void correction(Quant q, int anchor, int i, BeamScratch<B>* work, Marker mark) {
+    void correction(Quant q, int anchor, int i, BeamScratch<B>* work, Marker mark, float alpha = 1.f) {
         static_assert(M == 1 || M == B+1);
         static_assert(M*width+M <= queries*ff && M*rank <= dim);
         auto s = q.stream;
@@ -418,8 +418,8 @@ struct DFly::Impl {
         lc_down<M><<<rank,128,0,s>>>(lc.down,vec,scale,low,lc.scales,i);
         if (mark) mark("LC_down",s);
         pack_mid<rank,128><<<M,128,0,s>>>(low,packed,scale,invalid);
-        const float* raw = i < 2 && q.first_two ? q.first_two+i*vocab : nullptr;
-        lc_out<M><<<vocab/32,128,0,s>>>(lc.out,vec,scale,base,winners.ptr,invalid,branches,raw);
+        const float* raw = i < q.raw_rows ? q.partial+i*vocab : nullptr;
+        lc_out<M><<<vocab/32,128,0,s>>>(lc.out,vec,scale,base,winners.ptr,invalid,branches,raw,alpha);
         if constexpr (B > 1)
             confidence<<<M,256,0,s>>>(hidden.ptr+i*width,low,lc.w_conf,lc.bias,output.ptr,i,work->row);
         else if (i+1 == queries)
@@ -451,16 +451,25 @@ struct DFly::Impl {
             decode(q,i,views[i],pos,mark);
         // Reuse the dead MLA reduction space. Read the live profile after
         // morph, not the initial placement at worker startup.
-        static_assert(mla::splits*mla::states >= 2*vocab);
-        if (fp32 && q.native && q.buf && beam == 1 && placement && placement->expert_profile == "en")
-            q.first_two = q.partial;
+        static_assert(mla::splits*mla::states >= queries*vocab);
+        // Multipliers on the learned slot scales, not replacements. Keep
+        // full early corrections for Han text; pool the sparse tail labels.
+        static constexpr float zh[queries] = {1,1,.875f,.75f,.75f,.75f,.75f};
+        const float* alpha = nullptr;
+        if (fp32 && q.native && q.buf && beam == 1 && placement) {
+            const auto& profile = placement->expert_profile;
+            if (profile == "zh") {
+                q.raw_rows = queries;
+                alpha = zh;
+            } else if (profile == "en") q.raw_rows = 2;
+        }
         q.draft(head,hidden.ptr,logits.ptr,true);
         if (mark) mark("head",s);
         if (q.buf) normalize<<<queries,256,0,s>>>(hidden.ptr,lc.hn,b.ptr);
         for (int i = 0; i < queries; ++i) {
             auto* h = hidden.ptr+i*width;
             if (q.buf) {
-                if (beam == 1) correction<1,1>(q,anchor,i,nullptr,mark);
+                if (beam == 1) correction<1,1>(q,anchor,i,nullptr,mark,alpha ? alpha[i] : .5f);
                 else if (beam == 2) {
                     if (!i) correction<2,1>(q,anchor,i,two->ptr,mark);
                     else correction<2,3>(q,anchor,i,two->ptr,mark);
@@ -531,7 +540,8 @@ Proposal DFly::propose(int anchor, const TargetPrefix& p, hipStream_t s, double*
     auto result = collect(s);
     if (impl_->beam == 1 && impl_->placement && impl_->device == 0) {
         const auto& profile = impl_->placement->expert_profile;
-        result.prose = profile == "zh" || profile == "en";
+        if (profile == "zh") result.text = Proposal::Text::zh;
+        if (profile == "en") result.text = Proposal::Text::en;
     }
     if (readback_us)
         *readback_us = std::chrono::duration<double,std::micro>(Clock::now()-start).count();
