@@ -799,6 +799,12 @@ int main(int argc, char** argv) try {
                     const bool thinking = agent_mode && oak_text && ids.size() >= 2048 && ids.back() == 120029;
                     workload = thinking ? "agent" : hints.classify(ids,words);
                     opt.policy = policy_for(workload,oak_text,p.gpu_slots[0] < 1024 && !lora0.active);
+                    // Spread a fresh Agent turn across both cards; reuse the local
+                    // bias on follow-ups with a retained prefix.
+                    if (thinking && !target.length()) {
+                        opt.policy.local = .12f;
+                        opt.policy.peer = .05f;
+                    }
                     // Agent on long DSA prefixes benefits from L65's wider proposals.
                     const bool prose = opt.policy.draft_mode != runtime::DraftMode::standard;
                     opt.wall_width = opt.span && oak_text && prose;
