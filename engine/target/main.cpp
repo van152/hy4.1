@@ -603,6 +603,7 @@ int main(int argc, char** argv) try {
         }
     }
     layout.reserve(budget,worker,text_worker,tiled);
+    if (oak_text && agent_mode && stack && cap == max_context) budget.pack_mla_k = pack_mla_k;
     Model model(catalog,budget);
     auto& p = model.placement();
     cout << R"({"load_s":)" << elapsed(start)/1e6 << R"(,"ranked":)" << !budget.expert_rank.empty();

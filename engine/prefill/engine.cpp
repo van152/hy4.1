@@ -254,6 +254,7 @@ struct Engine::Impl {
             MLA job{kv_b,view,q+b*size,gate+b*size,sink,prune ? selected.p : nullptr,
                     h,pos+1,
                     absorbed.p,splits.p,context.p,attention+b*size,keep};
+            job.k16 = w.m.placement().mla_k16;
 #ifdef HY4_TURBO_HIP
             if (turbo && (r.k >= 128 || (r.pos >= device_rows && r.k >= 32)))
                 matrix_attention(job,count,r.s);

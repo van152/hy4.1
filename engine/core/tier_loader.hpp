@@ -162,6 +162,7 @@ struct Budget {
     size_t extra_host_bytes = 0;  // non-overlapping runtime allocations to reserve
     ColdFormat cold_format = ColdFormat::w4;
     std::string cold_cache; // required only when materializing mixedbit
+    void (*pack_mla_k)(uint16_t*, int) = nullptr; // target only, after loading GPU0
 };
 
 struct LoadStats {
@@ -183,6 +184,7 @@ struct Placement {
     Topology topology = Topology::A0;
     size_t host_arena = 0, staging = 0, host_charge = 0; // charge includes reserve
     LoadStats load;
+    bool mla_k16 = false;
     ColdFormat cold_format = ColdFormat::w4;
 };
 

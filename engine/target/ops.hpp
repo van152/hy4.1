@@ -24,6 +24,8 @@ void swa_rope(float* q, const float* kv, void* cache, KVFormat format, int rows,
 void verify_fp8(Linear, const float*, float*, float* scratch, int k, Stream s);
 void bf_linear(BF weight, const float* x, float* y, int rows, int cols, int k,
                Stream s, BF bias = nullptr);
+constexpr int deferred_rows = 160;
+void rms_index(float* data, BF weight, int k, Stream s, float* history, const int* position);
 void rms(float* data, BF weight, int cols, int stride, int k, Stream s,
          float eps = 1.e-5f, const float* residual = nullptr);
 void rotate(float* data, int channels, int heads, const float* angles, int k, Stream s);

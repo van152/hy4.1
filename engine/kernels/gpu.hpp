@@ -31,8 +31,11 @@ void fp8_tokens(const float* x, float* y, int tokens, hipStream_t stream);
 void store_kv(void* dst, KVFormat format, int capacity, int pos, const float* rows,
               int count, hipStream_t stream);
 
+// In-place 8-row BF16 transpose; only the K submatrix is packed.
+void pack_mla_k(uint16_t* kv_b, int heads);
+
 struct MLA {
-    const uint16_t* kv_b;  // [H,192+256,512], untransposed BF16
+    const uint16_t* kv_b;  // [H,192+256,512] BF16; optional K16 layout below
     KVView cache;
     const float *query, *gate, *sink; // [H,256] (last 64 rotated), [H,256], [H]
     const int* ids;        // DSA: [batch,2048], -1 pads; SWA: null
@@ -41,6 +44,7 @@ struct MLA {
     int window = 512; // contiguous DSA prefix can use 2048 before pruning
     // Optional dense replay: position changes within the captured tile count.
     const int* position = nullptr;
+    bool k16 = false; // K is [192/8,512,8]; V unchanged
 };
 // One query. S = ceil(min(length,window)/64) for SWA, 32 for DSA.
 // For both selected and dense attention, batch queries end at p.length (inclusive

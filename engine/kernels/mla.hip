@@ -49,6 +49,47 @@ __global__ void store_rows(void* dst, KVFormat format, int capacity, int pos, co
     }
 }
 
+// Each block transposes eight complete rows in place. Contiguous 16-byte
+// fragments serve both the native GEMV lanes and the matrix K operand.
+__global__ void reorder_k(uint16_t* kv_b) {
+    __shared__ uint16_t tile[8][512];
+    auto w = kv_b+(blockIdx.y*448+blockIdx.x*8)*512;
+    int t = threadIdx.x;
+    #pragma unroll
+    for (int i = t; i < 4096; i += 256) tile[i/512][i%512] = w[i];
+    __syncthreads();
+    #pragma unroll
+    for (int i = t; i < 4096; i += 256) w[i] = tile[i%8][i/8];
+}
+
+using K8 = uint16_t __attribute__((ext_vector_type(8)));
+
+template<int B, bool Strip>
+__global__ void absorb_k16(MLA p, int queries) {
+    int h = blockIdx.y, col = blockIdx.x*64+threadIdx.x, base = blockIdx.z*B;
+    auto w = reinterpret_cast<const K8*>(p.kv_b+h*448*512);
+    auto q = p.query+(base*p.heads+h)*256;
+    float a[B]{};
+    #pragma unroll 2
+    for (int i = 0; i < 192/8; ++i) {
+        K8 v = w[i*512+col];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float weight = bf(v[j]);
+            #pragma unroll
+            for (int b = 0; b < B; ++b)
+                if (!Strip || base+b < queries) a[b] = fmaf(weight,q[b*p.heads*256+i*8+j],a[b]);
+        }
+    }
+    #pragma unroll
+    for (int b = 0; b < B; ++b) {
+        if (Strip && base+b >= queries) break;
+        auto y = p.absorbed+((base+b)*p.heads+h)*576;
+        y[col] = a[b];
+        if (!blockIdx.x) y[512+col] = q[b*p.heads*256+192+col];
+    }
+}
+
 // (q_nope W_K, q_rot). Leave the cache compressed throughout decode.
 template<int B>
 __global__ void absorb(MLA p) {
@@ -274,11 +315,16 @@ void attend(MLA p, int n, int queries, hipStream_t stream) {
 
 template<int B>
 void launch(MLA p, int n, hipStream_t stream) {
-    absorb<B><<<dim3(8,p.heads),64,0,stream>>>(p);
+    if (p.k16) absorb_k16<B,false><<<dim3(8,p.heads),64,0,stream>>>(p,B);
+    else absorb<B><<<dim3(8,p.heads),64,0,stream>>>(p);
     attend(p,n,B,stream);
     expand_value<B><<<p.heads*32,256,0,stream>>>(p);
 }
 } // namespace
+
+void pack_mla_k(uint16_t* kv_b, int heads) {
+    reorder_k<<<dim3(192/8,heads),256>>>(kv_b);
+}
 
 void store_kv(void* dst, KVFormat format, int capacity, int pos, const float* rows,
               int count, hipStream_t stream) {
@@ -298,7 +344,8 @@ void mla_tile(MLA p, int queries, hipStream_t stream) {
     int n = ((p.ids ? 2048 : std::min(end,p.window))+tile-1)/tile;
     p.length = end;
     int strips = (queries+strip-1)/strip;
-    absorb_strip<<<dim3(8,p.heads,strips),64,0,stream>>>(p,queries);
+    if (p.k16) absorb_k16<strip,true><<<dim3(8,p.heads,strips),64,0,stream>>>(p,queries);
+    else absorb_strip<<<dim3(8,p.heads,strips),64,0,stream>>>(p,queries);
     attend(p,n,queries,stream);
     expand_strip<<<dim3(p.heads*32,strips),256,0,stream>>>(p,queries);
 }

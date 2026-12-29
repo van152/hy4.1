@@ -317,9 +317,9 @@ __global__ void phrase_rows(const float* logits, Tokens ids, PhraseScore* out) {
     if (!t) out[b] = {peak,logf(mass),1+int(above)};
 }
 
-template<bool Copy = false>
+template<bool Copy = false, bool Save = false>
 __global__ void normalize(float* data, BF w, int cols, int stride, float eps, const float* residual,
-                          const float* src) {
+                          const float* src, float* history = nullptr, const int* position = nullptr) {
     int base = blockIdx.x*stride;
     auto x = data + base;
     const float* input = Copy ? src+base : x;
@@ -330,7 +330,13 @@ __global__ void normalize(float* data, BF w, int cols, int stride, float eps, co
         ss = fmaf(v,v,ss);
     }
     float inv = rsqrtf(reduce(ss)/cols+eps);
-    for (int i = threadIdx.x; i < cols; i += 256) x[i] = (input[i]*inv)*bf(w[i]);
+    int row = Save ? *position+blockIdx.x : 0;
+    for (int i = threadIdx.x; i < cols; i += 256) {
+        float v = (input[i]*inv)*bf(w[i]);
+        x[i] = v;
+        if constexpr (Save)
+            if (row < deferred_rows) history[row*width+i] = v;
+    }
 }
 
 __global__ void rotary(float* x, int channels, const float* table) {
@@ -502,6 +508,9 @@ void bf_linear(BF w, const float* x, float* y, int rows, int cols, int k, Stream
         auto tap = router_tap(w);
         if (tap.bank) sketch_gate<<<dim3(16,k),128,0,s>>>(tap,y);
     }
+}
+void rms_index(float* data, BF w, int k, Stream s, float* history, const int* position) {
+    normalize<false,true><<<k,256,0,s>>>(data,w,width,width,1.e-5f,nullptr,nullptr,history,position);
 }
 void rms(float* data, BF w, int cols, int stride, int k, Stream s, float eps, const float* residual) {
     normalize<false><<<k,256,0,s>>>(data,w,cols,stride,eps,residual,nullptr);

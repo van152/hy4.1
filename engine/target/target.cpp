@@ -120,6 +120,16 @@ struct Stage {
     const bool static_router = !std::getenv("HY4_PROMOTE_VII") &&
                                !std::getenv("HY4_COLD_RANK") && !std::getenv("HY4_SKETCH");
     bool matrix = false;
+    bool defer_index = false;
+    bool pending[layers]{};
+
+    // The 4K linear key cache fits both the first 160 normalized inputs
+    // and their projected keys. Never borrow space from a rolling cache.
+    float* deferred(int i) const {
+        constexpr int offset = 4096*128-deferred_rows*width;
+        static_assert(offset >= deferred_rows*128);
+        return cache.layer[i]->tokens.p+offset;
+    }
 
     Stage(Weights weights, int n, Config cfg, int lo, int hi, Routing& routes,
           const std::shared_ptr<runtime::Engram>& io)
@@ -130,6 +140,8 @@ struct Stage {
         hipDeviceProp_t prop{};
         HY4_HIP(hipGetDeviceProperties(&prop,w.device));
         matrix = !w.device && end == layers && !std::strncmp(prop.gcnArchName,"gfx1201",7);
+        defer_index = matrix && n == 4096 && !cfg.chunk && cfg.format == KVFormat::q8_0_v1 &&
+                      !LoraBank::instance(0).active;
     }
 
     HC hyper(const Run& r, const string& base, bool final = false) {
@@ -145,6 +157,19 @@ struct Stage {
     void index(const Run& r, int i, const string& p) {
         int end = r.pos+r.k;
         auto& state = *cache.layer[i];
+        if (defer_index) {
+            if (!r.pos) pending[i] = true;
+            if (pending[i]) {
+                if (end <= deferred_rows && !r.trace && !r.profile) return;
+                // Flush just the surviving prefix. After a flush, even rewinds
+                // below the threshold use eager keys until the next empty start.
+                if (r.pos) {
+                    Run prior{0,r.pos,r.s,nullptr,{}};
+                    state.index(prior,w,p,deferred(i),cache.group.p,a.keys.p);
+                }
+                pending[i] = false;
+            }
+        }
         auto next = state.index(r,w,p,a.mix.p,cache.group.p,a.keys.p);
         if (r.trace && i < 3) {
             int first = r.pos/4, complete = end/4-first;
@@ -239,6 +264,7 @@ struct Stage {
                         prune ? selection(i,b) : nullptr,h,length,
                         a.absorbed.p,a.splits.p,a.context.p,a.attention.p+b*size,
                         sparse ? 2048 : 512};
+                job.k16 = w.m.placement().mla_k16;
                 if (tiled) {
                     // Matrix attention takes the FIRST length, not the last.
                     // The head's scratch is idle and fits all probability rows.
@@ -274,7 +300,11 @@ struct Stage {
         r.timed(Profile::ihc,[&] {
             auto p = prefix(i);
             hc = hyper(r,p+"hc_attn_layer.hc_pre.hc_");
-            rms(a.mix.p,w.bf(p+"input_layernorm.weight",width),width,width,r.k,r.s);
+            auto norm = w.bf(p+"input_layernorm.weight",width);
+            // Replay must read the live device position, not the capture offset.
+            if (defer_index && cache.layer[i]->dsa)
+                rms_index(a.mix.p,norm,r.k,r.s,deferred(i),a.position.p);
+            else rms(a.mix.p,norm,width,width,r.k,r.s);
         });
         project(r,i,dynamic);
         return hc;
@@ -743,7 +773,7 @@ int Target::screen(const int* ids, int rows) {
     impl_->last = 0;
     try {
         auto& a = t.a;
-        embed(t.w.bf("model.embed_tokens.weight",vocab*width),tokens,a.streams.p,r.k,r.s);
+        embed(t.w.bf("model.embed_tokens.weight",vocab*width),tokens,a.streams.p,r.k,r.s,r.pos,a.position.p);
         for (int i = t.first; i < t.end; ++i) t.layer(r,i,nullptr);
         t.head(r);
         screen_mask(a.logits.p,tokens,a.rejected.p,r.k,r.s);

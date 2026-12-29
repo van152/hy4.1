@@ -1272,6 +1272,23 @@ struct Model::Impl {
         check_ram(plus(layout.host_arena,layout.staging),plus(budget.host_reserve,runtime));
         HY4_HIP(hipSetDevice(0));
         Pipeline(work,budget,layout,cores).run();
+        // The target owns this opt-in layout. Draft taps and expert panels
+        // retain their original checkpoint representation across morphs.
+        if (budget.pack_mla_k) {
+            HY4_HIP(hipSetDevice(0));
+            for (int i = budget.first_layer; i < budget.end_layer; ++i) {
+                auto name = "model.layers."+std::to_string(i)+".self_attn.kv_b_proj.weight";
+                auto& e = entries.at(name);
+                const auto& s = e.slices.at(0);
+                if (e.slices.size() != 1 || s.arena->device != 0 || e.tensor.dtype != DType::BF16 ||
+                    (s.bytes != 32*448*512*2 && s.bytes != 64*448*512*2))
+                    throw std::runtime_error("unsupported MLA packing: "+name);
+                budget.pack_mla_k(reinterpret_cast<uint16_t*>(s.arena->ptr+s.start),s.bytes/(448*512*2));
+            }
+            HY4_HIP(hipGetLastError());
+            HY4_HIP(hipStreamSynchronize(nullptr));
+            layout.mla_k16 = true;
+        }
         if (reclaim(budget)) map_embedding();
         prefer_resident();
         if (!mixed && !layout.expert_profile.empty()) index_panels(budget);

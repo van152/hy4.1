@@ -32,7 +32,7 @@ __device__ inline H bf8(const uint16_t* x) {
 
 // Q W_K and context W_V^T share a 16-query tile. The rotated query
 // channels bypass W_K, and the output gate follows W_V, as in mla_tile.
-template<bool Value>
+template<bool Value, bool K16 = false>
 __global__ void project(MLA p, int rows) {
     int h = blockIdx.y, l = threadIdx.x%16, part = threadIdx.x/16%2;
     int col = blockIdx.x*64+threadIdx.x/32*16+l;
@@ -49,8 +49,11 @@ __global__ void project(MLA p, int rows) {
             y = bf8(w+(192+col)*512+i);
         } else {
             x = half8(p.query+src*256+i);
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) y[j] = bf(w[(i+j)*512+col]);
+            if constexpr (K16) y = bf8(w+(i/8*512+col)*8);
+            else {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) y[j] = bf(w[(i+j)*512+col]);
+            }
         }
         acc = mm(x,y,acc);
     }
@@ -474,7 +477,8 @@ void matrix_attention(MLA p, int queries, hipStream_t s) {
         int keys = (valid+63)/64*64;
         int slices = p.ids ? n : 1;
         auto value = reinterpret_cast<H*>(p.parts)+slices*keys*72;
-        project<false><<<dim3(8,p.heads,(n+15)/16),128,0,s>>>(p,n);
+        if (p.k16) project<false,true><<<dim3(8,p.heads,(n+15)/16),128,0,s>>>(p,n);
+        else project<false><<<dim3(8,p.heads,(n+15)/16),128,0,s>>>(p,n);
         dim3 grid(keys/16,slices);
         if (p.cache.format == KVFormat::q8_0_v1) gather<true><<<grid,256,0,s>>>(p,keys,value,valid);
         else gather<false><<<grid,256,0,s>>>(p,keys,value,valid);
