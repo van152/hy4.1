@@ -6,6 +6,10 @@ if [[ -z ${PYTHON:-} && -x $root/.venv/bin/python ]]; then
     python=$root/.venv/bin/python
 fi
 
+if [[ -n ${HY4_PROFILE_FILE:-} && $HY4_PROFILE_FILE != /* ]]; then
+    export HY4_PROFILE_FILE="$PWD/$HY4_PROFILE_FILE"
+fi
+
 # The native loader and decode teams pin themselves. Don't pre-bind libgomp
 # to a single CPU with build/safe on the 12-core path.
 run_worker() {

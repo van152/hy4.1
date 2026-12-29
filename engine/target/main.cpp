@@ -340,13 +340,17 @@ std::vector<uint8_t> phrase_groups(const string& model) {
 
 // Only regular A0 W4 generation opts into approximate routing. Controls,
 // custom maps, check modes and mixedbit retain their original contract.
-DecodePolicy policy_for(const string& profile, bool oak_text = false, bool narrow = false) {
+DecodePolicy policy_for(const string& profile, bool oak_text = false, bool narrow = false,
+                        bool agent_turn = false) {
+    // An open thinking turn has its own verifier policy, even after a morph.
+    if (agent_turn) return {.38f,.42f,2.5f,.14f,.035f,true,false,9,.02f,true};
     // Tune both prompt and verification routes for the resident text worker.
     // In particular, too much local bias loses short code identifiers.
     if (oak_text) {
         // Long Q8 trades local panels for KV. Favor the remaining GPU0
         // experts during verification without biasing bulk prefill.
-        if (profile == "code") return {.32f,.38f,4,narrow ? .15f : .12f,narrow ? .01f : .035f,true};
+        if (profile == "code" || profile == "code_zh")
+            return {.32f,.38f,4,narrow ? .15f : .12f,narrow ? .01f : .035f,true};
         if (profile == "math") return {.30f,.34f,3,.13f,.035f,true,false,9,.02f};
         if (profile == "zh") return {.27f,.30f,5,narrow ? .15f : .12f,narrow ? .01f : .035f,true,true,10,.012f};
         if (profile == "en") return {.30f,.32f,4,.13f,.04f,true,true,10,.02f};
@@ -572,7 +576,7 @@ int main(int argc, char** argv) try {
                     cfg.format == KVFormat::q8_0_v1 && cfg.chunk && cfg.chunk%4 == 0;
     cfg.prefix = layout.prefix = layout.spare_rows() >= runtime::window;
     if (auto_slots) {
-        if (oak_text && cap == 4096) budget.base_slots = {1400,4150};
+        if (oak_text && cap == 4096) budget.base_slots = {1250,4150};
         if (oak_text && cap == 32768) budget.base_slots = {1280,4150};
         if (long_text) {
             // The full A0 cache grows on GPU0 only. Preserve the 32K
@@ -682,13 +686,13 @@ int main(int argc, char** argv) try {
                 if (const char* input = std::getenv("HY4_PRE_NORM")) opt.pre_norm = string(input) == "1";
                 // The extra long-context placement bias is tuned for the base
                 // model. Keep the balanced routing margins for adapted logits.
-                if (stack) opt.policy = policy_for(p.expert_profile,oak_text,
-                                                   p.gpu_slots[0] < 1024 && !lora0.active);
-                // Only the long Q8 text worker and an open Hy4.1 thinking turn.
-                // Keep bulk prefill, no-think code and profile morphs independent.
-                if (agent_mode && oak_text && stack && cap == max_context && p.expert_profile == "code" &&
-                    ids.size() >= 2048 && ids.back() == 120029) {
-                    opt.policy = {.38f,.42f,2.5f,.14f,.035f,true,false,9,.02f,true};
+                if (stack) {
+                    // DSA depends on the live prefix, not the reserved KV capacity.
+                    const bool thinking = agent_mode && oak_text && ids.size() >= 2048 && ids.back() == 120029;
+                    opt.policy = policy_for(p.expert_profile,oak_text,
+                                            p.gpu_slots[0] < 1024 && !lora0.active,thinking);
+                    // Graph captures are width-specific, not thinking-specific.
+                    opt.policy.all_widths = agent_mode && oak_text;
                 }
                 opt.margin = margin;
                 opt.words = words.data();

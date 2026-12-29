@@ -10,10 +10,12 @@ selected_routes and active_routes are [GPU0, VII, CPU] before/after pruning.
 import argparse
 import asyncio
 import json
+import os
 from pathlib import Path
 from time import perf_counter
 
-from .backend import Worker
+from .backend import PROFILES, Worker
+from .bench import memory_usage
 from .codec import EOS, HyCodec, parse
 from .parser import Parser
 from .sse_probe import MODEL
@@ -135,12 +137,14 @@ async def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("target")
     cli.add_argument("model")
-    cli.add_argument("--profile", choices=["code", "zh", "code_zh"], default="code")
+    cli.add_argument("--profile", choices=PROFILES, default=os.getenv("HY4_EXPERT_PROFILE", "code"))
     cli.add_argument("--context", type=int, default=6200)
     cli.add_argument("--cases", nargs="+", choices=TASKS, default=["bash"])
     cli.add_argument("--limit", type=int, default=1200)
     cli.add_argument("--fresh", action="store_true", help="independent cold prompts instead of a conversation")
     args = cli.parse_args()
+    if args.profile not in PROFILES:
+        cli.error("invalid HY4_EXPERT_PROFILE")
     if args.limit < 2 or args.limit >= 204800:
         cli.error("--limit must be between 2 and 204799")
     codec = HyCodec(args.model)
@@ -154,6 +158,7 @@ async def main():
                 del messages[1:]
             if not await turn(worker, codec, messages, name, args.limit, bool(i) and not args.fresh):
                 raise SystemExit("missing thinking, incomplete answer or unexpected tool call")
+        print(json.dumps(memory_usage(worker)), flush=True)
     finally:
         await worker.close()
 

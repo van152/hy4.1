@@ -11,6 +11,8 @@ Defaults: engine/target/build/target, code (Fib96 + LIS64), 4096.
   scripts/fast_bench.sh code 32768
   scripts/fast_bench.sh all 204800
   scripts/fast_bench.sh hard 204800
+  HY4_EXPERT_PROFILE=code_zh scripts/fast_bench.sh all 4096
+HY4_EXPERT_PROFILE pins residency across cases; unset switches tables by domain.
 Each prompt is fresh. "all" measures short outputs. "hard" prints full answers
 for manual review, including both languages for negation.
 HELP

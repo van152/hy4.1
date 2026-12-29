@@ -159,15 +159,13 @@ struct Stage {
         if (r.trace && i < 3) r.dump(tag(i)+"index_q",a.index_q.p,2048);
     }
 
-    bool matrix_profile() const {
+    bool matrix_decode() const {
         auto scope = DecodeScope::current;
-        const auto& profile = w.m.placement().expert_profile;
-        return matrix && !cache.image.height && scope && scope->policy.fast &&
-               (profile == "code" || profile == "math");
+        return matrix && !cache.image.height && scope && scope->policy.fast;
     }
 
     bool use_matrix(const Run& r) const {
-        return r.k >= 5 && !r.profile && !r.trace && matrix_profile();
+        return r.k >= 5 && !r.profile && !r.trace && matrix_decode();
     }
 
     void wide_linear(const Run& r, const string& path, const float* x, float* y, int rows, int cols) {
@@ -335,8 +333,8 @@ struct Stage {
         if (history) memory.add(r,i,*history,a.streams.p);
         bool decode = history && !r.profile && !r.trace;
         // Keep the FP32 and matrix captures disjoint across profile changes.
-        bool accelerated = matrix_profile();
-        bool repeated = DecodeScope::current && DecodeScope::current->policy.agent;
+        bool accelerated = matrix_decode();
+        bool repeated = DecodeScope::current && DecodeScope::current->policy.all_widths;
         auto fused = decode && graphs && accelerated && (r.k == batch || repeated)
                    ? &full[i][r.k-1] : nullptr;
         bool dynamic = decode && (fused || !cache.layer[i]->dsa);
