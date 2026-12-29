@@ -13,6 +13,46 @@ namespace {
     return (code & 128) ? -v : v;
 }
 
+// For b>=24, FP6Tile::aligned decodes codes 1..7 as b plus
+// {-16,-8,-4,0,2,4,6}; codes 8..31 are literal offsets. A shift
+// of 8 doubles all normal values, so nearest rounding only needs the
+// phase and the input offset in [-24,7]. Ties go to even codes.
+struct Rounding {
+    uint8_t lut[8][32]{};
+    static constexpr int value(int a) { return (8+(a&7)) << ((a>>3)-1); }
+    constexpr Rounding() {
+        constexpr int offsets[] = {-16,-8,-4,0,2,4,6,8};
+        for (int b = 32; b < 40; ++b) {
+            for (int i = 0; i < 32; ++i) {
+                int x = value(b-24+i), m = 0, error = x;
+                for (int j = 1; j <= 8; ++j) {
+                    int d = value(b+offsets[j-1])-x;
+                    if (d < 0) d = -d;
+                    if (d < error || (d == error && !(j&1))) {
+                        m = j;
+                        error = d;
+                    }
+                }
+                lut[b-32][i] = m;
+            }
+        }
+    }
+};
+__device__ __constant__ Rounding rounding{};
+
+// E4M3 subnormals only affect the first threshold at b=24..31.
+__device__ inline int code(int a, int b) {
+    if (a >= b+8) return a-b;
+    if (a < 8) return 2*a > b-16;
+    return rounding.lut[b&7][max(0,a-b+24)];
+}
+
+__device__ inline int expand(int m, int b) {
+    if (m >= 8) return b+m;
+    if (m >= 4) return b+2*(m-4);
+    return m ? b-(32>>m) : 0;
+}
+
 // Checkpoint chunks end on 128-value boundaries, not necessarily rows.
 // Each group is written directly into its final Wave32 tile.
 __global__ void compress(const uint8_t* src, uint8_t* dst, int groups, int start) {
@@ -20,30 +60,45 @@ __global__ void compress(const uint8_t* src, uint8_t* dst, int groups, int start
     int group = start+i/16, row = group/groups, g = group%groups;
     int tile = (row/16)*groups+g, r = row%16, j = i/2%8, lane = i%2*16+r;
     auto base = dst+tile*16*fp6_bytes;
-    float w[8], peak = 0;
+    int mag[8], peak = 0;
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
-        w[k] = fabsf(decode(src[i*8+k]));
-        peak = fmaxf(peak,w[k]);
+        mag[k] = src[i*8+k]&127;
+        peak = max(peak,mag[k]);
     }
     #pragma unroll
-    for (int d = 2; d; d /= 2) peak = fmaxf(peak,__shfl_xor(peak,d,4));
-    int e = peak ? int(ceilf(log2f(peak/30.f))) : 0;
-    float step = ldexpf(1.f,e);
-    if (!(i%4)) base[1536+4*r+j/2] = max(0,8*(e+8));
+    for (int d = 2; d; d /= 2) peak = max(peak,__shfl_xor(peak,d,4));
+
+    // Start with the aligned L69 codebook; only accept a strict group SSE
+    // improvement. Every smaller candidate must still represent the peak.
+    int offset = max(0,(peak&~7)-24);
+    float best = INFINITY;
+    for (int b = offset; b >= max(24,peak-31); --b) {
+        float err = 0;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            int a = mag[k];
+            float diff = decode(a)-decode(expand(code(a,b),b));
+            err = fmaf(diff,diff,err);
+        }
+        err += __shfl_xor(err,1,4);
+        err += __shfl_xor(err,2,4);
+        if (err < best) {
+            best = err;
+            offset = b;
+        }
+    }
+    if (!(i%4)) base[1536+4*r+j/2] = offset;
 
     unsigned low = 0, high = 0;
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
-        float a = w[k]/step;
-        float unit = a <= 8.f ? .5f : a <= 16.f ? 1.f : 2.f;
-        float v = nearbyintf(a/unit)*unit;
-        unsigned m = v <= 8.f ? v*2 : v <= 16.f ? v+8 : v*.5f+16;
-        // For e<=-8 the rounded E4M3 magnitude fits in five bits.
-        if (e <= -8) {
-            float x = v*step;
-            m = x < 1.f/64 ? unsigned(x*512) : (__float_as_uint(x)>>20)-960;
-        }
+        int a = mag[k];
+        unsigned m;
+        if (offset >= 24) m = code(a,offset);
+        else if (!offset || a >= offset+8) m = a-offset;
+        else if (offset == 16 && a < 16) m = nearbyintf(a*.25f);
+        else m = nearbyintf(a*.5f)-(offset == 16 ? 4 : 0);
         // Put sign next to the three low bits for byte-parallel expansion.
         unsigned nibble = (m&7) | ((src[i*8+k]&128)>>4);
         low |= nibble << ((k%4)*8+(k/4)*4);
