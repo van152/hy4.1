@@ -221,6 +221,9 @@ struct VerifyWall {
 // model. Learn unique host panels per *attempted* extra row, including rejects.
 // Estimate opportunity cost from committed throughput, excluding prefill.
 struct Forecast {
+    // A timing-dependent K change can switch projection arithmetic and route reuse.
+    // On Agent turns learn panel counts and hits, but keep the cost clocks fixed.
+    bool clock_free = false;
     double one = 300, extra = 200, price = .017, draft_ms = 4;
     void panels(size_t jobs, int rows) {
         if (rows == 1) one = .75*one + .25*jobs;
@@ -229,7 +232,7 @@ struct Forecast {
     OnlinePrior prior;
     double panel_ms = .14, fixed_ms = 40, row_ms = 4;
     void timing(const StepStats& s, int rows, double us) {
-        if (s.graph_build_us) return;
+        if (clock_free || s.graph_build_us) return;
         if (s.cold_jobs && s.cpu_us > 0)
             panel_ms = .75*panel_ms + .25*s.cpu_us/(1000*s.cold_jobs);
         if (us > s.cpu_us)
@@ -253,6 +256,7 @@ struct Forecast {
             // A sibling is a separate append, not another packed row.
             if (!r.leaf_hit) timing(r.stats,int(r.predictions.size()),r.verify_us);
         }
+        if (clock_free) return;
         if (r.drafted) draft_ms = .75*draft_ms + .25*r.draft_us/1000;
         if (r.wall_us > 0)
             price = .75*price + .25*std::clamp(1000*r.committed/r.wall_us,.001,.1);
@@ -321,6 +325,7 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
     };
     DecodeScope scope(opt.policy);
     Forecast forecast;
+    forecast.clock_free = opt.policy.agent;
     forecast.row_ms = opt.policy.row_ms;
     // Bulk prefill supplies no decode samples. Keep the wide Agent
     // prior, but don't charge 200 extra CPU panels for the first draft.

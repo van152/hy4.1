@@ -608,7 +608,7 @@ int main(int argc, char** argv) try {
     Monitor monitor;
     auto start = Clock::now();
     budget.topology = topo;
-    const auto agent = worker ? std::getenv("HY4_AGENT") : nullptr;
+    const auto agent = std::getenv("HY4_AGENT");
     if (agent && string(agent) != "0" && string(agent) != "1")
         throw std::invalid_argument("HY4_AGENT: 0 | 1");
     const bool agent_mode = agent && string(agent) == "1";
@@ -675,7 +675,7 @@ int main(int argc, char** argv) try {
         if (auto_slots) cfg.chunk = grouped ? 2*prefill::device_rows : 512;
         // Fixed residency need not force 128-row prefill. Stay below the
         // wide-batch DSA and route-trimming threshold for agent prompts.
-        else if (agent_mode && grouped) cfg.chunk = 512;
+        else if (worker && agent_mode && grouped) cfg.chunk = 512;
     }
     const bool tiled = oak_text && reclaim(budget) && cfg.policy != prefill::Policy::stream &&
                        (!turbo || string(turbo) == "1");
