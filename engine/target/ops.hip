@@ -77,6 +77,11 @@ __global__ void verify_reduce(const float* parts, float* y, int n, int stride) {
 }
 #endif
 
+__global__ void packet_words(uint32_t* dst, const uint32_t* src, unsigned count) {
+    unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
+    if (i < count) dst[i] = src[i];
+}
+
 // Coalesce the two small projections into one system-memory write.
 __global__ void route_packet(const float* packet, float* host, int scores) {
     int i = blockIdx.x*blockDim.x+threadIdx.x;
@@ -427,6 +432,13 @@ void verify_fp8(Linear a, const float* x, float* y, float* scratch, int k, Strea
 
 void score_phrase(const float* logits, Tokens ids, PhraseScore* out, int k, Stream s) {
     phrase_rows<<<k-1,256,0,s>>>(logits,ids,out);
+}
+
+void pull_packet(void* dst, const void* src, size_t bytes, Stream s) {
+    static_assert(sizeof(float) == sizeof(uint32_t) && sizeof(Job)%sizeof(uint32_t) == 0);
+    unsigned words = bytes/sizeof(uint32_t);
+    packet_words<<<(words+127)/128,128,0,s>>>(static_cast<uint32_t*>(dst),
+                                             static_cast<const uint32_t*>(src),words);
 }
 
 void publish_router(const float* packet, float* host, int k, Stream s) {
