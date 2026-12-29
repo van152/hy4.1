@@ -26,7 +26,7 @@ public:
     Proposal propose(int anchor, const BF* target_hidden, const Cache& cache,
                      hipStream_t stream = nullptr, int position = -1, Marker mark = nullptr);
     Proposal propose(int anchor, const TargetPrefix&, hipStream_t stream = nullptr,
-                     double* readback_us = nullptr);
+                     double* readback_us = nullptr, DraftMode mode = DraftMode::standard);
     // Graph-safe submission. Returned device result belongs to this instance;
     // inspect invalid before use. The caller must serialize reuse. A capture
     // binds all pointers, positions, the anchor, and the exact selection views.

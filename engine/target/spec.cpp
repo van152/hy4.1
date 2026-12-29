@@ -74,7 +74,7 @@ Generation generate(Target& target, const vector<int>& prompt, int count,
     if (!draft) return drive(target,prompt,count,{},options);
     Queue queue(target.tail());
     return drive(target,prompt,count,[&](int anchor, const runtime::TargetPrefix& p, double* us) {
-        return draft->propose(anchor,p,queue.s,us);
+        return draft->propose(anchor,p,queue.s,us,options.policy.draft_mode);
     },options);
 }
 

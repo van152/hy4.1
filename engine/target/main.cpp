@@ -422,6 +422,8 @@ DecodePolicy routes_for(const string& workload, bool oak_text, bool narrow) {
 
 DecodePolicy policy_for(const string& workload, bool oak_text = false, bool narrow = false) {
     auto policy = routes_for(workload,oak_text,narrow);
+    if (workload == "en") policy.draft_mode = runtime::DraftMode::en;
+    if (workload == "zh") policy.draft_mode = runtime::DraftMode::zh;
     policy.auto_prune = workload == "code" ? .25f : workload == "math" ? .15f : 0.f;
     return policy;
 }
@@ -661,7 +663,7 @@ int main(int argc, char** argv) try {
                     cfg.format == KVFormat::q8_0_v1 && cfg.chunk && cfg.chunk%4 == 0;
     cfg.prefix = layout.prefix = layout.spare_rows() >= runtime::window;
     if (auto_slots) {
-        if (oak_text && cap == 4096) budget.base_slots = {1250,4150};
+        if (oak_text && cap == 4096) budget.base_slots = {budget.pack_fp6 ? 1460u : 1250u,4150};
         if (oak_text && cap == 32768) budget.base_slots = {1280,4150};
         if (long_text) {
             // The full A0 cache grows on GPU0 only. Preserve the 32K
@@ -776,7 +778,7 @@ int main(int argc, char** argv) try {
                     workload = thinking ? "agent" : hints.classify(ids,words);
                     opt.policy = policy_for(workload,oak_text,p.gpu_slots[0] < 1024 && !lora0.active);
                     // Agent on long DSA prefixes benefits from L65's wider proposals.
-                    const bool prose = workload == "zh" || workload == "en";
+                    const bool prose = opt.policy.draft_mode != runtime::DraftMode::standard;
                     opt.wall_width = opt.span && oak_text && prose;
                     // Graph captures are width-specific, not thinking-specific.
                     opt.policy.all_widths = oak_text && (agent_mode || opt.wall_width);

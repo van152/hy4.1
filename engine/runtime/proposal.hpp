@@ -7,6 +7,8 @@
 namespace hy4::runtime {
 
 constexpr int queries = block-1;
+enum class DraftMode { standard, zh, en };
+
 struct Chain {
     int ids[queries];
     float confidence[queries];
@@ -23,7 +25,7 @@ struct BeamPath : Chain {
 struct Proposal : Chain {
     int beam;                    // zero-initialized = greedy
     BeamPath winner[queries];    // indexed by q-1, only for beam > 1
-    bool prose = false;          // host-side survival calibration for text profiles
+    bool prose = false;          // host-side survival calibration for prose requests
 };
 
 // Tail-device linear DSA views ending immediately before the anchor. A null selection
