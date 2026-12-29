@@ -223,37 +223,46 @@ __global__ void merge(MLA p, int n) {
     reinterpret_cast<float2*>(p.context+h*512)[t] = make_float2(a,b);
 }
 
+template<int B> constexpr int value_rows = B >= 3 ? 2 : 1;
+
 template<int B>
 __global__ void expand_value(MLA p) {
-    int lane = threadIdx.x%32, row = blockIdx.x*8+threadIdx.x/32;
+    constexpr int rows = value_rows<B>;
+    int lane = threadIdx.x%32, row = (blockIdx.x*8+threadIdx.x/32)*rows;
     int h = row/256;
     auto w = p.kv_b + (h*448+192+row%256)*512;
-    float s[B]{};
-    // Each step keeps B float2 inputs live. Full unroll spills on Wave64
-    // from B=3, and consumes 143 VGPRs at B=8 on Wave32. Keep the inner
-    // batch unrolled so every pair of weights is still loaded only once.
+    float s[rows][B]{};
+    // Load B context pairs once for adjacent outputs in the same head.
+    // Limit unroll to avoid spilling the live accumulators on Wave64.
     #pragma clang loop unroll_count(B <= 2 ? 8 : B <= 4 ? 4 : 2)
     for (int j = lane; j < 256; j += 32) {
-        auto v = pair(w,j);
+        float2 v[rows];
+        #pragma unroll
+        for (int r = 0; r < rows; ++r) v[r] = pair(w+r*512,j);
         #pragma unroll
         for (int b = 0; b < B; ++b) {
-            auto x = reinterpret_cast<const float2*>(p.context+(b*p.heads+h)*512);
-            s[b] = fmaf(v.x,x[j].x,fmaf(v.y,x[j].y,s[b]));
+            auto x = reinterpret_cast<const float2*>(p.context+(b*p.heads+h)*512)[j];
+            #pragma unroll
+            for (int r = 0; r < rows; ++r)
+                s[r][b] = fmaf(v[r].x,x.x,fmaf(v[r].y,x.y,s[r][b]));
         }
     }
     #pragma unroll
     for (int b = 0; b < B; ++b) {
-        float z = sum<32>(s[b]);
-        int i = b*p.heads*256+row;
-        if (!lane) p.output[i] = z*sigmoid(p.gate[i]);
+        #pragma unroll
+        for (int r = 0; r < rows; ++r) {
+            float z = sum<32>(s[r][b]);
+            int i = b*p.heads*256+row+r;
+            if (!lane) p.output[i] = z*sigmoid(p.gate[i]);
+        }
     }
 }
 
 void attend(MLA p, int n, int queries, hipStream_t stream) {
     dim3 grid(n,p.heads,queries);
-    // Only full verification tiles amortize the contiguous specialization.
-    // Before eviction, every valid logical index is its physical slot.
-    bool dense = queries == 8 && !p.ids && !p.position && p.length <= p.window;
+    // Before eviction every logical index is its physical slot, including
+    // short proposals. Each query still masks against its own length.
+    bool dense = queries <= max_batch && !p.ids && !p.position && p.length <= p.window;
     if (dense && p.cache.format == KVFormat::bf16) {
         if (n == 1) splits<false,true,Access::contiguous_bf16><<<grid,256,0,stream>>>(p);
         else splits<false,false,Access::contiguous_bf16><<<grid,256,0,stream>>>(p);
@@ -276,7 +285,7 @@ template<int B>
 void launch(MLA p, int n, hipStream_t stream) {
     absorb<B><<<dim3(8,p.heads),64,0,stream>>>(p);
     attend(p,n,B,stream);
-    expand_value<B><<<p.heads*32,256,0,stream>>>(p);
+    expand_value<B><<<p.heads*32/value_rows<B>,256,0,stream>>>(p);
 }
 } // namespace
 

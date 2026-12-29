@@ -19,7 +19,7 @@ string tag(int i) { return "L"+to_string(i)+"."; }
 // Only replay work with stage-owned addresses. MLA, sparse indexing and
 // all host dispatch decisions are made with the current positions.
 struct Segment {
-    bool warm = false;
+    int eager_runs = 0;
     int device = 0;
     hipGraphExec_t exec{};
     HC hc{};
@@ -27,11 +27,13 @@ struct Segment {
         if (exec) { (void)hipSetDevice(device); (void)hipGraphExecDestroy(exec); }
     }
     template<class F> HC run(const Run& r, F work) {
-        if (!warm) {
-            warm = true;
-            return work();
-        }
         if (!exec) {
+            // Prose is mostly K=1/2. Charging a whole graph build on the
+            // second wider proposal can cost more than all its replays.
+            auto scope = DecodeScope::current;
+            bool rare = scope && scope->policy.all_widths && !scope->policy.agent &&
+                        r.k >= 3 && r.k < batch;
+            if (eager_runs++ < (rare ? 6 : 1)) return work();
             auto start = Clock::now();
             HY4_HIP(hipGetDevice(&device));
             hipGraph_t graph{};

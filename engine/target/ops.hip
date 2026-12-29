@@ -67,13 +67,17 @@ __global__ void verify_mm(Linear a, const Pair* __restrict__ x, const float* sca
     for (int m = 0; m < 8; ++m)
         tile[t/16][m*16+r] = dot[m]*(s*scale[g*8+m]);
     __syncthreads();
-    float sum = 0;
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) sum += tile[2*j+t/128][t%128];
-    __syncthreads();
-    if (t >= 128) tile[0][t-128] = sum;
-    __syncthreads();
-    if (t < 128) parts[(blockIdx.y*8+t/16)*a.rows+row] = sum+tile[0][t];
+    // One owner per output. Keep the two ordered sums independent until
+    // the final add, without a second pass through shared memory.
+    if (t < 128) {
+        float hi = 0, lo = 0;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            hi += tile[2*j][t];
+            lo += tile[2*j+1][t];
+        }
+        parts[(blockIdx.y*8+t/16)*a.rows+row] = hi+lo;
+    }
 #endif
 }
 
@@ -144,11 +148,24 @@ __global__ void fp6_bulk(FP6Linear a, const Pair* __restrict__ x,
 #endif
 }
 
-__global__ void verify_reduce(const float* parts, float* y, int n, int stride) {
+template<class T>
+__global__ void verify_reduce(const T* parts, T* y, int n, int stride) {
     int i = blockIdx.x*blockDim.x+threadIdx.x;
-    float v = 0;
+    T v{};
+    // Only 1, 3, 8 or 16 stripes in the attention projections.
+    #pragma unroll 4
     for (int j = 0; j < n; ++j) v += parts[j*stride+i];
     y[i] = v;
+}
+
+void finish_verify(const float* parts, float* y, int n, int stride, int count, Stream s) {
+    // Wide gates can cover 64K or 128K elements. Four contiguous results
+    // per lane reduce the grid size without changing the order of stripes.
+    if (count >= 65536 && count%1024 == 0) {
+        using Vec = float __attribute__((ext_vector_type(4)));
+        verify_reduce<Vec><<<count/1024,256,0,s>>>(reinterpret_cast<const Vec*>(parts),
+                                                   reinterpret_cast<Vec*>(y),n,stride/4);
+    } else verify_reduce<float><<<count/256,256,0,s>>>(parts,y,n,stride);
 }
 #endif
 
@@ -338,29 +355,40 @@ __global__ void sketch_merge(RouterTap tap, const float* x) {
 }
 
 // Each subwave loads a full 128-channel stripe. Reuse it across verify slots.
-template<int B, bool Exact = true>
+// Adjacent BF16 output rows share one activation load for short proposals.
+template<int B, bool Exact = true, int Rows = 1>
 __global__ void project(BF w, const float* x, float* y, int rows, int cols, int k, BF bias) {
-    int lane = threadIdx.x%32, r = blockIdx.x*8+threadIdx.x/32;
+    int lane = threadIdx.x%32, r = (blockIdx.x*8+threadIdx.x/32)*Rows;
     x += blockIdx.y*B*cols;
     y += blockIdx.y*B*rows;
     k -= blockIdx.y*B;
-    float acc[B]{};
+    float acc[Rows][B]{};
     auto words = reinterpret_cast<const uint2*>(w + r*cols);
+    #pragma clang loop unroll_count(Rows)
     for (int i = lane; i < cols/4; i += 32) {
-        auto p = words[i];
-        float a = bf(p.x), b = bf(p.x>>16), c = bf(p.y), d = bf(p.y>>16);
+        uint2 weights[Rows];
+        #pragma unroll
+        for (int j = 0; j < Rows; ++j) weights[j] = words[j*(cols/4)+i];
         #pragma unroll
         for (int t = 0; t < B; ++t) {
             if (!Exact && t >= k) break;
             auto v = reinterpret_cast<const float4*>(x+t*cols)[i];
-            acc[t] = fmaf(a,v.x,fmaf(b,v.y,fmaf(c,v.z,fmaf(d,v.w,acc[t]))));
+            #pragma unroll
+            for (int j = 0; j < Rows; ++j) {
+                auto p = weights[j];
+                float a = bf(p.x), b = bf(p.x>>16), c = bf(p.y), d = bf(p.y>>16);
+                acc[j][t] = fmaf(a,v.x,fmaf(b,v.y,fmaf(c,v.z,fmaf(d,v.w,acc[j][t]))));
+            }
         }
     }
     #pragma unroll
-    for (int t = 0; t < B; ++t) {
-        if (!Exact && t >= k) break;
-        float z = sum<32>(acc[t]);
-        if (!lane) y[t*rows+r] = bias ? z+bf(bias[r]) : z;
+    for (int j = 0; j < Rows; ++j) {
+        #pragma unroll
+        for (int t = 0; t < B; ++t) {
+            if (!Exact && t >= k) break;
+            float z = sum<32>(acc[j][t]);
+            if (!lane) y[t*rows+r+j] = bias ? z+bf(bias[r+j]) : z;
+        }
     }
 }
 
@@ -396,6 +424,25 @@ __global__ void phrase_rows(const float* logits, Tokens ids, PhraseScore* out) {
     mass = reduce(mass);
     above = reduce(above);
     if (!t) out[b] = {peak,logf(mass),1+int(above)};
+}
+
+// The 3072-wide branch fits in twelve registers per lane. Keep the
+// same 256-thread reduction tree, including when adding a residual.
+template<int Cols>
+__global__ void normalize_width(float* x, BF w, int stride, float eps, const float* residual) {
+    int base = blockIdx.x*stride+threadIdx.x;
+    float v[Cols/256], ss = 0;
+    #pragma unroll
+    for (int j = 0; j < Cols/256; ++j) {
+        int i = base+256*j;
+        v[j] = x[i];
+        if (residual) v[j] += residual[i];
+        ss = fmaf(v[j],v[j],ss);
+    }
+    float inv = rsqrtf(reduce(ss)/Cols+eps);
+    #pragma unroll
+    for (int j = 0; j < Cols/256; ++j)
+        x[base+256*j] = (v[j]*inv)*bf(w[threadIdx.x+256*j]);
 }
 
 template<bool Copy = false>
@@ -498,8 +545,11 @@ void verify_fp8(Linear a, const float* x, float* y, float* scratch, int k, Strea
     auto scale = scratch+groups*512;
     auto parts = scale+groups*8;
     pack_verify<><<<groups,128,0,s>>>(x,data,scale,k);
-    verify_mm<<<dim3(a.rows/16,groups/8),256,0,s>>>(a,data,scale,parts);
-    verify_reduce<<<k*a.rows/256,256,0,s>>>(parts,y,groups/8,8*a.rows);
+    // With one stripe and eight live rows, the partial tile is already
+    // the entire result. Narrower tiles still need to discard padding.
+    bool direct = groups == 8 && k == 8;
+    verify_mm<<<dim3(a.rows/16,groups/8),256,0,s>>>(a,data,scale,direct ? y : parts);
+    if (!direct) finish_verify(parts,y,groups/8,8*a.rows,k*a.rows,s);
 #else
     (void)scratch;
     fp8_linear(a,x,y,k,s);
@@ -529,7 +579,7 @@ void fp6_linear(FP6Linear a, const float* x, float* y, float* scratch, int k, St
         int rows = std::min(k,8), count = rows*a.rows;
         pack_verify<><<<groups,128,0,s>>>(x,data,scale,rows);
         fp6_mm<<<dim3(a.rows/16,groups/8),256,0,s>>>(a,data,scale,parts,rows);
-        verify_reduce<<<count/256,256,0,s>>>(parts,y,groups/8,count);
+        finish_verify(parts,y,groups/8,count,count,s);
         x += rows*a.cols;
         y += count;
     }
@@ -603,7 +653,11 @@ void bf_linear(BF w, const float* x, float* y, int rows, int cols, int k, Stream
     // Decode verification is never wider than eight. Specialize the
     // live width so short proposals do not reserve eight accumulators
     // and test the tail inside every 128-channel stripe.
-    switch (k) {
+    if (rows == width && k >= 2 && k <= 4) {
+        if (k == 2) project<2,true,2><<<rows/16,256,0,s>>>(w,x,y,rows,cols,k,bias);
+        if (k == 3) project<3,true,2><<<rows/16,256,0,s>>>(w,x,y,rows,cols,k,bias);
+        if (k == 4) project<4,true,2><<<rows/16,256,0,s>>>(w,x,y,rows,cols,k,bias);
+    } else switch (k) {
     case 1: project<1><<<rows/8,256,0,s>>>(w,x,y,rows,cols,k,bias); break;
     case 2: project<2><<<rows/8,256,0,s>>>(w,x,y,rows,cols,k,bias); break;
     case 3: project<3><<<rows/8,256,0,s>>>(w,x,y,rows,cols,k,bias); break;
@@ -624,7 +678,13 @@ void bf_linear(BF w, const float* x, float* y, int rows, int cols, int k, Stream
     }
 }
 void rms(float* data, BF w, int cols, int stride, int k, Stream s, float eps, const float* residual) {
-    normalize<false><<<k,256,0,s>>>(data,w,cols,stride,eps,residual,nullptr);
+    if (k <= max_batch && cols == width)
+        normalize_width<width><<<k,256,0,s>>>(data,w,stride,eps,residual);
+    else if (k <= max_batch && cols == 1024)
+        normalize_width<1024><<<k,256,0,s>>>(data,w,stride,eps,residual);
+    else if (k <= max_batch && cols == 512)
+        normalize_width<512><<<k,256,0,s>>>(data,w,stride,eps,residual);
+    else normalize<false><<<k,256,0,s>>>(data,w,cols,stride,eps,residual,nullptr);
 }
 void head_norm(const float* src, float* dst, BF w, int k, Stream s) {
     normalize<true><<<k,256,0,s>>>(dst,w,width,width,1.e-5f,nullptr,src);
