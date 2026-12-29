@@ -93,6 +93,8 @@ public:
 struct VerifyCost {
     double tokens_per_ms, bytes_per_ms = 46.4443e6;  // L1 DDR proxy, not wall
     double cold_bytes[block]{}, other_ms[block]{};
+    double wall_ms[block]{};  // includes overlapped cold work
+    double committed = 0, elapsed_ms = 0;
     double draft_ms = 0;  // optional causal forecast, only before calling DFly
     bool maximize_rate = false;  // requires an absolute (not marginal) time forecast
 
@@ -105,6 +107,15 @@ struct VerifyCost {
             bytes = 41*384*seen*3649536;
             seen += (1-seen)*(1-rho)*p;
         }
+    }
+
+    double verify(int i) const {
+        return wall_ms[i] > 0 ? wall_ms[i] : other_ms[i]+cold_bytes[i]/bytes_per_ms;
+    }
+
+    // Compare entire runs, not the average of a fast and a slow round.
+    double rate(double reward, double ms) const {
+        return (committed+reward)/(elapsed_ms+ms);
     }
 
     // Conditional acceptance -> prefix survival -> argmax R_v - lambda*T_v.
@@ -136,6 +147,31 @@ struct VerifyCost {
     }
 };
 
+// Per request. The next call has no logits yet: use only the completed
+// draft's first-slot confidence and its realized bonus. A skipped call
+// supplies no label. Probe again after a short, bounded dry spell.
+struct SpanGate {
+    double bonus = 1, confidence = 1;
+    int misses = 0, skipped = 0;
+
+    void observe(int extra, float w, double logp, bool first_hit) {
+        bonus = .5*bonus + .5*std::min(extra,3);
+        confidence = .5*confidence + .5*std::sqrt(w*std::exp(std::min(0.,logp)));
+        misses = first_hit ? 0 : misses+1;
+        skipped = 0;
+    }
+
+    bool skip(const VerifyCost& cost, const SuffixMatch& m) {
+        if (misses < 2 || m.order >= 3 || skipped >= std::min(3,misses-1)) return false;
+        // Relative to an undrafted anchor, charge the launch and the
+        // first extra verifier row, not the whole K2 pass again.
+        double premium = cost.draft_ms + std::max(0.,cost.verify(1)-cost.verify(0));
+        if ((bonus+.25*confidence)*cost.verify(0) >= premium) return false;
+        ++skipped;
+        return true;
+    }
+};
+
 // Illustrative bins, NOT measured probabilities. Substitute held-out per-slot
 // risk-set estimates for the domain. Set suffix=0 to disable bypass.
 struct HybridPrior {
@@ -150,6 +186,7 @@ struct HybridPlan {
     int ids[block]{}, rows = 1;  // ids[0] is anchor; only [0,rows) is live
     int order = 0, shared = 0, agreement = 0;
     bool drafted = false;        // true even for DFly then rows=1
+    bool gated = false;
     int injected = 0;            // verifier rows supplied by a history span
 
     // Rerank AFTER selecting V using the unpruned greedy control. Do not
@@ -235,7 +272,7 @@ inline bool protocol(int id) {
 template<class Draft, class Prior>
 HybridPlan span_plan(const SuffixIndex& history, int anchor, const VerifyCost& cost,
                      Draft&& draft, int limit, bool bypass, const Piece* pieces,
-                     const Prior& prior) {
+                     const Prior& prior, SpanGate* gate = nullptr) {
     HybridPlan out;
     out.ids[0] = anchor;
     if (limit == 1 || !(SuffixIndex::text(anchor) || protocol(anchor))) return out;
@@ -251,10 +288,14 @@ HybridPlan span_plan(const SuffixIndex& history, int anchor, const VerifyCost& c
         return out;
     }
 
+    if (gate && !copy && !protocol(anchor) && gate->skip(cost,m)) {
+        out.gated = true;
+        return out;
+    }
     auto d = draft(anchor);
     out.drafted = true;
     auto rate = [&](int q, double reward) {
-        return reward/(cost.draft_ms+cost.other_ms[q]+cost.cold_bytes[q]/cost.bytes_per_ms);
+        return cost.rate(reward,cost.draft_ms+cost.verify(q));
     };
     double best = rate(0,1), reward = 1;
     for (int q = 1; q < limit; ++q) {
