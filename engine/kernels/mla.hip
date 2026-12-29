@@ -119,18 +119,32 @@ __global__ void expand_strip(MLA p, int queries) {
     }
 }
 
-template<bool Sparse, bool Single = false, Access A = Access::indirect>
+// One logical wave, with absent splits padded by (-inf, 0). The sink
+// participates in the global denominator only, never in a tile's mass.
+__device__ inline float merge_weight(float sink, float origin, float mass) {
+    float peak = max32(fmaxf(sink,origin));
+    float z = expf(origin-peak);
+    float total = sum<32>(mass*z);
+    return z / (__shfl(total,0,32)+expf(sink-peak));
+}
+
+template<bool Sparse, bool Single = false, Access A = Access::indirect, bool Two = false>
 __global__ void splits(MLA p) {
     __shared__ float factor;
     __shared__ int slot[tile];
-    __shared__ float prob[tile];
-    int h = blockIdx.z*p.heads+blockIdx.y, rank = blockIdx.x, t = threadIdx.x, lane = t%32;
-    auto out = p.parts + (h*gridDim.x+rank)*514;
+    __shared__ float scores[Two ? 2 : 1][tile];
+    __shared__ float peaks[2], masses[2], weights[2];
+    int h = blockIdx.z*p.heads+blockIdx.y;
+    int rank = Two ? threadIdx.x/256 : blockIdx.x;
+    int t = Two ? threadIdx.x%256 : threadIdx.x, lane = t%32;
+    auto prob = scores[Two ? rank : 0];
+    auto out = Two ? nullptr : p.parts + (h*gridDim.x+rank)*514;
     int length = p.length-int(gridDim.z-1-blockIdx.z);
     if constexpr (!Sparse) {
         if (p.position) length = *p.position+1;
     }
     constexpr bool dense = A == Access::contiguous_bf16 || A == Access::contiguous_q8;
+    static_assert(!Two || (dense && !Single && !Sparse));
     constexpr bool full = A == Access::ring_bf16;
     int valid = min(tile,max(0,length-rank*tile));
     if constexpr (!dense) {
@@ -151,7 +165,7 @@ __global__ void splits(MLA p) {
         float s = 0;
         if (id >= 0) {
             // Three-way unrolling spills on gfx906 in the bundled build.
-            #pragma unroll 2
+            #pragma clang loop unroll_count(Two ? 9 : 2)
             for (int d = 0; d < 288; d += 32) {
                 int j = lane+d;
                 auto k = cached<A>(p,id,j);
@@ -176,6 +190,9 @@ __global__ void splits(MLA p) {
                 float sink = p.sink[blockIdx.y], hi = fmaxf(sink,peak);
                 float z = expf(peak-hi);
                 factor = z / (__fmul_rn(denom,z)+expf(sink-hi));
+            } else if constexpr (Two) {
+                peaks[rank] = peak;
+                masses[rank] = denom;
             } else {
                 out[512] = peak;
                 out[513] = denom;
@@ -183,6 +200,13 @@ __global__ void splits(MLA p) {
         }
     }
     __syncthreads();
+    if constexpr (Two) {
+        if (threadIdx.x < 32) {
+            float w = merge_weight(p.sink[blockIdx.y],t < 2 ? peaks[t] : -INFINITY,
+                                   t < 2 ? masses[t] : 0.f);
+            if (t < 2) weights[t] = w;
+        }
+    }
     float a = 0, b = 0;
     int count = dense ? valid : Single ? min(tile,min(length,p.window)) : tile;
     #pragma clang loop unroll_count(A == Access::indirect ? 1 : 4)
@@ -193,7 +217,18 @@ __global__ void splits(MLA p) {
             b = fmaf(prob[i],v.y,b);
         }
     }
-    if constexpr (Single)
+    if constexpr (Two) {
+        // Only rank 1 crosses LDS. Keep rank 0 in registers and retain
+        // merge's exact FMA order even when the second tile is empty.
+        __shared__ float2 second[256];
+        if (rank) second[t] = make_float2(a,b);
+        __syncthreads();
+        if (!rank) {
+            a = fmaf(weights[1],second[t].x,fmaf(weights[0],a,0.f));
+            b = fmaf(weights[1],second[t].y,fmaf(weights[0],b,0.f));
+            reinterpret_cast<float2*>(p.context+h*512)[t] = make_float2(a,b);
+        }
+    } else if constexpr (Single)
         reinterpret_cast<float2*>(p.context+h*512)[t] = make_float2(factor*a,factor*b);
     else
         reinterpret_cast<float2*>(out)[t] = make_float2(a,b);
@@ -208,10 +243,7 @@ __global__ void merge(MLA p, int n) {
     if (t < 32) {
         float sink = p.sink[h%p.heads];
         float origin = t < n ? parts[t*514+512] : -INFINITY;
-        float peak = max32(fmaxf(sink,origin));
-        float z = expf(origin-peak);
-        float total = sum<32>(t < n ? parts[t*514+513]*z : 0.f);
-        factor[t] = z / (__shfl(total,0,32)+expf(sink-peak));
+        factor[t] = merge_weight(sink,origin,t < n ? parts[t*514+513] : 0.f);
     }
     __syncthreads();
     float a = 0, b = 0;
@@ -250,8 +282,21 @@ __global__ void expand_value(MLA p) {
 }
 
 void attend(MLA p, int n, int queries, hipStream_t stream) {
+    // Before eviction, two contiguous tiles fit in one CTA per query/head.
+    // No parts traffic or standalone merge; earlier queries may mask tile 1.
+    if (n == 2 && queries <= max_batch && !p.ids && !p.position && p.length <= p.window) {
+        dim3 pair_grid(1,p.heads,queries);
+        if (p.cache.format == KVFormat::bf16) {
+            splits<false,false,Access::contiguous_bf16,true><<<pair_grid,512,0,stream>>>(p);
+            return;
+        }
+        if (p.cache.format == KVFormat::q8_0_v1) {
+            splits<false,false,Access::contiguous_q8,true><<<pair_grid,512,0,stream>>>(p);
+            return;
+        }
+    }
     dim3 grid(n,p.heads,queries);
-    // Only full verification tiles amortize the contiguous specialization.
+    // Only full verification tiles amortize the contiguous specialization for other sizes.
     // Before eviction, every valid logical index is its physical slot.
     bool dense = queries == 8 && !p.ids && !p.position && p.length <= p.window;
     if (dense && p.cache.format == KVFormat::bf16) {
