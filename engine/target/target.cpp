@@ -33,7 +33,7 @@ struct Segment {
             auto scope = DecodeScope::current;
             bool rare = scope && scope->policy.all_widths && !scope->policy.agent &&
                         r.k >= 3 && r.k < batch;
-            if (eager_runs++ < (rare ? 6 : 1)) return work();
+            if (eager_runs++ < (rare ? scope->policy.wide_warmup : 1)) return work();
             auto start = Clock::now();
             HY4_HIP(hipGetDevice(&device));
             hipGraph_t graph{};

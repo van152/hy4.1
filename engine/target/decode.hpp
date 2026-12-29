@@ -69,6 +69,7 @@ struct DecodePolicy {
     bool agent = false, all_widths = false;
     float auto_prune = 0;
     runtime::DraftMode draft_mode = runtime::DraftMode::standard;
+    int wide_warmup = 6;
 };
 
 // The launcher owns one synchronous decode at a time. Routing and score

@@ -799,15 +799,19 @@ int main(int argc, char** argv) try {
                     const bool thinking = agent_mode && oak_text && ids.size() >= 2048 && ids.back() == 120029;
                     workload = thinking ? "agent" : hints.classify(ids,words);
                     opt.policy = policy_for(workload,oak_text,p.gpu_slots[0] < 1024 && !lora0.active);
-                    // Spread a fresh Agent turn across both cards; reuse the local
-                    // bias on follow-ups with a retained prefix.
-                    if (thinking && !target.length()) {
+                    // Let the VII carry more routes on expanded Z0 placements.
+                    // Keep the local bias on cached Agent follow-ups.
+                    const bool expanded = oak_text && cap == 4096 && p.z0_savings && p.fp6_savings &&
+                                          p.gpu_slots[0] >= 1024;
+                    if ((p.z0_savings && thinking && !target.length()) ||
+                        (expanded && (workload == "zh" || workload == "math"))) {
                         opt.policy.local = .12f;
                         opt.policy.peer = .05f;
                     }
                     // Agent on long DSA prefixes benefits from L65's wider proposals.
                     const bool prose = opt.policy.draft_mode != runtime::DraftMode::standard;
                     opt.wall_width = opt.span && oak_text && prose;
+                    if (expanded && prose) opt.policy.wide_warmup = 16;
                     // Graph captures are width-specific, not thinking-specific.
                     opt.policy.all_widths = oak_text && (agent_mode || opt.wall_width);
                 }
