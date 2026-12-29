@@ -238,6 +238,7 @@ struct Quant {
     bool native;
     float* partial;
     int* invalid;
+    float* first_two = nullptr;
 
     // Reuse is valid only for FFN up immediately after gate (same input).
     void draft(Linear a, const BF* x, BF* y, bool head = false, bool reuse = false) const {
@@ -250,7 +251,7 @@ struct Quant {
             int groups = a.k/128;
             if (head) {
                 pack_a<true><<<groups,128,0,stream>>>(x,packed,scales,nullptr,groups,invalid);
-                mm8<true,4><<<a.n/16,128,0,stream>>>(a,packed,scales,y);
+                mm8<true,4><<<a.n/16,128,0,stream>>>(a,packed,scales,y,first_two);
             } else {
                 if (!reuse) {
                     peaks<<<queries*a.k/1024,256,0,stream>>>(x,parts);

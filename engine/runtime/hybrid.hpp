@@ -263,11 +263,14 @@ HybridPlan span_plan(const SuffixIndex& history, int anchor, const VerifyCost& c
         if (!(SuffixIndex::text(id) || (d.beam == 1 && protocol(id))) || !std::isfinite(path.logp)) break;
         // Discount saturated LC peaks after actual misses in the same
         // confidence band, including the label at a clipped boundary.
-        double survival = std::exp(1.2*path.logp);
+        // On free-form text, saturated confidence often survives a wrong
+        // first token. Charge the full empirical prior before buying its tail.
+        double survival = std::exp((d.prose ? 1.75 : 1.2)*path.logp);
         bool agrees = m.order >= 2;
         for (int j = 0; j < q; ++j) {
             agrees = agrees && j < m.n && path.ids[j] == m.ids[j];
-            survival *= std::sqrt(prior(j,path.confidence[j],agrees));
+            double p = prior(j,path.confidence[j],agrees);
+            survival *= d.prose ? p : std::sqrt(p);
         }
         reward += survival;
         double score = rate(q,reward);

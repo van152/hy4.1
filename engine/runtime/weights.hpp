@@ -19,6 +19,7 @@ public:
         return static_cast<const BF*>(get(name, DType::BF16, {n}));
     }
     int device() const { return device_; }
+    const Placement* placement() const { return resident_ ? &resident_->placement() : nullptr; }
     size_t bytes() const { return bytes_; }
 
 private:

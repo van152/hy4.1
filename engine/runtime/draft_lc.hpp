@@ -128,7 +128,7 @@ __global__ void lc_down(Linear down, const H8* x, const float* scale, BF* low,
 
 template<int M>
 __global__ void lc_out(Linear a, const H8* x, const float* scale, BF* logits,
-                       unsigned* winners, int* invalid, BF* candidates) {
+                       unsigned* winners, int* invalid, BF* candidates, const float* raw) {
     int t = threadIdx.x, row = blockIdx.x*32+t/4;
     auto p = static_cast<const uint4*>(a.weight)[row*4+t%4];
     int j = (t%4)*4;
@@ -141,14 +141,22 @@ __global__ void lc_out(Linear a, const H8* x, const float* scale, BF* logits,
         v += __shfl_xor(v,2,4);
         v += __shfl_xor(v,1,4);
         if (!(t%4)) {
-            float delta = round_bf(v*(w*scale[m]));
-            BF y = bf(base+delta);
+            float delta = v*(w*scale[m]);
+            // For English prose, temper the first two learned residuals.
+            // Rank before rounding; the probability buffer remains BF16.
+            float score = raw ? raw[row]+.5f*delta : base+round_bf(delta);
+            BF y = bf(score);
             if (!isfinite(fp(y))) atomicExch(invalid,1);
             if (m+1 < M) candidates[m*vocab+row] = y;
             else {
                 logits[row] = y;
                 // Signed BF16 -> monotone unsigned, treating +/-0 identically.
                 unsigned order = (y&0x8000) ? 0x8000-(y&0x7fff) : 0x8000+y;
+                if (raw) {
+                    // best_id reduces via float, so retain 24 exact key bits.
+                    unsigned bits = __float_as_uint(score);
+                    order = ((bits&0x80000000u) ? ~bits : bits^0x80000000u) >> 8;
+                }
                 key = (order<<5) | (31-t/4);
             }
         }
