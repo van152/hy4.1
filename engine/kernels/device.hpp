@@ -14,6 +14,18 @@ __device__ inline float sum(float x) {
     return x;
 }
 
+// The RMS tree is eight 32-lane sums followed by a zero-padded wave.
+__device__ inline float reduce256(float x) {
+    __shared__ float part[8];
+    int lane = threadIdx.x%32;
+    float a = sum<32>(x);
+    if (!lane) part[threadIdx.x/32] = a;
+    __syncthreads();
+    float total = sum<32>(lane < 8 ? part[lane] : 0.f);
+    __syncthreads();
+    return __shfl(total,0,32);
+}
+
 __device__ inline float max32(float x) {
     #pragma unroll
     for (int d = 16; d; d /= 2) x = fmaxf(x, __shfl_down(x,d,32));

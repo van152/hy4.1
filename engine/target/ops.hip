@@ -283,17 +283,6 @@ __global__ void project(BF w, const float* x, float* y, int rows, int cols, int 
     }
 }
 
-__device__ float reduce(float x) {
-    __shared__ float part[8];
-    int lane = threadIdx.x%32;
-    float a = sum<32>(x);
-    if (!lane) part[threadIdx.x/32] = a;
-    __syncthreads();
-    float total = sum<32>(lane < 8 ? part[lane] : 0.f);
-    __syncthreads();
-    return __shfl(total,0,32);
-}
-
 // Score the proposed continuation under its own causal prefix. Normalize
 // relative to that candidate. Clipping only affects already-ineligible gaps.
 __global__ void phrase_rows(const float* logits, Tokens ids, PhraseScore* out) {
@@ -312,8 +301,8 @@ __global__ void phrase_rows(const float* logits, Tokens ids, PhraseScore* out) {
     if (!(t%32)) peaks[t/32] = peak;
     __syncthreads();
     peak = max32(t%32 < 8 ? peaks[t%32] : 0.f);
-    mass = reduce(mass);
-    above = reduce(above);
+    mass = reduce256(mass);
+    above = reduce256(above);
     if (!t) out[b] = {peak,logf(mass),1+int(above)};
 }
 
@@ -329,7 +318,7 @@ __global__ void normalize(float* data, BF w, int cols, int stride, float eps, co
         if (!Copy && residual) x[i] = v += residual[base+i];
         ss = fmaf(v,v,ss);
     }
-    float inv = rsqrtf(reduce(ss)/cols+eps);
+    float inv = rsqrtf(reduce256(ss)/cols+eps);
     for (int i = threadIdx.x; i < cols; i += 256) x[i] = (input[i]*inv)*bf(w[i]);
 }
 
@@ -393,11 +382,11 @@ __global__ void add_memory(float* streams, float* delta, const float* key, const
     int base = blockIdx.x*width;
     float ss = 0;
     for (int i = threadIdx.x; i < width; i += 256) ss = fmaf(x[i],x[i],ss);
-    float inv = rsqrtf(reduce(ss)/width+FLT_EPSILON);
+    float inv = rsqrtf(reduce256(ss)/width+FLT_EPSILON);
     float dot = 0;
     for (int i = threadIdx.x; i < width; i += 256)
         dot = fmaf((x[i]*inv)*bf(query_norm[i]), key[base+i], dot);
-    float z = reduce(dot)*rsqrtf(float(width));
+    float z = reduce256(dot)*rsqrtf(float(width));
     float g = sigmoid(z == 0.f ? 0.f : copysignf(sqrtf(fmaxf(fabsf(z),1.e-6f)),z));
     for (int i = threadIdx.x; i < width; i += 256) {
         float v = value[base+i];

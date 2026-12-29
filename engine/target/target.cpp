@@ -118,7 +118,9 @@ struct Stage {
     // RouterTap can update its frame and owner map between launches.
     const bool static_router = !std::getenv("HY4_PROMOTE_VII") &&
                                !std::getenv("HY4_COLD_RANK") && !std::getenv("HY4_SKETCH");
-    bool matrix = false;
+    bool matrix = false, native_edges = false;
+    // Ordinary SWA captures include the pre-HC, bridged captures do not.
+    Tile edge_swa[layers][batch];
 
     Stage(Weights weights, int n, Config cfg, int lo, int hi, Routing& routes,
           const std::shared_ptr<runtime::Engram>& io)
@@ -131,10 +133,14 @@ struct Stage {
         matrix = !w.device && end == layers && !std::strncmp(prop.gcnArchName,"gfx1201",7);
     }
 
-    HC hyper(const Run& r, const string& base, bool final = false) {
+    HC bind_hc(const string& base, bool final = false) {
         int rows = final ? 4 : 8;
-        HC hc{w.fp(base+"fn",rows*4*width),w.fp(base+"base",rows),w.fp(base+"scale",rows/4),
-              a.streams.p,a.partial.p,final ? nullptr : a.post.p,a.mix.p};
+        return {w.fp(base+"fn",rows*4*width),w.fp(base+"base",rows),w.fp(base+"scale",rows/4),
+                a.streams.p,a.partial.p,final ? nullptr : a.post.p,a.mix.p};
+    }
+
+    HC hyper(const Run& r, const string& base, bool final = false) {
+        auto hc = bind_hc(base,final);
         hc_pre(hc,r.k,r.s);
         return hc;
     }
@@ -247,14 +253,23 @@ struct Stage {
         }
     }
 
-    HC post_attention(const Run& r, int i, HC hc) {
+    HC seam(const Run& r, int next, bool ffn, BF first) {
+        auto base = prefix(next);
+        auto hc = bind_hc(base+(ffn ? "hc_attn_layer.hc_pre.hc_" : "hc_mlp_layer.hc_pre.hc_"));
+        auto last = w.bf(base+(ffn ? "input_layernorm.weight" : "post_attention_layernorm.weight"),width);
+        hc_edge(hc,a.branch.p,ffn ? a.shared.p : nullptr,a.streams.p,first,last,r.k,r.s);
+        return hc;
+    }
+
+    HC post_attention(const Run& r, int i, HC hc, bool edge) {
         bool sparse = cache.layer[i]->dsa;
         int size = (sparse ? 32 : 64)*256;
         auto p = prefix(i)+"self_attn.";
         r.timed(sparse ? Profile::dsa_proj : Profile::swa_proj,[&] {
             wide_linear(r,p+"o_proj",a.attention.p,a.branch.p,width,size);
-            rms(a.branch.p,w.bf(p+"post_proj_norm.weight",width),width,width,r.k,r.s);
+            if (!edge) rms(a.branch.p,w.bf(p+"post_proj_norm.weight",width),width,width,r.k,r.s);
         });
+        if (edge) return seam(r,i,false,w.bf(p+"post_proj_norm.weight",width));
         if (r.trace && i < 3) r.dump(tag(i)+"attn_out",a.branch.p,width);
         r.timed(Profile::ihc,[&] {
             hc_post(hc,a.branch.p,a.streams.p,r.k,r.s);
@@ -275,8 +290,12 @@ struct Stage {
         return hc;
     }
 
-    HC attention(const Run& r, int i, bool dynamic, Tile* tile) {
-        auto input = [&] { return pre_attention(r,i,dynamic); };
+    HC attention(const Run& r, int i, bool dynamic, Tile* tile, HC incoming) {
+        auto input = [&] {
+            if (!incoming.x) return pre_attention(r,i,dynamic);
+            project(r,i,dynamic);
+            return incoming;
+        };
         auto attn = tile ? tile->input.run(r,input) : input();
         auto& state = *cache.layer[i];
         if (dynamic && state.dsa) {
@@ -289,7 +308,7 @@ struct Stage {
         return attn;
     }
 
-    void ffn(const Run& r, int i, bool screening, HC hc, Full* tile) {
+    HC ffn(const Run& r, int i, bool screening, HC hc, Full* tile, bool bridge) {
         auto p = prefix(i)+"mlp.";
         auto projections = [&] {
             int size = i ? dim : dense_width;
@@ -308,7 +327,7 @@ struct Stage {
         if (!i || r.profile) r.timed(Profile::dense_shared,shared);
         if (!i) {
             r.timed(Profile::ihc,[&] { hc_post(hc,a.branch.p,a.streams.p,r.k,r.s); });
-            return;
+            return {};
         }
         if (screening) {
             shared();
@@ -319,31 +338,35 @@ struct Stage {
             r.dump(tag(i)+"shared",a.shared.p,width);
         }
         auto finish = [&] {
+            auto norm = w.bf(p+"combine_output_norm.weight",width);
             r.timed(Profile::router_latent,[&] {
                 w.linear(r,p+"routed_expert_up_proj",a.merged.p,a.branch.p,width,dim);
-                rms(a.branch.p,w.bf(p+"combine_output_norm.weight",width),width,width,r.k,r.s,
-                    1.e-5f,a.shared.p);
+                if (!bridge) rms(a.branch.p,norm,width,width,r.k,r.s,1.e-5f,a.shared.p);
             });
+            if (bridge) return seam(r,i+1,true,norm);
             r.timed(Profile::ihc,[&] { hc_post(hc,a.branch.p,a.streams.p,r.k,r.s); });
             return HC{};
         };
-        if (tile && static_router) tile->finish.run(r,finish);
-        else finish();
+        if (tile && static_router) return tile->finish.run(r,finish);
+        return finish();
     }
 
-    void layer(const Run& r, int i, const vector<int>* history) {
+    HC layer(const Run& r, int i, const vector<int>* history, HC incoming = {}) {
         if (history) memory.add(r,i,*history,a.streams.p);
         bool decode = history && !r.profile && !r.trace;
-        // Keep the FP32 and matrix captures disjoint across profile changes.
         bool accelerated = matrix_profile();
+        // Matrix profiles switch arithmetic with verifier width. Keep their
+        // timing-sensitive schedule and their graph cache on the original path.
+        bool edge = decode && native_edges && !accelerated && !cache.image.height &&
+                    DecodeScope::current && DecodeScope::current->policy.fast;
         bool repeated = DecodeScope::current && DecodeScope::current->policy.agent;
         auto fused = decode && graphs && accelerated && (r.k == batch || repeated)
                    ? &full[i][r.k-1] : nullptr;
         bool dynamic = decode && (fused || !cache.layer[i]->dsa);
         Tile* tile = fused;
         if (dynamic && graphs && !accelerated)
-            tile = &swa[i][r.k-1];
-        auto attn = attention(r,i,dynamic,tile);
+            tile = edge ? &edge_swa[i][r.k-1] : &swa[i][r.k-1];
+        auto attn = attention(r,i,dynamic,tile,incoming);
         auto route = [&] {
             if (i) r.timed(Profile::router_latent,[&] {
                 auto p = prefix(i);
@@ -352,14 +375,18 @@ struct Stage {
             });
         };
         auto output = [&] {
-            auto hc = post_attention(r,i,attn);
+            auto hc = post_attention(r,i,attn,edge);
             if (fused && static_router) route();
             return hc;
         };
         auto hc = tile ? tile->output.run(r,output) : output();
         if (!fused || !static_router) route();
-        ffn(r,i,!history,hc,fused);
+        // Never consume the next layer's HC before its Engram injection.
+        bool bridge = edge && i && i+1 < end && !cache.layer[i+1]->dsa &&
+                      !w.c.tables().count(i+1);
+        auto next = ffn(r,i,!history,hc,fused,bridge);
         if (r.trace && i < 3) r.dump(tag(i)+"streams",a.streams.p,width*4);
+        return next;
     }
 
     void head(const Run& r) {
@@ -450,7 +477,9 @@ struct Target::Impl {
             front.cache.embed_rows(table,ids,front.a.streams.p,r.k,r.s,r.pos,
                                    front.a.branch.p,front.a.position.p,bool(back));
         });
-        for (int i = 0; i < front.end; ++i) front.layer(r,i,&history);
+        // A carried HC is valid only for the next input in this append.
+        HC incoming{};
+        for (int i = 0; i < front.end; ++i) incoming = front.layer(r,i,&history,incoming);
         if (back) {
             bridge(r,*bounce,front.a.streams.p,t,a.streams.p,r.k*4*width*sizeof(float));
             for (int i = t.first; i < t.end; ++i) t.layer(r,i,&history);
@@ -490,6 +519,9 @@ Target::Target(const Catalog& c, const Model& m, int cap, PlacementFn p, RouteFn
     }
     try {
         impl_ = std::make_unique<Impl>(Weights{c,m},cap,std::move(p),std::move(f),cfg);
+        auto& front = impl_->front;
+        front.native_edges = front.matrix && front.static_router && !custom_ &&
+                             !LoraBank::instance(0).active;
     } catch (...) {
         if (bound_) bound_->bound_.clear();
         throw;

@@ -63,6 +63,9 @@ struct HC {
     float *scratch, *post, *mixed; // [batch,9,32], [batch,4], [batch,3072]; null post: 4-row head
 };
 void hc_pre(HC p, int batch, hipStream_t stream);
+// Decode-only edges: next.x == streams, next.post still holds the previous HC gains.
+void hc_edge(HC next, const float* branch, const float* residual, float* streams,
+             const uint16_t* first, const uint16_t* last, int batch, hipStream_t stream);
 void hc_post(HC p, const float* branch, float* y, int batch, hipStream_t stream);
 
 struct Pool {
