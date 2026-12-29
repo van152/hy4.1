@@ -76,18 +76,23 @@ __global__ void absorb_z0(MLA p) {
 template<int B, int N>
 __global__ void expand_z0(MLA p) {
     int lane = threadIdx.x%32, r = (blockIdx.x*4+threadIdx.x/32)*N, h = r/256;
-    float w[N][16], a[N][B]{};
+    float a[N][B]{};
+    z0::Fragment weights[N];
     #pragma unroll
     for (int m = 0; m < N; ++m)
-        z0::unpack<true>(p.kv_b,h*448+192+r%256+m,lane,w[m]);
+        weights[m] = z0::load<true>(p.kv_b,h*448+192+r%256+m,lane);
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
+        float2 w[N];
+        #pragma unroll
+        for (int m = 0; m < N; ++m)
+            w[m] = {weights[m].value(2*j),weights[m].value(2*j+1)};
         #pragma unroll
         for (int b = 0; b < B; ++b) {
             auto v = reinterpret_cast<const float2*>(p.context+(b*p.heads+h)*512)[32*j+lane];
             #pragma unroll
             for (int m = 0; m < N; ++m)
-                a[m][b] = fmaf(w[m][2*j],v.x,fmaf(w[m][2*j+1],v.y,a[m][b]));
+                a[m][b] = fmaf(w[m].x,v.x,fmaf(w[m].y,v.y,a[m][b]));
         }
     }
     #pragma unroll

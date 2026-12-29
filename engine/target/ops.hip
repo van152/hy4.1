@@ -364,19 +364,25 @@ __global__ void project_z0(BF __restrict__ w, const float* __restrict__ x, float
     k -= blockIdx.y*B;
     float acc[N][B]{};
     for (int i = 0; i < cols/512; ++i) {
-        float a[N][16];
+        z0::Fragment weights[N];
         #pragma unroll
         for (int m = 0; m < N; ++m)
-            z0::unpack<false>(w,(row+m)*(cols/512)+i,lane,a[m]);
+            weights[m] = z0::load<false>(w,(row+m)*(cols/512)+i,lane);
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
+            float a[N][4];
+            #pragma unroll
+            for (int m = 0; m < N; ++m) {
+                #pragma unroll
+                for (int d = 0; d < 4; ++d) a[m][d] = weights[m].value(4*j+d);
+            }
             #pragma unroll
             for (int b = 0; b < B; ++b) {
                 if (!Exact && b >= k) break;
                 auto v = reinterpret_cast<const float4*>(x+b*cols+i*512)[lane+32*j];
                 #pragma unroll
                 for (int m = 0; m < N; ++m) {
-                    auto p = a[m]+4*j;
+                    auto p = a[m];
                     acc[m][b] = fmaf(p[0],v.x,fmaf(p[1],v.y,fmaf(p[2],v.z,fmaf(p[3],v.w,acc[m][b]))));
                 }
             }
