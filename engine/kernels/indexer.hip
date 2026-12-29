@@ -89,6 +89,9 @@ __global__ void short_score(const float* q, const float* heads, const float* k, 
 
 __global__ void score(const float* q, const float* heads, const float* k, float* scores, int n) {
     // A subwave retains one key for all heads. Stage q once per 16 keys.
+    q += blockIdx.y*2048;
+    heads += blockIdx.y*16;
+    scores += blockIdx.y*n;
     __shared__ float query[16*128];
     int t = threadIdx.x, lane = t%16, group = blockIdx.x*16+t/16;
     #pragma unroll
@@ -138,12 +141,12 @@ __device__ unsigned ordered(float x) {
 // score order. No device-to-host synchronization or global sort workspace.
 enum Stage { Direct, Chunk, Merge };
 template<Stage stage, int budget = 511>
-__global__ void choose(const float* scores, int tokens, int* ids, Selection* tmp, int chunks) {
-    if constexpr (stage == Direct) {
-        scores += blockIdx.y*chunks;
-        tokens += blockIdx.y;
-        ids += blockIdx.y*2048;
-    }
+__global__ void choose(const float* scores, int tokens, int* ids, Selection* tmp,
+                       int stride, int chunks = 1) {
+    scores += blockIdx.y*stride;
+    if constexpr (stage != Direct) tmp += blockIdx.y;
+    tokens += blockIdx.y;
+    ids += blockIdx.y*2048;
     __shared__ unsigned bins[256], prefix;
     __shared__ int remaining;
     int t = threadIdx.x, groups = (tokens-1)/4;
@@ -213,17 +216,26 @@ __global__ void choose(const float* scores, int tokens, int* ids, Selection* tmp
 } // namespace
 
 void select_tile(const float* q, const float* heads, const float* pooled, int tokens,
-                 int queries, float* scores, int* ids, hipStream_t stream) {
+                 int queries, float* scores, int* ids, hipStream_t stream, Selection* scratch) {
     if (tokens <= 2048 || queries < 1 || tokens > max_context-(queries-1))
         throw std::invalid_argument("IndexPool tile");
     // The score stride is the last query's complete history. The radix
     // selector only visits floor(position/4) strictly earlier groups per row.
     int stride = (tokens+queries-2)/4;
+    if (scratch && (tokens-1)/4 > 8192) {
+        // Batch only queries using the long FMA order. As in Direct,
+        // each selector masks the last tile's future groups by token count.
+        int chunks = (stride+8191)/8192;
+        score<<<dim3((stride+15)/16,queries),256,0,stream>>>(q,heads,pooled,scores,stride);
+        choose<Chunk><<<dim3(chunks,queries),256,0,stream>>>(scores,tokens,ids,scratch,stride,chunks);
+        choose<Merge><<<dim3(1,queries),256,0,stream>>>(scores,tokens,ids,scratch,stride,chunks);
+        return;
+    }
     if (stride > 8192) {
         // Match the single-query long reduction order, including a tile
         // straddling the short/long cutoff. No host readback.
         for (int b = 0; b < queries; ++b)
-            select_keys(q+b*2048,heads+b*16,pooled,tokens+b,scores+b*stride,ids+b*2048,stream);
+            select_keys(q+b*2048,heads+b*16,pooled,tokens+b,scores+b*stride,ids+b*2048,stream,scratch);
         return;
     }
     short_score<<<dim3(stride,queries),256,0,stream>>>(q,heads,pooled,scores);
@@ -255,8 +267,8 @@ void select_keys(const float* q, const float* heads, const float* pooled,
     else if (groups) short_score<<<groups,256,0,stream>>>(q,heads,pooled,scores);
     if (scratch && groups > 8192) {
         int chunks = (groups+8191)/8192;
-        choose<Chunk><<<chunks,256,0,stream>>>(scores,tokens,ids,scratch,chunks);
-        choose<Merge><<<1,256,0,stream>>>(scores,tokens,ids,scratch,chunks);
-    } else choose<Direct><<<1,256,0,stream>>>(scores,tokens,ids,nullptr,1);
+        choose<Chunk><<<chunks,256,0,stream>>>(scores,tokens,ids,scratch,groups,chunks);
+        choose<Merge><<<1,256,0,stream>>>(scores,tokens,ids,scratch,groups,chunks);
+    } else choose<Direct><<<1,256,0,stream>>>(scores,tokens,ids,nullptr,groups);
 }
 } // namespace hy4

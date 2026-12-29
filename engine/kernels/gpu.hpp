@@ -50,8 +50,16 @@ void mla(MLA p, hipStream_t stream, int batch = 1);
 // Consecutive causal queries starting at length-1. Scratch/ids have an
 // outer query axis, with S determined by the last query in this tile.
 void mla_tile(MLA p, int queries, hipStream_t stream);
+
+// Optional long-context workspace: 32 disjoint chunks x 511 local winners.
+struct Selection {
+    struct Entry { unsigned key; int group; };
+    Entry best[32*511];
+};
+// If supplied, scratch has one Selection per query (disjoint from scores).
 void select_tile(const float* q, const float* heads, const float* pooled, int tokens,
-                 int queries, float* scores, int* ids, hipStream_t stream);
+                 int queries, float* scores, int* ids, hipStream_t stream,
+                 Selection* scratch = nullptr);
 // Apply the same causal radix selector to precomputed batched scores.
 void select_scored(const float* scores, int tokens, int queries, int* ids, int keep, hipStream_t stream);
 void gpu_tiles(MoE, int count, hipStream_t);
@@ -72,11 +80,6 @@ struct Pool {
     bool adjacent = false; // HF target uses adjacent RoPE pairs
 };
 void pool_keys(Pool p, int groups, hipStream_t stream);
-// Optional long-context workspace: 32 disjoint chunks x 511 local winners.
-struct Selection {
-    struct Entry { unsigned key; int group; };
-    Entry best[32*511];
-};
 // Single unpadded sequence. q [16,128] already rotated, head weights [16]
 // unscaled. tokens includes current token. Scores need floor((tokens-1)/4)
 // floats, ids 2048 ints. The selected set, not score order, is the contract.

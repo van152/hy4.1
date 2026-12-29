@@ -68,7 +68,8 @@ struct Workspace {
     Floats post{batch*4}, partial{batch*9*32};
     Floats qa{batch*1024}, q{batch*wide}, gate{batch*wide}, attention{batch*wide};
     // Either FP32 split accumulators or half K + transposed V for a full DSA tile.
-    Floats absorbed{batch*64*576}, splits{batch*2048*(576+512)/2}, context{batch*64*512};
+    static constexpr int split_size = batch*2048*(576+512)/2;
+    Floats absorbed{batch*64*576}, splits{split_size}, context{batch*64*512};
     Floats index_q{batch*2048}, factors{batch*16};
     Floats g{batch*dense_width}, up{batch*dense_width}, shared{batch*width};
     Floats packet{batch*(experts+dim)}, merged{batch*dim}, logits{batch*vocab};
@@ -225,9 +226,13 @@ struct Stage {
             int length = r.pos+b+group;
             if (prune) r.timed(Profile::dsa_index,[&] {
                 // Scores are dead before the first MLA partial is written.
-                static_assert((max_context+3)/4 <= 64*32*514);
+                // Long-context Chunk and Merge use disjoint per-query workspaces.
+                constexpr int score_count = batch*((max_context+3)/4);
+                static_assert(score_count*sizeof(float)+batch*sizeof(Selection) <=
+                              Workspace::split_size*sizeof(float));
+                auto scratch = w.device ? nullptr : reinterpret_cast<Selection*>(a.splits.p+score_count);
                 select_tile(a.index_q.p+b*2048,a.factors.p+b*16,state.pooled.p,
-                            r.pos+b+1,group,a.splits.p,selection(i,b),r.s);
+                            r.pos+b+1,group,a.splits.p,selection(i,b),r.s,scratch);
             });
             r.timed(sparse ? Profile::dsa_mla : Profile::swa_mla,[&] {
                 MLA job{kv_b,state.view(),a.q.p+b*size,a.gate.p+b*size,sink,
