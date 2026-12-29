@@ -354,11 +354,7 @@ struct Routing::Impl {
         const Layer& m = map[layer];
         auto start = Clock::now();
         float prune = budget;
-        if (prune < 0.f) {
-            // Morph publishes the new profile after rebind.
-            const auto& profile = weights.m.placement().expert_profile;
-            prune = profile == "code" ? .25f : profile == "math" ? .15f : 0.f;
-        }
+        if (prune < 0.f) prune = scope ? scope->policy.auto_prune : 0.f;
         const float tail = fast && !explicit_prune ? scope->policy.tail : 0.f;
         if (fast && !explicit_prune) prune = scope->policy.cold;
         // Loader overrides already modified the device logits / downloaded bias.

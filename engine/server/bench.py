@@ -77,14 +77,21 @@ async def main():
     fixed = os.getenv("HY4_EXPERT_PROFILE")
     if fixed is not None and fixed not in PROFILES:
         parser.error("invalid HY4_EXPERT_PROFILE")
+
+    def residency(domain):
+        if fixed:
+            return fixed
+        if args.capacity == 4096 and domain == "code":
+            return "code_zh"  # Match the short-context server's initial placement.
+        return domain
+
     codec = HyCodec(args.model)
     worker = await Worker.launch([args.target, args.model, "serve-text", str(args.capacity),
-                                  "--profile", fixed or profiles[0]], args.capacity)
+                                  "--profile", residency(profiles[0])], args.capacity)
     try:
         print(json.dumps(worker.info), flush=True)
         for profile in profiles:
-            if not fixed and profile != worker.profile:
-                await worker.morph(profile)
+            await worker.morph(residency(profile))
             if args.profile == "hard":
                 cases = HARD[profile]
             elif profile == "code":

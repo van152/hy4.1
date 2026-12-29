@@ -16,8 +16,9 @@ while (( $# )); do
 Usage: hy4-server [--model DIR] [--host 127.0.0.1] [--port 8080] [--max-ctx 4096] [--forever]
                   [--text-only|--vision] [--profile global|code|math|zh|en|chat|code_zh] [--allow-profile-morph]
 --max-ctx N (alias --capacity) overrides HY4_MAX_CTX; 2..204800 including output.
-12-core default: --text-only --profile code. Use --profile math, zh or en
-for other workloads, or --vision for the image-capable worker.
+12-core default: --text-only --profile code_zh at 4096, code otherwise.
+--profile chooses expert residency, not the current text turn's decode policy.
+Use --vision for the image-capable worker.
 Profiled W4 text: Q8_0 KV, device greedy, span DFly, SWA graphs (HY4_GRAPH=0 opts out).
 HY4_DRAFT=auto|always|off: causal bypass, no bypass, or same-residency serial.
 HY4_DRAFT=check with --text-only verifies every emitted ID against a fresh K1
@@ -62,7 +63,7 @@ validate_profile
 if (( ${#text_args[@]} && ! ${#profile_args[@]} )) &&
    [[ $HY4_SAFE_CORES == 12 && ${HY4_TOPOLOGY:-A0} == A0 && ${HY4_COLD_FORMAT:-w4} == w4 &&
       -z ${HY4_EXPERT_ORDER:-}${HY4_EXPERT_MAP:-}${HY4_RANKS:-} ]]; then
-    select_profile code
+    if (( capacity == 4096 )); then select_profile code_zh; else select_profile code; fi
 fi
 (( ! ${#morph[@]} || ${#profile_args[@]} )) || usage_error 'morph requires a profile'
 if (( ${#morph[@]} )) && [[ ${HY4_COLD_FORMAT:-w4} != w4 ]]; then

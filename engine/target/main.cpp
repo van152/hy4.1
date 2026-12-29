@@ -287,16 +287,85 @@ void report(const Generation& g, const string& mode) {
     cout << "}\n";
 }
 
-// Only whole paraphrases in the same group may disagree. Resolve them
-// against this checkpoint (never assume that an ID means the same word
-// after a vocabulary update). Unlisted pieces, including polarity, numbers,
-// units, names and syntax, always require exact agreement.
-std::vector<uint8_t> phrase_groups(const string& model) {
+// ByteLevel: ASCII words start with a space; Han UTF-8 bytes
+// map to U+00A1..FF or continuation glyphs U+0122..0143.
+string word_key(const string& word) {
+    if (static_cast<unsigned char>(word.front()) < 128) return u8"Ġ"+word;
+    string key;
+    for (unsigned char b : word) {
+        int glyph = b == 173 ? 323 : b <= 160 ? b+162 : b;
+        key += char(0xc0 | (glyph>>6));
+        key += char(0x80 | (glyph&63));
+    }
+    return key;
+}
+
+// Resolve intent markers once from the loaded vocabulary. Neither a profile
+// morph nor a long system prompt should select the next turn's verifier.
+struct WorkloadHints {
+    enum Hint : uint8_t { none, code, math, number, user };
+    vector<Hint> token;
+
+    string classify(const vector<int>& ids, const vector<runtime::Piece>& words) const {
+        // Hy4 chat: start, user, middle, content..., end. Also accept raw prompts.
+        size_t begin = 0;
+        for (size_t i = ids.size(); i >= 3; --i)
+            if (ids[i-3] == 120000 && token[ids[i-2]] == user && ids[i-1] == 120001) {
+                begin = i;
+                break;
+            }
+        int numbers = 0, han = 0, latin = 0;
+        bool equation = false;
+        for (size_t i = begin; i < ids.size() && ids[i] != eos; ++i) {
+            int id = ids[i];
+            if (token[id] == code || words[id] == runtime::Piece::snake) return "code";
+            numbers += token[id] == number && (i == begin || token[ids[i-1]] != number);
+            equation |= token[id] == math;
+            han += words[id] == runtime::Piece::han;
+            latin += words[id] == runtime::Piece::word;
+        }
+        if (equation || numbers >= 3) return "math";
+        return han && han*3 >= latin ? "zh" : "en";
+    }
+};
+
+std::vector<uint8_t> load_vocab(const string& model, WorkloadHints& hints, bool phrase) {
     std::unique_ptr<json_t,decltype(&json_delete)> doc(
         json_load_file((model+"/tokenizer.json").c_str(),0,nullptr),json_delete);
     auto tokenizer = doc ? json_object_get(doc.get(),"model") : nullptr;
     auto dictionary = tokenizer ? json_object_get(tokenizer,"vocab") : nullptr;
-    if (!dictionary) throw std::runtime_error("missing phrase vocabulary");
+    if (!dictionary) throw std::runtime_error("missing workload vocabulary");
+    hints.token.resize(runtime::vocab);
+    auto mark = [&](const string& key, WorkloadHints::Hint hint) {
+        auto entry = json_object_get(dictionary,key.c_str());
+        int id;
+        if (entry && !json_unpack(entry,"i",&id) && runtime::SuffixIndex::text(id))
+            hints.token[id] = hint;
+    };
+    mark("user",WorkloadHints::user);
+    for (const string word : {"code","Code","def","Python","python","JavaScript","SQL",
+                              "function","import","git","bash","```","代码","编程","函数","算法"}) {
+        mark(word,WorkloadHints::code);
+        mark(word_key(word),WorkloadHints::code);
+    }
+    for (const string word : {"solve","Solve","equation","calculate","Calculate","math","=","^",
+                              "方程","数学","求解","导数","积分"}) {
+        mark(word,WorkloadHints::math);
+        mark(word_key(word),WorkloadHints::math);
+    }
+    // Hy4 packs one to three digits per piece, including leading zeros.
+    for (int i = 0; i < 1000; ++i) {
+        string digits = to_string(i);
+        mark(digits,WorkloadHints::number);
+        while (digits.size() < 3) {
+            digits.insert(0,1,'0');
+            mark(digits,WorkloadHints::number);
+        }
+    }
+    if (!phrase) return {};
+
+    // Only whole paraphrases in the same group may disagree. Unlisted
+    // pieces, including polarity, numbers and syntax, require exact agreement.
     std::vector<uint8_t> classes(runtime::vocab);
     uint8_t group = 0;
     for (const char* forms : {
@@ -320,17 +389,8 @@ std::vector<uint8_t> phrase_groups(const string& model) {
         ++group;
         std::istringstream in(forms);
         for (string word; in >> word;) {
-            // ByteLevel: ASCII words start with a space; Han UTF-8 bytes
-            // map to U+00A1..FF or continuation glyphs U+0122..0143.
-            string key;
-            if (static_cast<unsigned char>(word.front()) < 128) key = u8"Ġ"+word;
-            else for (unsigned char b : word) {
-                int glyph = b == 173 ? 323 : b <= 160 ? b+162 : b;
-                key += char(0xc0 | (glyph>>6));
-                key += char(0x80 | (glyph&63));
-            }
             int id;
-            auto entry = json_object_get(dictionary,key.c_str());
+            auto entry = json_object_get(dictionary,word_key(word).c_str());
             if (entry && !json_unpack(entry,"i",&id) && runtime::SuffixIndex::text(id))
                 classes[id] = group;
         }
@@ -340,26 +400,30 @@ std::vector<uint8_t> phrase_groups(const string& model) {
 
 // Only regular A0 W4 generation opts into approximate routing. Controls,
 // custom maps, check modes and mixedbit retain their original contract.
-DecodePolicy policy_for(const string& profile, bool oak_text = false, bool narrow = false,
-                        bool agent_turn = false) {
-    // An open thinking turn has its own verifier policy, even after a morph.
-    if (agent_turn) return {.38f,.42f,2.5f,.14f,.035f,true,false,9,.02f,true};
+DecodePolicy routes_for(const string& workload, bool oak_text, bool narrow) {
+    if (workload == "agent") return {.38f,.42f,2.5f,.14f,.035f,true,false,9,.02f,true};
     // Tune both prompt and verification routes for the resident text worker.
     // In particular, too much local bias loses short code identifiers.
     if (oak_text) {
         // Long Q8 trades local panels for KV. Favor the remaining GPU0
         // experts during verification without biasing bulk prefill.
-        if (profile == "code" || profile == "code_zh")
+        if (workload == "code")
             return {.32f,.38f,4,narrow ? .15f : .12f,narrow ? .01f : .035f,true};
-        if (profile == "math") return {.30f,.34f,3,.13f,.035f,true,false,9,.02f};
-        if (profile == "zh") return {.27f,.30f,5,narrow ? .15f : .12f,narrow ? .01f : .035f,true,true,10,.012f};
-        if (profile == "en") return {.30f,.32f,4,.13f,.04f,true,true,10,.02f};
+        if (workload == "math") return {.30f,.34f,3,.13f,.035f,true,false,9,.02f};
+        if (workload == "zh") return {.27f,.30f,5,narrow ? .15f : .12f,narrow ? .01f : .035f,true,true,10,.012f};
+        if (workload == "en") return {.30f,.32f,4,.13f,.04f,true,true,10,.02f};
     }
-    if (profile == "code") return {.35f,.42f,4,.15f,.045f,true};
-    if (profile == "math") return {.28f,.32f,4,.14f,.035f,true,false,10,.018f};
-    if (profile == "zh") return {.25f,.30f,5,.12f,.035f,true,true};
-    if (profile == "en") return {.30f,.32f,4,.12f,.035f,true,true,8};
+    if (workload == "code") return {.35f,.42f,4,.15f,.045f,true};
+    if (workload == "math") return {.28f,.32f,4,.14f,.035f,true,false,10,.018f};
+    if (workload == "zh") return {.25f,.30f,5,.12f,.035f,true,true};
+    if (workload == "en") return {.30f,.32f,4,.12f,.035f,true,true,8};
     return {};
+}
+
+DecodePolicy policy_for(const string& workload, bool oak_text = false, bool narrow = false) {
+    auto policy = routes_for(workload,oak_text,narrow);
+    policy.auto_prune = workload == "code" ? .25f : workload == "math" ? .15f : 0.f;
+    return policy;
 }
 
 int number(const char* text) {
@@ -497,14 +561,15 @@ int main(int argc, char** argv) try {
                 throw std::invalid_argument("margin requires spec, check or speculative serve");
         }
     }
-    if (margin > 0 || (speculative && span)) words = word_classes(argv[1]);
+    WorkloadHints hints;
+    if (stack || margin > 0 || (speculative && span)) words = word_classes(argv[1]);
     std::vector<uint8_t> groups;
     bool phrase = stack && span && !margin;
     if (auto arg = std::getenv("HY4_PHRASE")) {
         if (string(arg) == "0") phrase = false;
         else if (string(arg) != "1") throw std::invalid_argument("HY4_PHRASE: 0 | 1");
     }
-    if (phrase) groups = phrase_groups(argv[1]);
+    if (stack) groups = load_vocab(argv[1],hints,phrase);
     const char* size = std::getenv("HY4_LC_BEAM");
     const char* swap = std::getenv("HY4_LC_LEAF_SWAP");
     int beam = size ? number(size) : 1;
@@ -683,18 +748,20 @@ int main(int argc, char** argv) try {
             hy4::server::serve(target,cap,[&](const vector<int>& ids, int n, Options opt) {
                 opt.online_width = online;
                 opt.span = online && span;
-                opt.wall_width = opt.span && stack && oak_text &&
-                                 (p.expert_profile == "zh" || p.expert_profile == "en");
+                string workload = "control";
                 if (const char* input = std::getenv("HY4_PRE_NORM")) opt.pre_norm = string(input) == "1";
                 // The extra long-context placement bias is tuned for the base
                 // model. Keep the balanced routing margins for adapted logits.
                 if (stack) {
                     // DSA depends on the live prefix, not the reserved KV capacity.
                     const bool thinking = agent_mode && oak_text && ids.size() >= 2048 && ids.back() == 120029;
-                    opt.policy = policy_for(p.expert_profile,oak_text,
-                                            p.gpu_slots[0] < 1024 && !lora0.active,thinking);
+                    workload = thinking ? "agent" : hints.classify(ids,words);
+                    opt.policy = policy_for(workload,oak_text,p.gpu_slots[0] < 1024 && !lora0.active);
+                    // Agent on long DSA prefixes benefits from L65's wider proposals.
+                    const bool prose = workload == "zh" || workload == "en";
+                    opt.wall_width = opt.span && oak_text && prose;
                     // Graph captures are width-specific, not thinking-specific.
-                    opt.policy.all_widths = agent_mode && oak_text;
+                    opt.policy.all_widths = oak_text && (agent_mode || opt.wall_width);
                 }
                 opt.margin = margin;
                 opt.words = words.data();
@@ -709,9 +776,15 @@ int main(int argc, char** argv) try {
                     double cpu = 0, sync = 0, aio = 0, draft_time = 0, build = 0;
                     size_t launches = 0, rescued = 0, cold_jobs = 0, accepted = 0;
                     size_t selected[3]{}, active[3]{}, draft_rows = 0, draft_hits = 0;
-                    double verify = 0;
+                    double verify = 0, verify_k[max_batch]{};
+                    int samples[max_batch]{};
                     for (const auto& r : result.rounds) {
                         verify += r.verify_us;
+                        if (!r.leaf_hit && !r.stats.graph_build_us && r.verify_us > 0) {
+                            int k = int(r.predictions.size())-1;
+                            verify_k[k] += r.verify_us;
+                            ++samples[k];
+                        }
                         accepted += r.committed-1;
                         // Exclude suffix splices, sibling probes and near-tie rescues
                         // from pure DFly acceptance. All rows still count in verify_rows.
@@ -741,7 +814,8 @@ int main(int argc, char** argv) try {
                     }
                     // Includes pipe ACK time. Never print tokens or send
                     // diagnostics down the lock-step stdout protocol.
-                    std::cerr << R"(hy4 turn: {"decoded":)" << result.tokens.size()-1
+                    std::ostringstream report;
+                    report << R"(hy4 turn: {"decoded":)" << result.tokens.size()-1
                               << R"(,"serial_checked":)" << (check_worker ? result.tokens.size() : 0)
                               << R"(,"rounds":)" << result.rounds.size() << R"(,"verify_rows":)" << rows
                               << R"(,"agent":)" << opt.policy.agent << R"(,"accepted":)" << accepted
@@ -760,7 +834,18 @@ int main(int argc, char** argv) try {
                               << R"(,"router_us":)" << result.router_us
                               << R"(,"peer_us":)" << result.peer_us
                               << R"(,"aio_wait_us":)" << aio << R"(,"draft_us":)" << draft_time
-                              << R"(,"decode_us":)" << result.decode_us << "}\n";
+                              << R"(,"decode_us":)" << result.decode_us
+                              << R"(,"residency":")" << p.expert_profile << '"'
+                              << R"(,"workload":")" << workload << '"'
+                              << R"(,"wall_width":)" << opt.wall_width
+                              << R"(,"verify_samples":[)";
+                    for (int i = 0; i < max_batch; ++i)
+                        report << (i ? "," : "") << samples[i];
+                    report << R"(],"verify_mean_us":[)";
+                    for (int i = 0; i < max_batch; ++i)
+                        report << (i ? "," : "") << verify_k[i]/std::max(1,samples[i]);
+                    report << "]}\n";
+                    std::cerr << report.str();
                 }
                 return result;
             },std::cin,cout,[&](const string& name) { return target.morph(model,name); },
@@ -786,7 +871,7 @@ int main(int argc, char** argv) try {
             }
         }
         Options opt;
-        if (stack) opt.policy = policy_for(p.expert_profile);
+        if (stack) opt.policy = policy_for(hints.classify(prompt,words));
         opt.cascade = screening;
         opt.leaf_swap = leaf;
         opt.trace_appends = true;

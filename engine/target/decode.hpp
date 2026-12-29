@@ -67,6 +67,7 @@ struct DecodePolicy {
     int unrestricted = 12;
     float reuse = 0;
     bool agent = false, all_widths = false;
+    float auto_prune = 0;
 };
 
 // The launcher owns one synchronous decode at a time. Routing and score
@@ -186,10 +187,9 @@ struct DraftGate {
 // local work, the VII return and CPU panels overlap differently per layer;
 // summing their counters (or subtracting cpu_us) misprices the next row.
 struct VerifyWall {
-    // oak-direct Q8, fast all 4096, 1250/4150. Round-weighted verify
-    // ms at K=1,2,4,8 (interpolate the gaps). Only code/math use the
-    // matrix projections at K>=5. Other profiles pay much more per row.
-    static constexpr double seed[max_batch] = {32,35,44,53.5,64.5,76,87,98};
+    // oak-direct, Q8 1250/4150, graph construction excluded. K>=5
+    // now uses matrix projections on every fast text workload.
+    static constexpr double seed[max_batch] = {31,34.5,39,44,47,50,53,57};
     double scale = 1;
     double residual[max_batch]{};
 
