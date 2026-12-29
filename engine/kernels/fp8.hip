@@ -45,9 +45,9 @@ __global__ void roundtrip(const float* x, float* y) {
 // activation. Keep single-token GEMV fully parallel for small projections.
 template<int B> constexpr int panel = B >= 4 ? 2 : 1;
 
-template<int B>
+template<int B, int rows>
 __global__ void linear(Linear w, const float* __restrict__ x, float* y) {
-    constexpr int rows = panel<B>;
+    static_assert(128 % rows == 0);
     int lane = threadIdx.x % 32;
     int r = (blockIdx.x*blockDim.x+threadIdx.x)/32*rows;
     x += size_t(blockIdx.y)*B*w.cols;
@@ -55,7 +55,7 @@ __global__ void linear(Linear w, const float* __restrict__ x, float* y) {
     auto words = reinterpret_cast<const uint32_t*>(w.weight) + r*(w.cols/4);
     auto s = w.scale + (r/128)*(w.cols/128);
     float acc[rows][B]{};
-    #pragma clang loop unroll_count(rows == 1 ? 2 : 1)
+    #pragma clang loop unroll_count(rows == 2 ? 1 : 2)
     for (int g = 0; g < w.cols/128; ++g) {
         int i = g*32 + lane;
         // Keeping weights live instead of B input vectors saves 12 VGPRs
@@ -98,8 +98,16 @@ __global__ void linear(Linear w, const float* __restrict__ x, float* y) {
 }
 template<int B>
 void launch(Linear w, const float* x, float* y, hipStream_t stream, int tiles = 1) {
+    // The short verifier can interleave four rows on the large projections.
+    // Keep the original grid on smaller ones to avoid starving the CUs.
+    if constexpr (B <= 4) {
+        if (w.rows >= 8192) {
+            linear<B,4><<<w.rows/16,128,0,stream>>>(w,x,y);
+            return;
+        }
+    }
     dim3 grid(w.rows/(8*panel<B>),tiles);
-    linear<B><<<grid,256,0,stream>>>(w,x,y);
+    linear<B,panel<B>><<<grid,256,0,stream>>>(w,x,y);
 }
 } // namespace
 
