@@ -336,7 +336,7 @@ void attend(MLA p, int n, int queries, hipStream_t stream) {
 template<int B>
 void launch(MLA p, int n, hipStream_t stream) {
     if (p.packed) {
-        constexpr int N = B >= 5 ? 2 : 1;
+        constexpr int N = 2; // V pairs stay within each head's 256 rows.
         absorb_z0<B><<<dim3(8,p.heads),64,0,stream>>>(p);
         attend(p,n,B,stream);
         expand_z0<B,N><<<p.heads*64/N,128,0,stream>>>(p);

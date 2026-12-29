@@ -714,10 +714,11 @@ void bf_linear(BF w, const float* x, float* y, int rows, int cols, int k, Stream
     if (packed) {
         if (bias || cols%512) throw std::invalid_argument("Z0 projection shape");
         switch (k) {
-        case 1: project_z0<1,1><<<rows/4,128,0,s>>>(w,x,y,rows,cols,k); return;
-        case 2: project_z0<2,1><<<rows/4,128,0,s>>>(w,x,y,rows,cols,k); return;
-        case 3: project_z0<3,1><<<rows/4,128,0,s>>>(w,x,y,rows,cols,k); return;
-        case 4: project_z0<4,1><<<rows/4,128,0,s>>>(w,x,y,rows,cols,k); return;
+        // Four waves per CTA; each wave reuses x for two adjacent outputs.
+        case 1: project_z0<1,2><<<rows/8,128,0,s>>>(w,x,y,rows,cols,k); return;
+        case 2: project_z0<2,2><<<rows/8,128,0,s>>>(w,x,y,rows,cols,k); return;
+        case 3: project_z0<3,2><<<rows/8,128,0,s>>>(w,x,y,rows,cols,k); return;
+        case 4: project_z0<4,2><<<rows/8,128,0,s>>>(w,x,y,rows,cols,k); return;
         case 5: project_z0<5,2><<<rows/8,128,0,s>>>(w,x,y,rows,cols,k); return;
         case 6: project_z0<6,2><<<rows/8,128,0,s>>>(w,x,y,rows,cols,k); return;
         case 7: project_z0<7,2><<<rows/8,128,0,s>>>(w,x,y,rows,cols,k); return;
