@@ -1,9 +1,9 @@
 # hy4-infra Charter
 
 ## Mission
-Build a fast, numerically faithful inference engine for **`/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4`** (`HYV4FlashForConditionalGeneration` / `hy_v4_flash`) on our heterogeneous dual-AMD workstation (`oak-direct`).
+Build a fast, numerically faithful inference engine for **`/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4`** (`HYV4FlashForConditionalGeneration` / `hy_v4_flash`) on our heterogeneous dual-AMD workstation (`gpu-host`).
 
-## Verified Hardware (`oak-direct` / `192.168.137.63`)
+## Verified Hardware (`gpu-host` / `<gpu-host>`)
 - **GPU 0**: AMD RX 9070 XT (`gfx1201`, Wave32, **16 GB GDDR6**, 640 GB/s, PCIe 4/5 x16)
 - **GPU 1**: AMD Radeon VII (`gfx906:sramecc+:xnack-`, Wave64, **16 GB HBM2**, 1024 GB/s, PCIe 3.0 x16, no native FP8, no direct P2P)
 - **CPU / RAM**: AMD Ryzen 9 3900X (12C/24T, AVX2) + **60 GiB DDR4** (~57 GiB usable, no swap)

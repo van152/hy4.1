@@ -17,7 +17,7 @@ the 07:50 handoff and planned 08:00 shutdown. Do not enable the service.
   bundle on the same verified OID. Offline tests and cross-IR cannot sign site health,
   real two-card operation, 128K quality, throughput, RAM or VRAM peaks.
 
-## Real `oak-direct` Hardware Results [L0–L8]
+## Real `gpu-host` Hardware Results [L0–L8]
 
 Historical pre-outage measurements only. L0 ran on the site's CPU; L5/L8 hit ratios are held-out replays of captured routes, not hardware cache counters, serving rates or interchangeable slot budgets.
 
@@ -37,7 +37,7 @@ Historical pre-outage measurements only. L0 ran on the site's CPU; L5/L8 hit rat
 
 **Root cause undetermined.** The handoff brief records 00:49. L7 records a successful run started at **00:48:08 CST**, and a later optional run that never launched (SSH exit 255). L8 logged **12/240** mismatches on the new kernel, **25/240** on the old one, and **28/240** on the new one with reversed OpenMP placement; first differences followed physical cores **9/11**, not worker IDs. Separate invocations exited **245** and SSH dropped during a reversed old-kernel run. Post-outage ledgers record connection timeouts, not a diagnosed kernel panic. The workspace has no contemporaneous previous-boot MCE/SMCA record tying the outage to those cores. Isolate them; do not report an MCE, failed silicon or even a boot failure as established. See [RAS evidence procedure](docs/research/R1-wave8-core911-and-al-audit.md) and [operator handoff](docs/research/R1-wave10-client-handoff-ops.md).
 
-1. **Authorized console only.** Stop admission and preserve logs, owner/lock state and artifacts. Reboot `oak-ubuntu` only with approval and the old owner known safe to stop. The recovery scripts target `oak-direct`; establish whether those names resolve to the same site by boot ID, device BDFs, NVMe/model mounts, shared GPU lock and destination repo. Do not assume equivalence.
+1. **Authorized console only.** Stop admission and preserve logs, owner/lock state and artifacts. Reboot `gpu-host` only with approval and the old owner known safe to stop. The recovery scripts target `gpu-host`; establish whether those names resolve to the same site by boot ID, device BDFs, NVMe/model mounts, shared GPU lock and destination repo. Do not assume equivalence.
 2. **Read RAS before running compute.** Use `journalctl --list-boots`, `journalctl -k -b -1` and `journalctl -k -b 0`. Save timestamps, CPU/APIC and Bank/STATUS/IPID/ADDR/SYND where available; check EDAC, AER, NVMe, GPU resets and temperatures. Missing prior logs, unexplained hard errors or new failures are stop conditions, not clean results.
 3. **Isolate, then verify, not just pin.** Historical SMT partners of 9/11 are **21/23**. Revalidate the boot's CPU/core/APIC/SMT/L3 map, then start with the 9-physical-core mask `0-8,12-20` (also leaves out 10/22); run deterministic AVX2 canaries on approved cores. Verify effective cpuset for all TIDs, whole-tree memory ≤**57 GiB** with swap off and stricter ancestors honored, and approved per-card READY headroom ≥**768 MiB**. A 10-core test requires separate approval; any recurrence on nine cores stops bring-up.
 4. **Prepare, do not publish first.** On the clean L28 branch use `python -B bench/offline_gate.py --no-write` and `pwsh -NoProfile -File control/recover_and_verify.ps1 -PlanOnly`. Neither grants site clearance. The [morning card](docs/MORNING-QUICKSTART.md) describes the separately authorized manifest, exact artifact set, immutable T0 and recovery command. No build, fetch, reboot, retries or promotion during recovery.

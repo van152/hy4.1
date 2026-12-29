@@ -8,39 +8,39 @@ Record disproven hypotheses and dead ends here with exact measurements so nobody
 - Mathematical equivalence is not bit parity. For the 64×96 vision fixture, reshaping a transpose changed the singleton batch stride and CPU convolution path (max abs 1.13249e-6 vs HF); reshape NHWC then permute gives 0. In the draft cross-check, dividing positions by powers rather than multiplying a rounded inverse changed D0 Q by 1.00136e-5.
 - Dynamic A8 and widened-weight FP32 are separate targets: max abs 0.09295058 across the three-layer `Hello, world!` probe logits despite identical last top-5. See [spec](docs/model_spec.md).
 
-## L1 — 2026-12-25 (oak-direct)
+## L1 — 2026-12-25 (gpu-host)
 
 - Repeated whole-table `mincore` scans are too expensive inside the 30 s GPU lock. The first run loaded in 23.20 s and finished resident checks at 24.05 s but timed out in the lookup phase. Two idle-cache scans plus the lookup benchmark alone used 3.357 s of system time. Kernel `cachestat` over all four files took ~1 ms in a standalone probe; the full instrumented run now completes in 24.71 s.
 - Do not size arenas from `hipMemGetInfo` alone. With weights loaded, Radeon VII reported 1,769,996,288 B free vs 862,728,192 B physical free (sysfs). Use the tighter budget, account for HIP overhead and recheck physical free after loading.
 
-## L2-core-kernels · 5c852f2 · oak-direct
+## L2-core-kernels · 5c852f2 · gpu-host
 
 - **Streaming every miss instead of AVX2:** for W4A8 K1/U16, pinned H2D + compute took 9209.487/5280.637 µs (GPU0/1) vs 1353.569 µs CPU. At K8/U115: 67694.061/36671.497 vs 9804.300 µs. Even K8/U16 was 9469.728/6592.476 vs 2837.877 µs. These are all-miss single-stream measurements, not a rejection of asynchronous promotion.
 - **Single-block full-history top-k:** score + select at 1,048,576 tokens cost 2121.561/3733.280 µs. With two-stage exact radix selection and reuse of each key across heads: 557.961/649.440 µs, same selected IDs as stable FP64 reference.
 - **FP8 exponent rebias alone:** real-weight relative L2 below 2e-6 hid a factor-of-two subnormal error. E4M3FN code 0x01 is 2^-9, not 2^-10. Keep the exhaustive code and midpoint checks in the attention benchmark.
 
-## L3 — 2026-12-25 (oak-direct)
+## L3 — 2026-12-25 (gpu-host)
 
 - Approximate `rsqrtf` was not interchangeable with explicit FP32 sqrt/divide at Engram BF16 rounding boundaries. Even after reproducing the wave32 reduction order on CPU, 187 and 71 live outputs differed at layers 21 and 31 (max abs 0.0078125). With `__fdiv_rn(1.f,__fsqrt_rn(mean))` all 245,760 live outputs matched on this fixture; ordinary BLAS reduction still differs in four values. This is a local replay check, not upstream bit parity.
 
-## L4-e2e-target-engine · oak-direct
+## L4-e2e-target-engine · gpu-host
 
 - The default full L1 residency failed the RAM check (56,319 MiB available vs 54,828 + 2,048 required). Text-only inference omits ViT and draft (2,210,968,560 bytes) before partitioning. A 256 MiB planning allowance also failed the Radeon VII physical reserve check. Use 512 MiB overhead here, keeping the 768 MiB/device and 2 GiB host guards.
 - libgomp with OMP_PLACES=cores and OMP_PROC_BIND=close set both the initial thread and a new thread to CPUs {0,12}, a single physical core, before the parallel MoE. Let the load readers use the union of places and restore the initial binding before decode.
 - The 30 s lock includes cold load and release. Under concurrent CPU work, even 26.258 s load plus 425 ms prefill left insufficient time for a 24-token + replay run. Do not count partial runs, or treat K=8 verified positions/s as accepted generation speed.
 
-## L5-expert-trace-and-hotset · 6591180 · oak-direct
+## L5-expert-trace-and-hotset · 6591180 · gpu-host
 
 - **Maximizing GPU hits alone loses.** On 1,103 held-out rows, 8 RAM-backed replica slots/layer on GPU1 gave LRU 66.28%, decayed LFU 64.63%, and 4-of-8 probation 63.97% hits vs static 58.55%. But the fills cost 803.92 / 98.37 / 31.36 GB of H2D payload. Matched K1 means on layers 21–22: LRU 3625, LFU 1261, probation 926, static 871, prefix 1264 µs. Across all 41 layers synchronous probation cost 839 vs static 785 µs and worsened p95. Not a verdict on asynchronous admission.
 - **Do not relax merge parity to save a capture.** In a discarded run, L25 expert 395 was common to all 15 bad rows (coordinates 17–18). L0 recomputation and L2 AVX2 reproduced the GPU discrepancy. A fresh pass, not patched outputs, passed all rows. Cause unresolved; 130/45,223 held-out top-16 sets changed between passes. Use the [ledger](control/ledger/L5-expert-trace-and-hotset.json) fingerprints. Rotate policies every eight rows; separate multi-second timing passes even reversed the apparent winner in a pilot.
 
-## L6 — 2026-12-26 (oak-direct)
+## L6 — 2026-12-26 (gpu-host)
 
 - Do not select by L2 or wall alone. Early gfx1201 WMMA + 128-row mixing gave 6595.65/8757.68 µs at 64/2048; full ctx2048 logits rel L2 0.08891317 passed the 0.1 gate but **only 6/7** top-1. Splitting the FP32 latent into two BF16 WMMA operands gave 4879.55/5614.57 µs and still 6/7 at 2048. Keep FP32 attention reductions.
 - gfx906 decoder-wide V_DOT2 cost 11715.9/14276.6 µs and missed one top-1 at 2048. Keep it for the head and INT4 LC, not the decoder. Two-row decoder tiles plus vectorized mix and two-key scores also regressed to 9500.62/11150.2 µs.
 - Fixed-input HIP Graph p50 minus eager including collect was −12.73/+1.89 µs on gfx1201 and +6.09/−10.91 µs on gfx906 (64/2048). Replay is not an advancing-request optimization: it freezes the anchor, position and views. GPU0 2048 score + mix alone took 984.899 µs in separate event passes. See [L6 ledger](control/ledger/L6-dfly-sub3ms.json).
 
-## L7-spec-e2e-and-sync-kill · 4b0de37 · oak-direct
+## L7-spec-e2e-and-sync-kill · 4b0de37 · gpu-host
 
 - HIP graphs did not move short-context K1 here. With the same HOT placement, 690 GPU0 SWA graph launches and 9.327 ms of capture/instantiation gave 16.711 vs 16.713 tok/s over 24 steps. Leave `HY4_GRAPH=1` opt-in. Disabling SDMA gave 16.43 K1 and **22.31** K8 positions/s vs 16.71 and 39.02 before batched MLA.
 - High confidence is not a guarantee. The pilot math check verified 38 rows for 10 commits (2.57× serial cold bytes). Backoff reduced that to 14 rows (1.24×), but in the final longer math check still achieved only 15.55 vs 17.73 tok/s serial. Across code/math/zh/en the final 64 commits required 92 verified rows, 79.96 vs 68.09 GB cold, and **17.23 vs 17.71** tok/s. Do not extrapolate from Fibonacci or counting (27.19 and 30.57 net).
@@ -51,7 +51,7 @@ Record disproven hypotheses and dead ends here with exact measurements so nobody
 - Bounded memory does not imply acceptable latency. The full 2048² run exceeded 900 s on four threads. A separate real block 0 took 90.69 s tiled vs 81.68 s with CPU Flash (max absolute difference 5.72e−6). This one-block comparison does not justify changing the reference path. The 4,160-row projector/scatter check used block 0, not the full 27 layers.
 - Do not rebaseline oak's gold on Windows. The 64×96 fixture matched the local unmodified L0 at all five stages (max error 0), but only the patches matched the archived hashes; the first mismatch was `vision_embed`. See the [L11 ledger](control/ledger/L11-vit-and-bench-suite.json).
 
-## L8-hotset-and-panel-gemm · oak-direct
+## L8-hotset-and-panel-gemm · gpu-host
 
 - One scalar parity pass did not establish CPU repeatability. Alternating original vs exact-m on K8/U16 produced intermittent differences. Repeating *each* kernel with fixed inputs, the first divergent gate/up output stripes were on OpenMP workers 9/11 (25/240 old, 12/240 new). Reversing places to 11..0 moved the divergence to workers 2/0 (28/240 new), still physical cores 9/11. SSH dropped during the reversed old run. This is a correlation, not a hardware diagnosis. Isolate those cores and SMT siblings 21/23 via process affinity before relying on timings; no system tuning or reboot attempted.
 - L5's 1.71× was six-layer block8 replay, not full verification or the hot profile. At L4 capacity 72.1% of held-out K8 cold panels have just one live row, and only 6.69% of padded rows disappear. Do not multiply the MoE replay speedup by a GEMM microbenchmark.
@@ -103,7 +103,7 @@ Record disproven hypotheses and dead ends here with exact measurements so nobody
 - The older loader verdict rejected a valid seven-slot code profile and a dense HYCB arena with final page padding, yet accepted logs missing current load fields. Bind the ring to profile selection, round HYCB once to 4 KiB, and require the actual format, slack, overlap, greedy and head-return counters. A five-row prefill is not an eight-row head transfer.
 - The old mixed-kernel marker failed despite exit 0 and eight exact F32/QDQ comparisons. Require the current line for **each** multiplicity and the byte ratio, not just a generic PASS. Keep fixed HYCB separate from A70R; a no-shadow cold arena cannot supply a lossless W4 promotion.
 
-## L31 — queue waits and split-tail cost (oak-direct, ROCm 10.2)
+## L31 — queue waits and split-tail cost (gpu-host, ROCm 10.2)
 
 - Replacing the overlap host event wait with a wait on its recording stream did **not** recover K1 (5.87 → 6.03 tok/s vs A0 12.96). No cross-device stream joins in the trace. With the original events and `GPU_MAX_HW_QUEUES=1`, median GPU0 router wait fell from 2814 to 704 µs (14.15 tok/s). Retest that process-local workaround, not a global default.
 - Retire **B25 as a K8 speed optimization on this pair**, not as a capacity option. With global W4, no graphs and device greedy, A0/B25 delivered 37.55/28.54 pos/s. Of B25's 225.17 ms host wait over two tiles, just 1.55 ms was in explicit bridge waits; 137.61 ms was at VII routers. Fencing every VII launch moved the time out of the wait counter without improving throughput (27.90 pos/s, slightly different slot caps). See the [L31 ledger](control/ledger/L31-live-server-vit-and-b25-diag.json) for attribution, spill experiment and limits.

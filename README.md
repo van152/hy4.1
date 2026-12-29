@@ -1,6 +1,9 @@
 # hy4-infra
 
-Single-sequence Hy4.1-flash-INT4 inference for **oak-direct**. The engine runs
+> 公开文档中的 gpu-host、<gpu-host>、/home/user 是脱敏占位符，请替换成你的 SSH 别名和本机路径；可执行脚本中的本机路径需按实际环境调整。
+
+
+Single-sequence Hy4.1-flash-INT4 inference for **gpu-host**. The engine runs
 the target and a DFly draft on two different AMD GPUs, computes cold experts
 on the CPU, and reads Engram rows from NVMe. The HTTP front end speaks
 OpenAI Chat Completions and Anthropic Messages, including streaming, tools
@@ -36,7 +39,7 @@ Use Python 3.11+ with NumPy, Jinja2, tokenizers, h11, jsonschema, CPU PyTorch,
 Pillow and safetensors; the recovery suite also exercises the openai and
 anthropic SDKs against local fixtures.
 
-## Quickstart on oak-direct
+## Quickstart on gpu-host
 
 Run only after site clearance, from the **verified**, same-OID checkout.
 Do not buildDo not build on the home filesystem. The wrappers require prebuilt

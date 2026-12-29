@@ -1,6 +1,6 @@
 # Hy4 晨间 Quickstart · L28 Grand Unification v3
 
-**离线候选，不是生产放行。** 仅使用 `exp/L28-final-unification-v3`：基线 `531c295` 加 L24 `4542b21`、L25 `12034ff`。见 [L28 证据](../control/ledger/L28-final-unification-v3.json) 与 [交接](../HANDOFF.md)。不重启、不部署、不更新 main。00:49 失联原因未定；不要假定 oak-ubuntu 与 oak-direct 为同一现场。07:50 到计划 08:00 关机不足 900 秒，不得开窗或压缩流程。
+**离线候选，不是生产放行。** 仅使用 `exp/L28-final-unification-v3`：基线 `531c295` 加 L24 `4542b21`、L25 `12034ff`。见 [L28 证据](../control/ledger/L28-final-unification-v3.json) 与 [交接](../HANDOFF.md)。不重启、不部署、不更新 main。00:49 失联原因未定；不要假定 gpu-host 与 gpu-host 为同一现场。07:50 到计划 08:00 关机不足 900 秒，不得开窗或压缩流程。
 
 **1｜本地准备：仅离线。** 仓库根目录运行：
 

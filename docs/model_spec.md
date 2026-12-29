@@ -10,7 +10,7 @@ alone are 126,721,231,872 bytes; routed expert payload incl. scales is
 
 ## Reproduce
 
-Run on Linux, from the checkout. Tested on oak-direct (Ryzen 3900X, Python
+Run on Linux, from the checkout. Tested on gpu-host (Ryzen 3900X, Python
 3.14.8, torch 2.16.0+cpu, NumPy 2.5.5, tokenizers 1.0.1). The L0 work directory
 `/mnt/z/aiproject/hy4-infra/wt/L0-oracle-and-spec` has `.small/bin/python`
 and replayed `build-gold/*.npz`. For another checkout use an isolated CPU torch
