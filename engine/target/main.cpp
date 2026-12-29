@@ -407,10 +407,16 @@ DecodePolicy routes_for(const string& workload, bool oak_text, bool narrow) {
     if (oak_text) {
         // Long Q8 trades local panels for KV. Favor the remaining GPU0
         // experts during verification without biasing bulk prefill.
-        if (workload == "code")
-            return {.32f,.38f,4,narrow ? .15f : .12f,narrow ? .01f : .035f,true};
+        if (workload == "code") {
+            // Keep more of the cold and resident tails for short identifiers.
+            if (!narrow) return {.28f,.32f,4,.12f,.035f,true};
+            return {.32f,.38f,4,.15f,.01f,true};
+        }
         if (workload == "math") return {.30f,.34f,3,.13f,.035f,true,false,9,.02f};
-        if (workload == "zh") return {.27f,.30f,5,narrow ? .15f : .12f,narrow ? .01f : .035f,true,true,10,.012f};
+        if (workload == "zh") {
+            if (!narrow) return {.32f,.35f,5,.13f,.035f,true,true,9,.02f};
+            return {.27f,.30f,5,.15f,.01f,true,true,10,.012f};
+        }
         if (workload == "en") return {.30f,.32f,4,.13f,.04f,true,true,10,.02f};
     }
     if (workload == "code") return {.35f,.42f,4,.15f,.045f,true};
@@ -566,10 +572,11 @@ int main(int argc, char** argv) try {
     WorkloadHints hints;
     if (stack || margin > 0 || (speculative && span)) words = word_classes(argv[1]);
     std::vector<uint8_t> groups;
-    bool phrase = stack && span && !margin;
+    // Calibrating the proposal must not relax target verification.
+    bool phrase = false;
     if (auto arg = std::getenv("HY4_PHRASE")) {
-        if (string(arg) == "0") phrase = false;
-        else if (string(arg) != "1") throw std::invalid_argument("HY4_PHRASE: 0 | 1");
+        if (string(arg) == "1") phrase = stack && span && !margin;
+        else if (string(arg) != "0") throw std::invalid_argument("HY4_PHRASE: 0 | 1");
     }
     if (stack) groups = load_vocab(argv[1],hints,phrase);
     const char* size = std::getenv("HY4_LC_BEAM");
