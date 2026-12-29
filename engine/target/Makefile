@@ -77,6 +77,10 @@ build/libtarget.a: $(objects)
 build/profiles.bin: ../../tracks/hotset/profiles.bin | build
 	cp $< $@
 
+build/bench_packed: build/bench_packed.o build/ops.o deps
+	hipcc $(ARCH) build/bench_packed.o build/ops.o $(kernels) ../core/build/libhy4_tier.a \
+	    -lgomp -l:libjansson.so.4 -pthread -o $@
+
 build/target: build/main.o build/libtarget.a build/profiles.bin deps
 	hipcc $(ARCH) build/main.o build/libtarget.a $(kernels) ../runtime/build/libhy4_runtime.a ../core/build/libhy4_tier.a \
 	    -lgomp -l:libjansson.so.4 -pthread -o $@

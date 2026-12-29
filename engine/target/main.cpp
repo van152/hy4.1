@@ -596,6 +596,26 @@ int main(int argc, char** argv) try {
     Monitor monitor;
     auto start = Clock::now();
     budget.topology = topo;
+    const char* agent = std::getenv("HY4_AGENT");
+    if (agent && string(agent) != "0" && string(agent) != "1")
+        throw std::invalid_argument("HY4_AGENT: 0 | 1");
+    const bool agent_mode = agent && string(agent) == "1";
+    const char* backbone = std::getenv("HY4_BACKBONE");
+    if (backbone && string(backbone) != "off" && string(backbone) != "fp6")
+        throw std::invalid_argument("HY4_BACKBONE: off | fp6");
+    // Placement is fixed at load time. Long tool turns regressed under FP6;
+    // keep the original projections for the entire Agent session.
+    if (backbone && string(backbone) == "fp6" && agent_mode)
+        std::cerr << "hy4 agent: keeping native backbone\n";
+    if (backbone && string(backbone) == "fp6" && !agent_mode) {
+        hipDeviceProp_t prop{};
+        HY4_HIP(hipGetDeviceProperties(&prop,0));
+        if (std::strncmp(prop.gcnArchName,"gfx1201",7))
+            throw std::invalid_argument("HY4_BACKBONE requires gfx1201 on GPU0");
+        budget.pack_fp6 = [](const void* src, void* dst, int cols, int first, int n, void* stream) {
+            pack_fp6(src,dst,cols,first,n,static_cast<hipStream_t>(stream));
+        };
+    }
     // Long Q8 sessions move W4 experts out of VRAM. Keep the live RAM
     // floor, but allow the extra GiB available on headless oak.
     if (threads == 12 && (!worker || text_worker) && !mixed && topo == Topology::A0 &&
@@ -666,6 +686,8 @@ int main(int argc, char** argv) try {
     layout.reserve(budget,worker,text_worker,tiled);
     Model model(catalog,budget);
     auto& p = model.placement();
+    if (p.packed_savings)
+        std::cerr << "hy4 packed savings: " << p.packed_savings << " bytes\n";
     cout << R"({"load_s":)" << elapsed(start)/1e6 << R"(,"ranked":)" << !budget.expert_rank.empty();
     cout << R"(,"topology":")" << (topo == Topology::B25 ? "B25" : "A0")
          << R"(","cold_format":")" << (mixed ? "mixedbit" : "w4")
@@ -741,10 +763,6 @@ int main(int argc, char** argv) try {
                 reference = [&](const vector<int>& ids, int n) { return generate(target,ids,n).tokens; };
             const auto log = std::getenv("HY4_SERVER_STATS");
             const bool stats = log && string(log) == "1";
-            const auto agent = std::getenv("HY4_AGENT");
-            if (agent && string(agent) != "0" && string(agent) != "1")
-                throw std::invalid_argument("HY4_AGENT: 0 | 1");
-            const bool agent_mode = agent && string(agent) == "1";
             hy4::server::serve(target,cap,[&](const vector<int>& ids, int n, Options opt) {
                 opt.online_width = online;
                 opt.span = online && span;

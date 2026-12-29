@@ -3,6 +3,7 @@
 #include "ops.hpp"
 #include "decode.hpp"
 #include <cfloat>
+#include "../kernels/unpack.hpp"
 
 namespace hy4::target {
 namespace {
@@ -12,10 +13,17 @@ namespace {
 using Pair = int __attribute__((ext_vector_type(2)));
 using Acc = float __attribute__((ext_vector_type(8)));
 
+template<bool Bulk = false>
 __global__ void pack_verify(const float* x, Pair* data, float* scale, int k) {
 #if !defined(__gfx1201__)
     (void)x; (void)data; (void)scale; (void)k;
 #else
+    if constexpr (Bulk) {
+        int slab = blockIdx.y*gridDim.x;
+        x += slab*8*128;
+        data += slab*256;
+        scale += slab*8;
+    }
     int g = blockIdx.x, b = threadIdx.x/16, j = threadIdx.x%16;
     auto v = *reinterpret_cast<const Acc*>(x+(min(b,k-1)*gridDim.x+g)*128+j*8);
     float peak = 1.e-12f;
@@ -66,6 +74,73 @@ __global__ void verify_mm(Linear a, const Pair* __restrict__ x, const float* sca
     if (t >= 128) tile[0][t-128] = sum;
     __syncthreads();
     if (t < 128) parts[(blockIdx.y*8+t/16)*a.rows+row] = sum+tile[0][t];
+#endif
+}
+
+__global__ void fp6_mm(FP6Linear a, const Pair* __restrict__ x,
+                       const float* scale, float* parts, int k) {
+#if !defined(__gfx1201__)
+    (void)a; (void)x; (void)scale; (void)parts; (void)k;
+#else
+    int t = threadIdx.x, wave = t/32, r = t%16, half = t/16%2;
+    int row = blockIdx.x*16+r, groups = a.cols/128, g = blockIdx.y*8+wave;
+    FP6Tile tile(a.data,blockIdx.x*groups+g,t%32);
+    Acc dot{};
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        auto u = x[g*256+(j*2+half)*16+r];
+        dot = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(u,tile.get(j),dot);
+    }
+    // Fold the residual into the lower half-wave before reducing eight
+    // independent 128-column tiles. One LDS barrier per partial output.
+    float s = bf(a.scale[(row/128)*groups+g]);
+    __shared__ float partial[8][128];
+    auto sc = *reinterpret_cast<const Acc*>(scale+g*8);
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        float low = __shfl_xor(dot[m],16,32);
+        float v = dot[m]+low*(1.f/16.f);
+        if (!half) partial[wave][m*16+r] = v*(s*sc[m]);
+    }
+    __syncthreads();
+    if (t < k*16) {
+        float y = 0;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) y += partial[j][t];
+        parts[(blockIdx.y*k+t/16)*a.rows+row] = y;
+    }
+#endif
+}
+
+// Prefill contracts sixteen actual tokens per wave, with a second WMMA
+// for their residuals. Input uses the decode packer in adjacent 8-row
+// slabs. No expanded weight or per-token split-K buffer is required.
+__global__ void fp6_bulk(FP6Linear a, const Pair* __restrict__ x,
+                         const float* scales, float* y) {
+#if !defined(__gfx1201__)
+    (void)a; (void)x; (void)scales; (void)y;
+#else
+    int lane = threadIdx.x%32, r = lane%16, half = lane/16;
+    int tile = blockIdx.x*4+threadIdx.x/32;
+    int row = tile*16+r, groups = a.cols/128;
+    int token = blockIdx.y*16;
+    Acc acc{};
+    for (int g = 0; g < groups; ++g) {
+        FP6Tile w(a.data,tile*groups+g,lane);
+        const auto* input = x+((token/8+r/8)*groups+g)*256+half*16+r%8;
+        Acc hi{}, lo{};
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            auto v = w.get(j);
+            hi = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(input[j*32],v,hi);
+            lo = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(input[j*32+8],v,lo);
+        }
+        float s = bf(a.scale[(row/128)*groups+g]);
+        auto scale = reinterpret_cast<const Acc*>(scales)[(token/8+half)*groups+g];
+        acc += (hi+lo*(1.f/16.f))*(s*scale);
+    }
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) y[(token+half*8+m)*a.rows+row] = acc[m];
 #endif
 }
 
@@ -421,12 +496,44 @@ void verify_fp8(Linear a, const float* x, float* y, float* scratch, int k, Strea
     auto data = reinterpret_cast<Pair*>(scratch);
     auto scale = scratch+groups*512;
     auto parts = scale+groups*8;
-    pack_verify<<<groups,128,0,s>>>(x,data,scale,k);
+    pack_verify<><<<groups,128,0,s>>>(x,data,scale,k);
     verify_mm<<<dim3(a.rows/16,groups/8),256,0,s>>>(a,data,scale,parts);
     verify_reduce<<<k*a.rows/256,256,0,s>>>(parts,y,groups/8,8*a.rows);
 #else
     (void)scratch;
     fp8_linear(a,x,y,k,s);
+#endif
+}
+
+void fp6_linear(FP6Linear a, const float* x, float* y, float* scratch, int k, Stream s) {
+#if defined(__gfx1201__) || !defined(__HIP_DEVICE_COMPILE__)
+    if (!scratch || a.cols%1024 || a.rows%256 || a.cols > 16384 || a.rows > 16384 ||
+        k < 1 || k > 2048)
+        throw std::invalid_argument("invalid FP6 projection");
+    int groups = a.cols/128;
+    auto data = reinterpret_cast<Pair*>(scratch);
+    // Bound activation scratch to 8.25 MiB, also during prefill lookahead.
+    while (k >= 16) {
+        int rows = std::min(k/16,16)*16;
+        auto scale = scratch+groups*64*rows;
+        pack_verify<true><<<dim3(groups,rows/8),128,0,s>>>(x,data,scale,8);
+        fp6_bulk<<<dim3(a.rows/64,rows/16),128,0,s>>>(a,data,scale,y);
+        x += rows*a.cols;
+        y += rows*a.rows;
+        k -= rows;
+    }
+    auto scale = scratch+groups*512;
+    auto parts = scale+groups*8;
+    for (; k > 0; k -= 8) {
+        int rows = std::min(k,8), count = rows*a.rows;
+        pack_verify<><<<groups,128,0,s>>>(x,data,scale,rows);
+        fp6_mm<<<dim3(a.rows/16,groups/8),256,0,s>>>(a,data,scale,parts,rows);
+        verify_reduce<<<count/256,256,0,s>>>(parts,y,groups/8,count);
+        x += rows*a.cols;
+        y += count;
+    }
+#else
+    (void)a; (void)x; (void)y; (void)scratch; (void)k; (void)s;
 #endif
 }
 

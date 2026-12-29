@@ -1,5 +1,6 @@
 #pragma once
 #include "../geometry.hpp"
+#include "../kernels/packed.hpp"
 
 #include <array>
 #include <atomic>
@@ -124,6 +125,9 @@ constexpr int tail_device(Topology t) { return layer_device(t,moe_layers); }
 constexpr size_t host_ceiling = 58 * GiB; // includes reserve; still bounded by live RAM/cgroup
 
 struct Budget {
+    // The target supplies the HIP launcher; non-target loader users need
+    // neither HIP headers nor a link dependency on the projection kernels.
+    void (*pack_fp6)(const void*,void*,int,int,int,void*) = nullptr;
     std::array<size_t, 2> gpu_reserve{768 * MiB, 768 * MiB};
     size_t host_reserve = 2 * GiB;
     unsigned readers = 8;
@@ -176,6 +180,7 @@ struct Placement {
     std::array<size_t, 2> gpu_experts{}; // legacy prefix columns only (zero for a map)
     std::array<size_t, 2> gpu_slots{};   // total layer-experts on each GPU, all policies
     std::array<std::array<int8_t, experts>, moe_layers> owner{}; // [layer-1][id], host/0/1
+    size_t packed_savings = 0;
     size_t host_bytes = 0;
     size_t ssd_bytes = 0;
     std::string expert_profile;
@@ -208,6 +213,7 @@ public:
     cold::Panel cold_panel(int layer, int id) const;
     // Raw, non-owning view. Embedding rows are only accessible via EngramReader.
     View view(const std::string& name, int expert_id = -1) const;
+    FP6Linear fp6(const std::string& name, int device) const;
     Weight weight(const std::string& name, int expert_id = -1) const;
 
 private:

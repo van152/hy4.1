@@ -137,6 +137,7 @@ struct Weights {
     const Catalog& c;
     const Model& m;
     int device = 0;
+    float* packed_scratch = nullptr; // idle MLA split arena on the same stream
     template<class T> const T* get(const string& name, DType dtype, size_t count) const {
         const Tensor& t = c.at(name);
         if (t.dtype != dtype || t.bytes != count*sizeof(T) || t.kind != Kind::hot)
