@@ -21,6 +21,7 @@ void embed(BF table, Tokens ids, float* streams, int k, Stream s, int pos = 0, i
            const float* image = nullptr, int first = 0);
 void swa_rope(float* q, const float* kv, void* cache, KVFormat format, int rows,
               const float* angles, const int* position, int k, Stream s);
+void fp6_linear(FP6Linear, const float* x, float* y, float* scratch, int k, Stream s);
 void verify_fp8(Linear, const float*, float*, float* scratch, int k, Stream s);
 void bf_linear(BF weight, const float* x, float* y, int rows, int cols, int k,
                Stream s, BF bias = nullptr);

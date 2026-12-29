@@ -106,6 +106,7 @@ struct Engine::Impl {
           partial(k*9*32), qa(tile_rows_max*1024), index_q(tile_rows_max*2048), factors(tile_rows_max*16),
           splits(0,dispatch.scratch()+tile_rows_max*2*routes*dim),
           memory(w,k,lo,hi,{},dispatch.scratch()), history(session.history) {
+        w.packed_scratch = splits.p;
         // Standalone FFN uses packed FP8 inputs; lookahead instead needs
         // a 16-query, 512-key K/V tile alongside half as many FFN rows.
         constexpr int ffn_half = device_rows*(width+experts+2*dim);
@@ -131,6 +132,8 @@ struct Engine::Impl {
             const auto& t = w.c.at(name);
             if (t.shape.size() != 2 || t.shape[0] != size_t(rows) || t.shape[1] != size_t(cols))
                 throw std::runtime_error("projection shape: "+path);
+            if (t.encoding == Encoding::fp8_block128 && w.m.fp6(name,w.device).data)
+                return w.linear(r,path,x,y,rows,cols);
             Linear matrix{nullptr,nullptr,rows,cols};
             if (t.encoding == Encoding::fp8_block128) {
                 matrix.weight = w.get<uint8_t>(name,DType::F8_E4M3,rows*cols);

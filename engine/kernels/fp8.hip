@@ -13,6 +13,47 @@ namespace {
     return (code & 128) ? -v : v;
 }
 
+// Checkpoint chunks end on 128-value boundaries, not necessarily rows.
+// Each group is written directly into its final Wave32 tile.
+__global__ void compress(const uint8_t* src, uint8_t* dst, int groups, int start) {
+    int i = blockIdx.x*blockDim.x+threadIdx.x;
+    int group = start+i/16, row = group/groups, g = group%groups;
+    int tile = (row/16)*groups+g, r = row%16, j = i/2%8, lane = i%2*16+r;
+    auto base = dst+tile*16*fp6_bytes;
+    float w[8], peak = 0;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        w[k] = fabsf(decode(src[i*8+k]));
+        peak = fmaxf(peak,w[k]);
+    }
+    #pragma unroll
+    for (int d = 2; d; d /= 2) peak = fmaxf(peak,__shfl_xor(peak,d,4));
+    int e = peak ? int(ceilf(log2f(peak/30.f))) : 0;
+    float step = ldexpf(1.f,e);
+    if (!(i%4)) base[1536+4*r+j/2] = max(0,8*(e+8));
+
+    unsigned low = 0, high = 0;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        float a = w[k]/step;
+        float unit = a <= 8.f ? .5f : a <= 16.f ? 1.f : 2.f;
+        float v = nearbyintf(a/unit)*unit;
+        unsigned m = v <= 8.f ? v*2 : v <= 16.f ? v+8 : v*.5f+16;
+        // For e<=-8 the rounded E4M3 magnitude fits in five bits.
+        if (e <= -8) {
+            float x = v*step;
+            m = x < 1.f/64 ? unsigned(x*512) : (__float_as_uint(x)>>20)-960;
+        }
+        // Put sign next to the three low bits for byte-parallel expansion.
+        unsigned nibble = (m&7) | ((src[i*8+k]&128)>>4);
+        low |= nibble << ((k%4)*8+(k/4)*4);
+        high |= (m>>3) << ((k%4)*8+(k/4)*2);
+    }
+    reinterpret_cast<unsigned*>(base)[(j/4*32+lane)*4+j%4] = low;
+    high |= __shfl_xor(high,2,16)<<4;
+    if (!(j%2)) reinterpret_cast<unsigned*>(base+1024)[lane*4+j/2] = high;
+}
+
 template<int Width, int Threads>
 __global__ void roundtrip(const float* x, float* y) {
     constexpr int count = Width/Threads;
@@ -102,6 +143,12 @@ void launch(Linear w, const float* x, float* y, hipStream_t stream, int tiles = 
     linear<B><<<grid,256,0,stream>>>(w,x,y);
 }
 } // namespace
+
+void pack_fp6(const void* src, void* dst, int cols, int first, int count, hipStream_t s) {
+    if (cols%128 || first%128 || count%1024) throw std::invalid_argument("invalid FP6 chunk");
+    compress<<<count/1024,128,0,s>>>(static_cast<const uint8_t*>(src),
+                                    static_cast<uint8_t*>(dst),cols/128,first/128);
+}
 
 void fp8_roundtrip(const float* x, float* y, int groups128, hipStream_t stream) {
     roundtrip<128,32><<<groups128,32,0,stream>>>(x, y);

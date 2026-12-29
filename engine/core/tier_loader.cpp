@@ -123,6 +123,26 @@ size_t page_tables(size_t bytes) {
     return total;
 }
 
+// Never infer compressibility from dimensions: the router, indexer,
+// DFly, iHC, Engram, q_b and layer zero retain their checkpoint bytes.
+bool use_fp6(const Budget& b, const std::string& name, const Tensor& t) {
+    if (!b.pack_fp6 || t.kind != Kind::hot || name.compare(0,13,"model.layers.") ||
+        name.compare(13,2,"0.") == 0) return false;
+    auto path = std::string_view(name).substr(name.find('.',13)+1);
+    if (path != "self_attn.linear_gate.weight" && path != "self_attn.o_proj.weight")
+        return false;
+    if (t.shape.size() != 2 || t.shape[0]%256 || t.shape[1]%1024 ||
+        t.shape[0] > 16384 || t.shape[1] > 16384 ||
+        t.dtype != DType::F8_E4M3 || t.encoding != Encoding::fp8_block128 ||
+        t.bytes != t.shape[0]*t.shape[1])
+        throw std::invalid_argument("invalid FP6 source: "+name);
+    return true;
+}
+
+size_t resident_bytes(const Tensor& t, bool fp6) {
+    return fp6 ? t.bytes/128*fp6_bytes : t.bytes;
+}
+
 struct Shape {
     size_t jobs = 0, slices = 0, tensors = 0;
     size_t spans() const { return plus(jobs,slices); }
@@ -161,7 +181,7 @@ Shape shape(const Catalog& catalog, const Budget& b, const Placement& p,
         if (!sparse) s.jobs = plus(s.jobs,1+(t.bytes-1)/chunk);
         runs.clear();
         if (t.kind == Kind::hot) {
-            runs.push_back({storage_device(b,name),0,t.bytes});
+            runs.push_back({storage_device(b,name),0,resident_bytes(t,use_fp6(b,name,t))});
         } else {
             const auto& row = p.owner.at(t.expert_layer-1);
             const size_t stride = t.bytes/experts;
@@ -241,12 +261,14 @@ struct Entry {
     Tensor tensor;
     std::vector<Slice> slices;
     size_t part = 0;
+    bool fp6 = false;
 };
 
 struct CopySpan {
     std::byte* dst;
     size_t src, bytes;
     int tier; // GPUs 0/1, RAM 2
+    const Entry* packed = nullptr;
 };
 struct ReadJob {
     const Shard* file;
@@ -326,7 +348,9 @@ Placement plan_placement(const Catalog& catalog, const Budget& budget) {
         case Kind::hot: {
             int d = storage_device(budget,name);
             auto& bytes = d == host ? p.host_bytes : hot.at(d);
-            bytes = plus(bytes,t.bytes);
+            auto size = resident_bytes(t,use_fp6(budget,name,t));
+            bytes = plus(bytes,size);
+            p.packed_savings += t.bytes-size;
             break;
         }
         case Kind::expert: {
@@ -350,7 +374,8 @@ Placement plan_placement(const Catalog& catalog, const Budget& budget) {
     std::array<size_t,2> room{};
     for (int d : {0,1}) {
         const auto info = gpu_info(d);
-        room[d] = expert_room(budget,d,hot[d],info.total,info.used,info.hip_free);
+        size_t transient = !d && p.packed_savings ? chunk : 0;
+        room[d] = expert_room(budget,d,hot[d]+transient,info.total,info.used,info.hip_free);
     }
     if (!budget.expert_profile.empty()) {
         if (slot != expert_bytes) throw std::runtime_error("unexpected profile expert stride");
@@ -442,6 +467,18 @@ struct Work {
     }
 
     void add(const Entry& e, bool mixed) {
+        if (e.fp6) {
+            const auto& s = e.slices.at(0);
+            if (e.slices.size() != 1 || s.arena->device != 0 ||
+                s.bytes != resident_bytes(e.tensor,e.fp6) || s.start+s.bytes > s.arena->size)
+                throw std::logic_error("invalid packed slice");
+            for (size_t i = 0; i < e.tensor.bytes; i += chunk) {
+                size_t n = std::min(chunk,e.tensor.bytes-i);
+                jobs.push_back({e.tensor.file.get(),e.tensor.offset+i,n,spans.size(),spans.size()+1,1});
+                spans.push_back({s.arena->ptr+s.start,0,n,0,&e});
+            }
+            return;
+        }
         if (mixed && e.tensor.kind == Kind::expert) {
             // Only hot runs survive shape(). Never bridge a hole with a raw read.
             for (const auto& s : e.slices) {
@@ -523,6 +560,7 @@ class Pipeline {
     Placement& layout;
     const affinity::Set& cores;
     Pinned pool;
+    Arena staging;
     std::vector<Slot> ring;
     std::vector<unsigned> free;
     std::array<std::deque<unsigned>,3> ready;
@@ -586,6 +624,17 @@ class Pipeline {
             const auto& span = work.spans[i];
             if (span.tier != tier) continue;
             const auto* src = s.data+span.src;
+            if (auto e = span.packed) {
+                // Single GPU0 uploader. DMA and pack are ordered on its stream,
+                // so all in-flight chunks can share the same 4 MiB staging.
+                int first = s.job->offset-e->tensor.offset;
+                int count = span.bytes;
+                HY4_HIP(hipMemcpyAsync(staging.ptr,src,span.bytes,hipMemcpyHostToDevice,stream));
+                budget.pack_fp6(staging.ptr,span.dst,e->tensor.shape[1],first,count,stream);
+                HY4_HIP(hipGetLastError());
+                s.bytes[tier] += count/128*fp6_bytes;
+                continue;
+            }
             if (tier == 2) std::memcpy(span.dst,src,span.bytes);
             else if (stream)
                 HY4_HIP(hipMemcpyAsync(span.dst,src,span.bytes,hipMemcpyHostToDevice,stream));
@@ -654,6 +703,11 @@ class Pipeline {
         Upload gpu(budget.ring_slots);
         try {
             gpu.init(tier);
+            if (!tier && layout.packed_savings) {
+                staging.device = 0;
+                staging.size = chunk;
+                staging.allocate();
+            }
             std::deque<unsigned> flying;
             for (;;) {
                 unsigned id;
@@ -1227,11 +1281,14 @@ struct Model::Impl {
     }
 
     void load(const Catalog& catalog, const Budget& budget, const affinity::Set& cores) {
+        if (budget.pack_fp6 && (!budget.async_load || budget.topology != Topology::A0))
+            throw std::invalid_argument("FP6 projections require async A0");
         layout = plan_placement(catalog,budget);
         size_t expected = 0, actual = 0;
         const auto sizes = shape(catalog,budget,layout,expected,
             [&](const std::string& name, const Tensor& t, const std::vector<Run>& runs) {
                 auto& e = entries.emplace(name,Entry{t,{}}).first->second;
+                e.fp6 = use_fp6(budget,name,t);
                 e.slices.reserve(runs.size());
                 for (const auto& r : runs) {
                     auto& arena = arenas[{r.device,r.device == host ? "" : t.file->path}];
@@ -1460,8 +1517,24 @@ cold::Panel Model::cold_panel(int layer, int id) const {
     return {data,cold::example_bytes};
 }
 
+FP6Linear Model::fp6(const std::string& name, int device) const {
+    if (!placement().packed_savings) return {};
+    const auto& e = impl_->entries.at(name);
+    if (!e.fp6) return {};
+    if (impl_->poisoned) throw ProfileFatal();
+    const auto& s = e.slices.at(0);
+    int rows = e.tensor.shape[0], cols = e.tensor.shape[1];
+    auto scale = view(e.tensor.scale);
+    if (device != 0 || s.arena->device != device || scale.device != device ||
+        scale.bytes != size_t(rows/128)*(cols/128)*2)
+        throw std::runtime_error("invalid FP6 resident projection: "+name);
+    return {reinterpret_cast<const uint8_t*>(s.arena->ptr+s.start),
+            reinterpret_cast<const uint16_t*>(scale.data),rows,cols};
+}
+
 View Model::view(const std::string& name, int id) const {
     const auto& e = impl_->entries.at(name);
+    if (e.fp6) throw std::logic_error("raw access to packed weight: "+name);
     const bool moe = e.tensor.kind == Kind::expert;
     if (moe ? id < 0 || id >= int(experts) : id != -1) throw std::out_of_range("expert ID");
     if (moe && placement().cold_format == ColdFormat::mixedbit &&

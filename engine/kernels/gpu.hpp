@@ -1,5 +1,6 @@
 #pragma once
 #include "moe.hpp"
+#include "packed.hpp"
 #include "../kv.hpp"
 #include <hip/hip_runtime_api.h>
 
@@ -22,6 +23,7 @@ struct Linear {
     const uint16_t* scale;
     int rows, cols;
 };
+void pack_fp6(const void* src, void* dst, int cols, int first, int count, hipStream_t);
 void fp8_linear(Linear w, const float* x, float* y, int batch, hipStream_t stream);
 void fp8_roundtrip(const float* x, float* y, int groups128, hipStream_t stream);
 

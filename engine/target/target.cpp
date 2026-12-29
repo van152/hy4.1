@@ -81,10 +81,14 @@ void linear_impl(const Weights& w, const Run& r, const string& path, const float
     if (t.shape.size() != 2 || t.shape[0] != size_t(rows) || t.shape[1] != size_t(cols))
         throw std::runtime_error("projection shape: "+path);
     if (t.encoding == Encoding::fp8_block128 && !bias) {
-        Linear l{w.get<uint8_t>(name,DType::F8_E4M3,rows*cols),
-                 w.bf(t.scale,(rows/128)*(cols/128)),rows,cols};
-        if (scratch) verify_fp8(l,x,y,scratch,r.k,r.s);
-        else fp8_linear(l,x,y,r.k,r.s);
+        if (auto a = w.m.fp6(name,w.device); a.data) {
+            fp6_linear(a,x,y,w.packed_scratch,r.k,r.s);
+        } else {
+            Linear l{w.get<uint8_t>(name,DType::F8_E4M3,rows*cols),
+                     w.bf(t.scale,(rows/128)*(cols/128)),rows,cols};
+            if (scratch) verify_fp8(l,x,y,scratch,r.k,r.s);
+            else fp8_linear(l,x,y,r.k,r.s);
+        }
     } else {
         bf_linear(w.bf(name,rows*cols),x,y,rows,cols,r.k,r.s,bias ? w.bf(path+".bias",rows) : nullptr);
     }
@@ -128,6 +132,7 @@ struct Stage {
           memory(w,batch,lo,hi,io), routing(routes) {
         hipDeviceProp_t prop{};
         HY4_HIP(hipGetDeviceProperties(&prop,w.device));
+        w.packed_scratch = a.splits.p;
         matrix = !w.device && end == layers && !std::strncmp(prop.gcnArchName,"gfx1201",7);
     }
 
