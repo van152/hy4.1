@@ -9,6 +9,7 @@
 
 namespace hy4::target {
 void merge_shards(float*, const float*, const float*, bool, int, Stream);
+void pull_packet(void*, const void*, size_t, Stream);
 namespace {
 constexpr int n = max_batch*dim;
 constexpr int nr = max_batch*routes;
@@ -51,12 +52,22 @@ struct Device {
     }
 
     void launch(const Run& r, int layer, const Plan& plan, float* staging,
-                const float* local_x, float* merged, Stream s, bool residual = false) {
+                const float* local_x, float* merged, Stream s, bool residual = false,
+                const float* mapped_input = nullptr) {
         int inputs = local_x && !residual ? 0 : r.k*dim;
         int floats = inputs+r.k*routes;
         size_t job_bytes = plan.jobs.size()*sizeof(Job);
         std::memcpy(staging+floats,plan.jobs.data(),job_bytes);
-        r.copy(packet.p,staging,floats*sizeof(float)+job_bytes,hipMemcpyHostToDevice,s,inputs != 0);
+        size_t bytes = floats*sizeof(float)+job_bytes;
+        if (mapped_input) {
+            // Pull the pinned packet once on VII's compute stream. The many
+            // expert workgroups then reuse x and jobs from device memory.
+            pull_packet(packet.p,mapped_input,bytes,s);
+            if (r.stats) {
+                r.stats->bytes += bytes;
+                ++r.stats->data_legs;
+            }
+        } else r.copy(packet.p,staging,bytes,hipMemcpyHostToDevice,s,inputs != 0);
         auto base = reinterpret_cast<const float*>(packet.p);
         auto jobs = reinterpret_cast<const Job*>(base+floats);
         if (r.profile) HY4_HIP(hipEventRecord(begin,s));
@@ -422,7 +433,9 @@ struct Routing::Impl {
         // metadata packet holds the CPU result; neither aliases x or gains.
         if (fast && away) {
             HY4_HIP(hipSetDevice(1));
-            second.launch(r,layer,b,x,nullptr,mapped[1],remote.s);
+            // mapped[1] aliases peer in the same portable bounce allocation.
+            auto input = mapped[1]-(peer-x);
+            second.launch(r,layer,b,x,nullptr,mapped[1],remote.s,false,input);
             peer_done.record(remote.s);
             HY4_HIP(hipSetDevice(0));
         }
