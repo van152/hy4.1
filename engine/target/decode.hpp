@@ -108,7 +108,6 @@ struct Options {
     float margin = 0;
     const runtime::Piece* words = nullptr;
     const uint8_t* groups = nullptr;
-    bool allow_rescue = true;
     bool online_width = false;
     bool bypass = false;
 };
@@ -418,7 +417,7 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         scope.router_us = scope.peer_us = 0;
         auto verify = Clock::now();
         PhraseScore scores[max_batch]{};
-        bool phrase = prose && opt.allow_rescue && plan.rows >= 3 &&
+        bool phrase = prose && plan.rows >= 3 &&
                       std::any_of(plan.ids+1,plan.ids+plan.rows-1,[&](int id){ return opt.groups[id]; });
         result.phrase_checks += phrase;
         scope.scoring = phrase ? scores : nullptr;

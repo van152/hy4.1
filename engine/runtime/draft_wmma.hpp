@@ -42,9 +42,9 @@ __global__ void pack_a(const BF* input, Pair* out, float* scales, const float* p
 
 template<bool Head, int Waves>
 __global__ void mm8(Linear a, const Pair* __restrict__ x, const float* scales, BF* y,
-                    float* raw_head = nullptr, int raw_rows = 0) {
+                    float* first_two = nullptr) {
 #if !defined(__gfx1201__)
-    (void)a; (void)x; (void)scales; (void)y; (void)raw_head; (void)raw_rows;
+    (void)a; (void)x; (void)scales; (void)y; (void)first_two;
 #else
     // Each wave contracts 7 x 128 by 128 x 16 at a time. The first
     // half-wave owns rows 0..7 of the result. No expanded weight copy.
@@ -77,7 +77,7 @@ __global__ void mm8(Linear a, const Pair* __restrict__ x, const float* scales, B
         int dst = (i/16)*a.n+blockIdx.x*16+i%16;
         y[dst] = bf(Head ? sum : sum*scales[0]);
         if constexpr (Head)
-            if (i < raw_rows*16) raw_head[dst] = sum;
+            if (first_two && i < 2*16) first_two[dst] = sum;
     }
 #endif
 }

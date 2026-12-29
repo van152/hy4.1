@@ -496,9 +496,6 @@ int main(int argc, char** argv) try {
     if (margin > 0 || (speculative && span)) words = word_classes(argv[1]);
     std::vector<uint8_t> groups;
     bool phrase = stack && span && !margin;
-    // The text worker may widen a proposal across a phrase boundary,
-    // but only an explicit opt-in can override a target argmax.
-    const bool allow_rescue = !text_worker || std::getenv("HY4_PHRASE");
     if (auto arg = std::getenv("HY4_PHRASE")) {
         if (string(arg) == "0") phrase = false;
         else if (string(arg) != "1") throw std::invalid_argument("HY4_PHRASE: 0 | 1");
@@ -696,7 +693,6 @@ int main(int argc, char** argv) try {
                 opt.margin = margin;
                 opt.words = words.data();
                 opt.groups = groups.empty() ? nullptr : groups.data();
-                opt.allow_rescue = allow_rescue;
                 opt.bypass = bypass;
                 opt.cascade = screening;
                 opt.leaf_swap = leaf;

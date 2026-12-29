@@ -261,16 +261,16 @@ HybridPlan span_plan(const SuffixIndex& history, int anchor, const VerifyCost& c
         const auto& path = d.winner[q-1];
         int id = path.ids[q-1];
         if (!(SuffixIndex::text(id) || (d.beam == 1 && protocol(id))) || !std::isfinite(path.logp)) break;
-        // Chinese LC mass already prices the prefix. Soften the empirical
-        // prior and discount the less certain tail after the first two slots.
-        double log_reach = (d.text == Proposal::Text::other ? 1.2 : 1.75)*path.logp;
-        if (d.text == Proposal::Text::zh) log_reach -= .12*std::max(0,q-2);
-        double survival = std::exp(log_reach);
+        // Discount saturated LC peaks after actual misses in the same
+        // confidence band, including the label at a clipped boundary.
+        // On free-form text, saturated confidence often survives a wrong
+        // first token. Charge the full empirical prior before buying its tail.
+        double survival = std::exp((d.prose ? 1.75 : 1.2)*path.logp);
         bool agrees = m.order >= 2;
         for (int j = 0; j < q; ++j) {
             agrees = agrees && j < m.n && path.ids[j] == m.ids[j];
             double p = prior(j,path.confidence[j],agrees);
-            survival *= d.text == Proposal::Text::en ? p : std::sqrt(p);
+            survival *= d.prose ? p : std::sqrt(p);
         }
         reward += survival;
         double score = rate(q,reward);
