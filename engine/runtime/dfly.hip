@@ -303,6 +303,7 @@ struct DFly::Impl {
     Correction lc;
     Activations act;
     int device, beam;
+    const Placement* placement;
     mla::Scratch scratch;
     DeviceBuffer<BF> hidden{dim}, x{dim}, a{queries*ff}, b{queries*ff}, kv{queries*kv_dim};
     DeviceBuffer<BF> logits{queries*vocab}, delta{vocab};
@@ -316,7 +317,7 @@ struct DFly::Impl {
     std::unique_ptr<DeviceBuffer<BeamScratch<4>>> four;
 
     Impl(Weights& w, Activations mode, int size)
-        : lc(w), act(mode), device(w.device()), beam(size) {
+        : lc(w), act(mode), device(w.device()), beam(size), placement(w.placement()) {
         if (beam != 1) {
             if ((beam != 2 && beam != 4) || act != Activations::dynamic_fp8)
                 throw std::invalid_argument("expected LC beam 1 or W4A8 beam 2/4");
@@ -417,7 +418,8 @@ struct DFly::Impl {
         lc_down<M><<<rank,128,0,s>>>(lc.down,vec,scale,low,lc.scales,i);
         if (mark) mark("LC_down",s);
         pack_mid<rank,128><<<M,128,0,s>>>(low,packed,scale,invalid);
-        lc_out<M><<<vocab/32,128,0,s>>>(lc.out,vec,scale,base,winners.ptr,invalid,branches);
+        const float* raw = i < 2 && q.first_two ? q.first_two+i*vocab : nullptr;
+        lc_out<M><<<vocab/32,128,0,s>>>(lc.out,vec,scale,base,winners.ptr,invalid,branches,raw);
         if constexpr (B > 1)
             confidence<<<M,256,0,s>>>(hidden.ptr+i*width,low,lc.w_conf,lc.bias,output.ptr,i,work->row);
         else if (i+1 == queries)
@@ -447,6 +449,11 @@ struct DFly::Impl {
         normalize<<<queries,256,0,s>>>(hidden.ptr,layers[0].input,x.ptr);
         for (int i = 0; i < int(views.size()); ++i)
             decode(q,i,views[i],pos,mark);
+        // Reuse the dead MLA reduction space. Read the live profile after
+        // morph, not the initial placement at worker startup.
+        static_assert(mla::splits*mla::states >= 2*vocab);
+        if (fp32 && q.native && q.buf && beam == 1 && placement && placement->expert_profile == "en")
+            q.first_two = q.partial;
         q.draft(head,hidden.ptr,logits.ptr,true);
         if (mark) mark("head",s);
         if (q.buf) normalize<<<queries,256,0,s>>>(hidden.ptr,lc.hn,b.ptr);
@@ -522,6 +529,10 @@ Proposal DFly::propose(int anchor, const TargetPrefix& p, hipStream_t s, double*
     using Clock = std::chrono::steady_clock;
     auto start = Clock::now();
     auto result = collect(s);
+    if (impl_->beam == 1 && impl_->placement && impl_->device == 0) {
+        const auto& profile = impl_->placement->expert_profile;
+        result.prose = profile == "zh" || profile == "en";
+    }
     if (readback_us)
         *readback_us = std::chrono::duration<double,std::micro>(Clock::now()-start).count();
     return result;
