@@ -556,15 +556,23 @@ int main(int argc, char** argv) try {
                           !budget.expert_profile.empty() && cfg.format == KVFormat::q8_0_v1;
     const char* graph = std::getenv("HY4_GRAPH");
     const bool graphs = graph ? string(graph) == "1" : oak_text && stack;
+    const auto agent = worker ? std::getenv("HY4_AGENT") : nullptr;
+    if (agent && string(agent) != "0" && string(agent) != "1")
+        throw std::invalid_argument("HY4_AGENT: 0 | 1");
+    const bool agent_mode = agent && string(agent) == "1";
     const bool auto_slots = !std::getenv("HY4_BASE_SLOTS");
-    const bool long_text = auto_slots && cap > 32768 && threads == 12 &&
+    const bool long_text = cap > 32768 && threads == 12 &&
                            (text_worker || mode == "spec") &&
                            cfg.format == KVFormat::q8_0_v1 && reclaim(budget);
     const char* turbo = std::getenv("HY4_PP_TURBO");
     if (long_text && cap > 128*1024 && stack && !std::getenv("HY4_CHUNK") &&
-        (!turbo || string(turbo) == "1"))
-        cfg.chunk = cfg.policy == prefill::Policy::stream || !cold::prefill_policy().up_rows
-            ? 512 : 2*prefill::device_rows;
+        (!turbo || string(turbo) == "1")) {
+        const bool grouped = cfg.policy != prefill::Policy::stream && cold::prefill_policy().up_rows;
+        if (auto_slots) cfg.chunk = grouped ? 2*prefill::device_rows : 512;
+        // Fixed residency need not force 128-row prefill. Stay below the
+        // wide-batch DSA and route-trimming threshold for agent prompts.
+        else if (agent_mode && grouped) cfg.chunk = 512;
+    }
     const bool tiled = oak_text && reclaim(budget) && cfg.policy != prefill::Policy::stream &&
                        (!turbo || string(turbo) == "1");
     Layout layout{cap,cfg.chunk,cfg.format};
@@ -672,10 +680,6 @@ int main(int argc, char** argv) try {
                 reference = [&](const vector<int>& ids, int n) { return generate(target,ids,n).tokens; };
             const auto log = std::getenv("HY4_SERVER_STATS");
             const bool stats = log && string(log) == "1";
-            const auto agent = std::getenv("HY4_AGENT");
-            if (agent && string(agent) != "0" && string(agent) != "1")
-                throw std::invalid_argument("HY4_AGENT: 0 | 1");
-            const bool agent_mode = agent && string(agent) == "1";
             hy4::server::serve(target,cap,[&](const vector<int>& ids, int n, Options opt) {
                 opt.online_width = online;
                 opt.span = online && span;
