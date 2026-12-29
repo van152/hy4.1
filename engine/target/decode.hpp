@@ -320,6 +320,13 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
     DecodeScope scope(opt.policy);
     Forecast forecast;
     forecast.row_ms = opt.policy.row_ms;
+    // Bulk prefill supplies no decode panel samples. Agent turns rarely
+    // verify K1, so a 300-panel anchor would price most extra rows at zero.
+    if (opt.policy.agent && target.chunk_size()) {
+        forecast.one = 60;
+        forecast.extra = 45;
+        forecast.panel_ms = .09;
+    }
     DraftGate gate;
     VerifyWall wall;
     runtime::SpanGate feedback;

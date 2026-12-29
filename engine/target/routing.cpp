@@ -74,8 +74,8 @@ struct Device {
         std::memcpy(staging+floats,plan.jobs.data(),job_bytes);
         size_t bytes = floats*sizeof(float)+job_bytes;
         if (mapped_input) {
-            // Pull the pinned packet once on VII's compute stream. The many
-            // expert workgroups then reuse x and jobs from device memory.
+            // Stage the pinned packet once on the consumer's compute stream.
+            // Only VII without a peer latent needs x in addition to metadata.
             pull_packet(packet.p,mapped_input,bytes,s);
             if (r.stats) {
                 r.stats->bytes += bytes;
@@ -463,7 +463,9 @@ struct Routing::Impl {
         }
         if (!split && home) {
             std::copy_n(gains,r.k*routes,local);
-            first.launch(r,layer,a,local,packet+r.k*experts,merged,r.overlap ? hot.s : r.s);
+            auto input = fast ? mapped[0]-(peer-local) : nullptr;
+            first.launch(r,layer,a,local,packet+r.k*experts,merged,r.overlap ? hot.s : r.s,
+                         false,input);
             if (r.overlap) hot_done.record(hot.s);
         }
         if (!fast && !r.overlap && !r.profile) shared();

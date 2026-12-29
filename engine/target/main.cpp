@@ -414,10 +414,13 @@ DecodePolicy routes_for(const string& workload, bool oak_text, bool narrow) {
         }
         if (workload == "math") return {.30f,.34f,3,.13f,.035f,true,false,9,.02f};
         if (workload == "zh") {
-            if (!narrow) return {.32f,.35f,5,.13f,.035f,true,true,9,.02f};
+            if (!narrow) return {.31f,.32f,5,.12f,.035f,true,true,10,.012f};
             return {.27f,.30f,5,.15f,.01f,true,true,10,.012f};
         }
-        if (workload == "en") return {.30f,.32f,4,.13f,.04f,true,true,10,.02f};
+        if (workload == "en") {
+            if (!narrow) return {.34f,.38f,4,.14f,.05f,true,true,8,.02f};
+            return {.30f,.32f,4,.13f,.04f,true,true,10,.02f};
+        }
     }
     if (workload == "code") return {.35f,.42f,4,.15f,.045f,true};
     if (workload == "math") return {.28f,.32f,4,.14f,.035f,true,false,10,.018f};
