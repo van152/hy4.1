@@ -228,6 +228,7 @@ struct Forecast {
     OnlinePrior prior;
     double panel_ms = .14, fixed_ms = 40, row_ms = 4;
     void timing(const StepStats& s, int rows, double us) {
+        if (s.graph_build_us) return;
         if (s.cold_jobs && s.cpu_us > 0)
             panel_ms = .75*panel_ms + .25*s.cpu_us/(1000*s.cold_jobs);
         if (us > s.cpu_us)
