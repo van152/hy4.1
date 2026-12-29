@@ -49,7 +49,7 @@ public:
     // Like append/rewind, single caller only. Retire the request and rewind
     // to zero first. No borrowed expert views may survive this boundary.
     MorphResult morph(Model&, const std::string& name);
-    void enable_graphs(bool enabled); // SWA, K1 only
+    void enable_graphs(bool enabled); // Per-stage, per-width decode segments
     int tail() const;
     // Scratch pass: consumes the current output lease; never advances history.
     // Return only a width, including the anchor, never a prediction.

@@ -115,6 +115,9 @@ struct Stage {
     struct Full : Tile { Segment shared, finish; };
     Tile swa[layers][batch];
     Full full[layers][batch];
+    // A profile morph can switch only the attention projections at K5..8.
+    // Keep their graphs separate and reuse the width-matched FFN segments.
+    Tile wide_tiles[layers][batch-4];
     // RouterTap can update its frame and owner map between launches.
     const bool static_router = !std::getenv("HY4_PROMOTE_VII") &&
                                !std::getenv("HY4_COLD_RANK") && !std::getenv("HY4_SKETCH");
@@ -159,15 +162,15 @@ struct Stage {
         if (r.trace && i < 3) r.dump(tag(i)+"index_q",a.index_q.p,2048);
     }
 
-    bool matrix_profile() const {
+    bool fast_text(const Run& r) const {
         auto scope = DecodeScope::current;
-        const auto& profile = w.m.placement().expert_profile;
-        return matrix && !cache.image.height && scope && scope->policy.fast &&
-               (profile == "code" || profile == "math");
+        return matrix && !cache.image.height && scope && scope->policy.fast && !r.profile && !r.trace;
     }
 
     bool use_matrix(const Run& r) const {
-        return r.k >= 5 && !r.profile && !r.trace && matrix_profile();
+        if (r.k < 5 || !fast_text(r)) return false;
+        const auto& profile = w.m.placement().expert_profile;
+        return profile == "code" || profile == "math";
     }
 
     void wide_linear(const Run& r, const string& path, const float* x, float* y, int rows, int cols) {
@@ -334,15 +337,13 @@ struct Stage {
     void layer(const Run& r, int i, const vector<int>* history) {
         if (history) memory.add(r,i,*history,a.streams.p);
         bool decode = history && !r.profile && !r.trace;
-        // Keep the FP32 and matrix captures disjoint across profile changes.
-        bool accelerated = matrix_profile();
-        bool repeated = DecodeScope::current && DecodeScope::current->policy.agent;
-        auto fused = decode && graphs && accelerated && (r.k == batch || repeated)
-                   ? &full[i][r.k-1] : nullptr;
+        // Short FP32 verification can replay the same static segments as
+        // WMMA. Position-dependent MLA, DSA publication and indexing stay live.
+        auto fused = history && graphs && fast_text(r) ? &full[i][r.k-1] : nullptr;
         bool dynamic = decode && (fused || !cache.layer[i]->dsa);
         Tile* tile = fused;
-        if (dynamic && graphs && !accelerated)
-            tile = &swa[i][r.k-1];
+        if (fused && use_matrix(r)) tile = &wide_tiles[i][r.k-5];
+        else if (!fused && dynamic && graphs) tile = &swa[i][r.k-1];
         auto attn = attention(r,i,dynamic,tile);
         auto route = [&] {
             if (i) r.timed(Profile::router_latent,[&] {

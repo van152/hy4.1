@@ -251,9 +251,9 @@ __global__ void expand_value(MLA p) {
 
 void attend(MLA p, int n, int queries, hipStream_t stream) {
     dim3 grid(n,p.heads,queries);
-    // Only full verification tiles amortize the contiguous specialization.
-    // Before eviction, every valid logical index is its physical slot.
-    bool dense = queries == 8 && !p.ids && !p.position && p.length <= p.window;
+    // Before eviction every valid logical index is its physical slot,
+    // including the masked final split of a short verifier.
+    bool dense = queries <= max_batch && !p.ids && !p.position && p.length <= p.window;
     if (dense && p.cache.format == KVFormat::bf16) {
         if (n == 1) splits<false,true,Access::contiguous_bf16><<<grid,256,0,stream>>>(p);
         else splits<false,false,Access::contiguous_bf16><<<grid,256,0,stream>>>(p);
