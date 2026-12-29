@@ -132,14 +132,17 @@ struct Engine::Impl {
             const auto& t = w.c.at(name);
             if (t.shape.size() != 2 || t.shape[0] != size_t(rows) || t.shape[1] != size_t(cols))
                 throw std::runtime_error("projection shape: "+path);
-            if (t.encoding == Encoding::fp8_block128 && w.m.fp6(name,w.device).data)
-                return w.linear(r,path,x,y,rows,cols);
-            Linear matrix{nullptr,nullptr,rows,cols};
-            if (t.encoding == Encoding::fp8_block128) {
-                matrix.weight = w.get<uint8_t>(name,DType::F8_E4M3,rows*cols);
-                matrix.scale = w.bf(t.scale,(rows/128)*(cols/128));
-            } else matrix.weight = reinterpret_cast<const uint8_t*>(w.bf(name,rows*cols));
-            matrix_linear(matrix,x,y,r.k,splits.p,r.s);
+            auto packed = t.encoding == Encoding::fp8_block128 ? w.m.fp6(name,w.device) : FP6Linear{};
+            if (packed.data) {
+                matrix_linear(packed,x,y,r.k,splits.p,r.s);
+            } else {
+                Linear matrix{nullptr,nullptr,rows,cols};
+                if (t.encoding == Encoding::fp8_block128) {
+                    matrix.weight = w.get<uint8_t>(name,DType::F8_E4M3,rows*cols);
+                    matrix.scale = w.bf(t.scale,(rows/128)*(cols/128));
+                } else matrix.weight = reinterpret_cast<const uint8_t*>(w.bf(name,rows*cols));
+                matrix_linear(matrix,x,y,r.k,splits.p,r.s);
+            }
             target::LoraBank::instance(w.device).apply(path,x,y,rows,cols,r.k,r.s);
             return;
         }

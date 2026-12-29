@@ -1,5 +1,6 @@
 #include "turbo.hpp"
 #include "../kernels/device.hpp"
+#include "../kernels/unpack.hpp"
 
 namespace hy4::prefill {
 namespace {
@@ -363,21 +364,33 @@ __global__ void pack_fp8(const float* x, Pair* a, float* scales, int rows) {
 #endif
 }
 
+#if defined(__gfx1201__)
+// Use the native single-component activation pack and reduction for both
+// formats. Only the source of the eight weight fragments differs.
+__device__ inline Pair fragment(Linear w, int n, int g, int k, int t) {
+    return reinterpret_cast<const Pair*>(w.weight)[n*(w.cols/8)+g*16+2*k+t/16%2];
+}
+
+__device__ inline Pair fragment(FP6Linear w, int n, int g, int k, int t) {
+    return FP6Tile(w.data,n/16*(w.cols/128)+g,t%32).get(k);
+}
+#endif
+
 // Each wave computes 32 activations x 32 outputs. An FP8 weight scale
 // applies to the entire tile, while the activation scale varies by row.
-__global__ void linear8(Linear w, const Pair* a, const float* scales, float* y, int rows) {
+template<class Matrix>
+__global__ void linear8(Matrix w, const Pair* a, const float* scales, float* y, int rows) {
 #if defined(__gfx1201__)
     int t = threadIdx.x, lane = t%16, part = t/16%2;
     int m = blockIdx.y*32, n = blockIdx.x*128+t/32*32+lane;
     int groups = w.cols/128;
-    auto weights = reinterpret_cast<const Pair*>(w.weight)+n*(w.cols/8);
     F result[2][2]{};
     for (int g = 0; g < groups; ++g) {
         F dot[2][2]{};
         #pragma unroll
         for (int k = 0; k < 16; k += 2) {
             int off = g*16+k+part;
-            Pair b[2] = {weights[off],weights[off+16*(w.cols/8)]};
+            Pair b[2] = {fragment(w,n,g,k/2,t),fragment(w,n+16,g,k/2,t)};
             #pragma unroll
             for (int i = 0; i < 2; ++i) {
                 Pair u = a[off*rows+m+i*16+lane];
@@ -431,14 +444,21 @@ __global__ void linear16(const uint16_t* w, const float* x, float* y, int n, int
 }
 } // namespace
 
+template<class Matrix>
+static void matrix8(Matrix w, const float* x, float* y, int rows, float* scratch, hipStream_t s) {
+    auto packed = reinterpret_cast<Pair*>(scratch);
+    auto scales = scratch+rows*w.cols/4;
+    pack_fp8<<<dim3(w.cols/128,rows/16),256,0,s>>>(x,packed,scales,rows);
+    linear8<<<dim3(w.rows/128,rows/32),128,0,s>>>(w,packed,scales,y,rows);
+}
+
+void matrix_linear(FP6Linear w, const float* x, float* y, int rows, float* scratch, hipStream_t s) {
+    matrix8(w,x,y,rows,scratch,s);
+}
+
 void matrix_linear(Linear w, const float* x, float* y, int rows, float* scratch, hipStream_t s) {
-    dim3 grid(w.rows/128,rows/32);
-    if (w.scale) {
-        auto packed = reinterpret_cast<Pair*>(scratch);
-        auto scales = scratch+rows*w.cols/4;
-        pack_fp8<<<dim3(w.cols/128,rows/16),256,0,s>>>(x,packed,scales,rows);
-        linear8<<<grid,128,0,s>>>(w,packed,scales,y,rows);
-    } else linear16<<<grid,128,0,s>>>(reinterpret_cast<const uint16_t*>(w.weight),x,y,w.rows,w.cols);
+    if (w.scale) return matrix8(w,x,y,rows,scratch,s);
+    linear16<<<dim3(w.rows/128,rows/32),128,0,s>>>(reinterpret_cast<const uint16_t*>(w.weight),x,y,w.rows,w.cols);
 }
 
 void owner_tiles(MoE p, int pairs, hipStream_t s) {

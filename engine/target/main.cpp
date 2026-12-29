@@ -704,6 +704,13 @@ int main(int argc, char** argv) try {
                 // model. Keep the balanced routing margins for adapted logits.
                 if (stack) opt.policy = policy_for(p.expert_profile,oak_text,
                                                    p.gpu_slots[0] < 1024 && !lora0.active);
+                // Short FP6 code uses decode routing for the prompt as well.
+                // Keep the bulk prefill, LoRA and long-context policies separate.
+                if (oak_text && stack && p.packed_savings && !cfg.chunk && !lora0.active &&
+                    p.expert_profile == "code") {
+                    opt.policy.local = .14f;
+                    opt.policy.peer = .03f;
+                }
                 // Only the long Q8 text worker and an open Hy4.1 thinking turn.
                 // Keep bulk prefill, no-think code and profile morphs independent.
                 if (agent_mode && oak_text && stack && cap == max_context && p.expert_profile == "code" &&
