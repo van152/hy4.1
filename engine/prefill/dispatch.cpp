@@ -126,10 +126,8 @@ struct Gpu {
             int count = station.ends[off/tile]-done;
             if (off) HY4_HIP(hipMemsetAsync(m.part,0,n*routes*dim*sizeof(float),s));
             if (compact) {
-                // Schedule uses tile-relative GPU routes and pads local pairs
-                // with zero-count jobs. The native kernels skip that padding.
                 m.batch = n;
-                gpu_quant_tiles(m,count,s);
+                gpu_quant_tiles(m,count,s,station.narrow[off/tile]);
             } else if (queue.device) peer_tiles(m,x.p+off*dim,n,count,s);
             else owner_tiles(m,count/2,s);
             gpu_reduce(m,n,s);
@@ -248,7 +246,7 @@ struct Dispatch::Impl {
     Pinned host_data;
     float *router, *input, *gains, *peer;
     Gpu local;
-    Fence partials_ready;
+    Fence partials_ready, consumed;
     Gpu vii;
     Fence peer_ready;
     Queue dma{1};
@@ -321,14 +319,14 @@ struct Dispatch::Impl {
     }
     ~Impl() { (void)hipSetDevice(1); }
 
-    void stream(const Schedule& a, int l, int k, bool async = false) {
+    void stream(const Schedule& a, int l, int k, const float* inputs, bool async = false) {
         // Only resident turbo batches can bypass the host readback. The
         // streamed and crossover paths still need the original host result.
         bool direct = async && mapped_cpu;
         auto m = vii.begin(l,k,a.peer,vii.x.p,gains,direct ? local.x.p : vii.x.p,qtypes[l].data());
         auto s = vii.queue.s;
         size_t bytes = k*dim*sizeof(float);
-        HY4_HIP(hipMemcpyAsync(vii.x.p,input,bytes,hipMemcpyHostToDevice,s));
+        HY4_HIP(hipMemcpyAsync(vii.x.p,inputs,bytes,hipMemcpyHostToDevice,s));
 #ifdef HY4_TURBO_HIP
         if (async) {
             vii.resident(m,k,a.peer);
@@ -356,7 +354,8 @@ struct Dispatch::Impl {
         if (!async) sync(s);
     }
 
-    void residual(const Schedule& a, int l, int k, float* result, cold::GatePolicy gate = {}, int offset = 0) {
+    void residual(const Schedule& a, int l, int k, const float* inputs, float* result,
+                  cold::GatePolicy gate = {}, int offset = 0) {
         // The grouped gate pass consumes FP32 mid into Q8 before Down writes
         // any part. The reference path needs both arrays simultaneously.
         bool grouped = gate.up_rows != 0 && placement.cold_format == ColdFormat::w4;
@@ -367,12 +366,12 @@ struct Dispatch::Impl {
                 int n = std::min(k-t,tile_rows);
                 Schedule block(n,ids.data()+t*routes,placement.owner[l-1],Policy::cpu,
                                true,gains+t*routes);
-                residual(block,l,n,result,gate,t);
+                residual(block,l,n,inputs,result,gate,t);
             }
             return;
         }
         if (!grouped) mid.resize(k*routes*dim);
-        MoE m{nullptr,a.cpu.jobs.data(),input+offset*dim,gains+offset*routes,
+        MoE m{nullptr,a.cpu.jobs.data(),inputs+offset*dim,gains+offset*routes,
               grouped ? part.data() : mid.data(),part.data(),result+offset*dim,
               nullptr,placement.cold_format == ColdFormat::gguf_q ? nullptr : table.data()+l*experts};
         if (placement.cold_format == ColdFormat::gguf_q) {
@@ -391,8 +390,8 @@ struct Dispatch::Impl {
             Schedule a(k,ids.data(),placement.owner[l-1],Policy::cpu,true);
             Schedule b(k,ids.data(),placement.owner[l-1],Policy::stream,true);
             if (!a.cold || a.cpu.hits != b.peer.hits) throw std::logic_error("empty/mismatched sweep");
-            auto cpu = [&] { auto t = Clock::now(); residual(a,l,k,out.data()); return elapsed(t); };
-            auto gpu = [&] { auto t = Clock::now(); stream(b,l,k); return elapsed(t); };
+            auto cpu = [&] { auto t = Clock::now(); residual(a,l,k,input,out.data()); return elapsed(t); };
+            auto gpu = [&] { auto t = Clock::now(); stream(b,l,k,input); return elapsed(t); };
             cpu(); gpu();
             double ct[2], gt[2], err = 0, norm = 0, peak = 0;
             for (int i : {0,1}) {
@@ -416,16 +415,34 @@ struct Dispatch::Impl {
         HY4_HIP(hipSetDevice(0));
     }
 
+    void stage(const Run& r, const float* logits, const float* x, int row) {
+        if (row < 0 || row+r.k > int(ids.size()/routes))
+            throw std::logic_error("invalid prefill staging");
+        HY4_HIP(hipMemcpyAsync(router+row*experts,logits,r.k*experts*sizeof(float),hipMemcpyDeviceToHost,r.s));
+        HY4_HIP(hipMemcpyAsync(input+row*dim,x,r.k*dim*sizeof(float),hipMemcpyDeviceToHost,r.s));
+    }
+
     void run(const Run& r, int l, const float* logits, const float* x, float* merged, bool sweep,
              const std::function<void()>& shared, bool wide,
-             const std::function<void()>& ahead, bool final) {
+             const std::function<void()>& ahead, bool final, int staged) {
         auto start = Clock::now();
         int k = r.k;
         size_t bytes = k*dim*sizeof(float);
-        HY4_HIP(hipMemcpyAsync(router,logits,k*experts*sizeof(float),hipMemcpyDeviceToHost,r.s));
-        HY4_HIP(hipMemcpyAsync(input,x,bytes,hipMemcpyDeviceToHost,r.s));
-        sync(r.s);
-        stats.ready_us += elapsed(start); // prior queued owner work plus D2H
+        if (staged < 0) {
+            stage(r,logits,x,0);
+            sync(r.s);
+            staged = 0;
+        } else {
+            if (k != device_rows || (staged != 0 && staged != k) || int(ids.size()) < 2*k*routes)
+                throw std::logic_error("invalid staged half");
+            // The prior merge already fenced the readback on r.s. Local
+            // experts must not overwrite merged until the previous half's
+            // routed up-projection consumes it. No CPU wait is necessary.
+            consumed.record(r.s);
+            consumed.join(local.queue.s);
+        }
+        stats.ready_us += elapsed(start); // blocking portion only
+        const float* inputs = input+staged*dim;
         start = Clock::now();
         // Owner attention has retired (its scratch is now local MoE storage).
         // Launch shared MLP before host routing; neither shard depends on it.
@@ -441,7 +458,7 @@ struct Dispatch::Impl {
         #pragma omp parallel for if(turbo)
         for (int t = 0; t < k; ++t) {
             try {
-                choose(router+t*experts,bias[l],ids.data()+t*routes,gains+t*routes);
+                choose(router+(staged+t)*experts,bias[l],ids.data()+t*routes,gains+t*routes);
                 if (turbo && t < trim_rows) trim(owners,ids.data()+t*routes,gains+t*routes,limits.cold,limits.tail);
             } catch (...) {
                 #pragma omp critical
@@ -471,7 +488,7 @@ struct Dispatch::Impl {
         paired = turbo;
 #endif
         Schedule a(k,ids.data(),owners,turbo && policy == Policy::split ? Policy::cpu : policy,
-                   false,turbo ? gains : nullptr,paired);
+                   false,turbo ? gains : nullptr,paired,local.compact);
         if (a.local.jobs.size() > size_t(k*routes)) throw std::logic_error("owner job capacity");
         if (trace) stats.schedule_us += elapsed(start);
         stats.cold += a.cold;
@@ -492,10 +509,10 @@ struct Dispatch::Impl {
         // With no panel DMA to feed, queue the entire VII pass including
         // readback before entering OpenMP. No extra thread on core zero.
         std::future<void> feeder;
-        if (turbo && !a.streamed) stream(a,l,k,true);
+        if (turbo && !a.streamed) stream(a,l,k,inputs,true);
         else feeder = std::async(std::launch::async,[&] {
             bind_feeder();
-            stream(a,l,k);
+            stream(a,l,k,inputs);
         });
         if (ahead) {
             // The next attention tile may recycle local mid/part, but not
@@ -510,7 +527,7 @@ struct Dispatch::Impl {
         // The unused pinned readback is now the CPU partial. Both buffers
         // remain live through the merge on r.s, including recursive tiles.
         bool direct = turbo && !a.streamed && mapped_cpu;
-        residual(a,l,k,direct ? peer : out.data(),turbo ? limits.gate : cold::GatePolicy{});
+        residual(a,l,k,inputs,direct ? peer : out.data(),turbo ? limits.gate : cold::GatePolicy{});
         auto cold_us = elapsed(begin);
         if (feeder.valid()) feeder.get();
         else {
@@ -549,9 +566,12 @@ Dispatch::~Dispatch() = default;
 void Dispatch::rebind(const Model& model) { p->bind(model,1,layers); }
 int Dispatch::tile_size() const { return p->local.tile; }
 float* Dispatch::scratch() { return p->local.scratch.p; }
+void Dispatch::stage(const Run& r, const float* logits, const float* x, int row) {
+    p->stage(r,logits,x,row);
+}
 void Dispatch::run(const Run& r, int l, const float* logits, const float* x, float* y, bool sweep,
                    const std::function<void()>& shared, bool wide,
-                   const std::function<void()>& ahead, bool final) {
-    p->run(r,l,logits,x,y,sweep,shared,wide,ahead,final);
+                   const std::function<void()>& ahead, bool final, int staged) {
+    p->run(r,l,logits,x,y,sweep,shared,wide,ahead,final,staged);
 }
 } // namespace hy4::prefill

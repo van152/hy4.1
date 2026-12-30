@@ -90,6 +90,9 @@ int main() {
     check(Q::Q2_K,Q::Q2_K);
     check(Q::Q2_K,Q::Q3_K);
     check(Q::Q3_K,Q::Q3_K);
+    check(Q::Q3_K,Q::Q2_K);
+    check(Q::IQ4_XS,Q::Q3_K);
+    check(Q::IQ4_XS,Q::IQ4_XS);
     check(Q::Q3_K,Q::IQ4_XS);
     check(Q::Q3_K,Q::Q4_K);
 }

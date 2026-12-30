@@ -335,19 +335,33 @@ struct Engine::Impl {
         hc_post(hc,branch.p+row*width,streams.p+row*4*width,r.k,r.s);
     }
 
-    void mlp(const Run& r, int i, int row, bool wide_batch, bool sweep,
-             const std::function<void()>& next = {}, bool final = false) {
-        auto start = Clock::now();
+    HC prepare_mlp(const Run& r, int i, int row, float* router, float* down) {
         auto p = prefix(i);
         auto hc = hyper(r,p+"hc_mlp_layer.hc_pre.hc_",false,row);
+        rms(hc.mixed,w.bf(p+"post_attention_layernorm.weight",width),width,width,r.k,r.s);
+        if (i) {
+            linear(r,p+"mlp.gate",hc.mixed,router,experts,width);
+            linear(r,p+"mlp.routed_expert_down_proj",hc.mixed,down,dim,width);
+        }
+        return hc;
+    }
+
+    float* shared_base(int k) const {
+        return splits.p+phase_floats-k*(width+experts+2*dim);
+    }
+
+    void mlp(const Run& r, int i, int row, bool wide_batch, bool sweep,
+             const std::function<void()>& next = {}, bool final = false, HC ready = {}) {
+        auto start = Clock::now();
+        auto p = prefix(i);
         auto branch_out = branch.p+row*width;
         // Pack from the high end. A 1024-row half needs 26 MiB, leaving
         // 42 MiB for the next attention (17 MiB for 16 x 512 K/V pairs).
-        auto shared = splits.p+phase_floats-r.k*(width+experts+2*dim);
+        auto shared = shared_base(r.k);
         auto router = shared+r.k*width;
         auto down = router+r.k*experts;
         auto merged = down+r.k*dim;
-        rms(hc.mixed,w.bf(p+"post_attention_layernorm.weight",width),width,width,r.k,r.s);
+        auto hc = ready.mixed ? ready : prepare_mlp(r,i,row,router,down);
         p += "mlp.";
         int size = i ? dim : dense;
         auto base = i ? p+"shared_experts." : p;
@@ -372,10 +386,9 @@ struct Engine::Impl {
             shared_mlp();
             rms(branch_out,w.bf(p+"post_fc2_norm.weight",width),width,width,r.k,r.s);
         } else {
-            linear(r,p+"gate",hc.mixed,router,experts,width);
-            linear(r,p+"routed_expert_down_proj",hc.mixed,down,dim,width);
             split(r,start,ffn);
-            dispatch.run(r,i,router,down,merged,sweep && i==1,shared_mlp,wide_batch,next,final);
+            dispatch.run(r,i,router,down,merged,sweep && i==1,shared_mlp,wide_batch,next,
+                         final,ready.mixed ? row : -1);
             start = Clock::now();
             linear(r,p+"routed_expert_up_proj",merged,branch_out,width,dim);
             rms(branch_out,w.bf(p+"combine_output_norm.weight",width),width,width,r.k,r.s,
@@ -440,6 +453,20 @@ struct Engine::Impl {
         b.pos += a.k;
         b.k -= a.k;
         bool primed = false;
+        // Only equal halves have identical high-end scratch offsets. At
+        // the lookahead callback the current half's input and router are
+        // dead on GPU0. Keep shared and merged intact until its FFN ends.
+        // Host copies alternate between disjoint halves of the pinned arena.
+        const bool gate_ahead = overlap && k == 2*device_rows && w.c.compact_experts();
+        HC staged_hc{};
+        auto prepare_next = [&](const Run& tile, int i, int row) {
+            attention(tile,i,row,true,nullptr);
+            if (gate_ahead) {
+                float* router = shared_base(tile.k)+tile.k*width;
+                staged_hc = prepare_mlp(tile,i,row,router,router+tile.k*experts);
+                dispatch.stage(tile,router,router+tile.k*experts,row);
+            }
+        };
         for (int i = first; i < end; ++i) {
             if (site != w.c.tables().end() && i == site->first) {
                 auto start = Clock::now();
@@ -457,10 +484,10 @@ struct Engine::Impl {
             // A(i), B(i), A(i+1), ... in strictly causal order per layer.
             // Engram needs both halves and reuses the arena, so drain there.
             if (!primed) attention(a,i,0,true,nullptr);
-            mlp(a,i,0,true,false,[&] { attention(b,i,a.k,true,nullptr); });
+            mlp(a,i,0,true,false,[&] { prepare_next(b,i,a.k); },false,primed ? staged_hc : HC{});
             primed = i+1 < end && (site == w.c.tables().end() || site->first != i+1);
-            if (primed) mlp(b,i,a.k,true,false,[&] { attention(a,i+1,0,true,nullptr); });
-            else mlp(b,i,a.k,true,false);
+            if (primed) mlp(b,i,a.k,true,false,[&] { prepare_next(a,i+1,0); },false,staged_hc);
+            else mlp(b,i,a.k,true,false,{},false,staged_hc);
         }
         if (output) r.copy(output,streams.p,bytes,hipMemcpyDeviceToHost,r.s);
         vector<float> result(rows*vocab);

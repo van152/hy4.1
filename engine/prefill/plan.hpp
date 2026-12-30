@@ -19,7 +19,18 @@ struct Schedule {
     struct Station {
         std::vector<Job> jobs;
         int hits = 0;
-        std::array<int,max_tiles> ends{};
+        std::array<int,max_tiles> ends{}, narrow{};
+
+        void finish_tile(int tile, bool compact) {
+            int start = tile ? ends[tile-1] : 0;
+            ends[tile] = int(jobs.size());
+            if (!compact) return;
+            // Only reorder independent jobs WITHIN this resident tile. Each
+            // route still writes its original slot; reduction stays in rank order.
+            auto first = jobs.begin()+start;
+            auto split = std::partition(first,jobs.end(),[](const Job& j) { return j.count <= 4; });
+            narrow[tile] = int(split-first);
+        }
         void add(int slot, const std::vector<int>& rows) {
             for (int i = 0; i < int(rows.size()); i += max_batch) {
                 Job j{slot,std::min(max_batch,int(rows.size())-i),{}};
@@ -46,7 +57,7 @@ struct Schedule {
     Schedule(int k, const int* ids, int n0, int n1, Policy policy, bool cold_only = false)
         : Schedule(k,ids,prefix(n0,n1),policy,cold_only) {}
     Schedule(int k, const int* ids, const Owners& owner, Policy policy, bool cold_only = false,
-             const float* gains = nullptr, bool pair_local = false)
+             const float* gains = nullptr, bool pair_local = false, bool compact = false)
         : mask(k) {
         int active = 0;
         std::array<std::vector<int>,experts> groups;
@@ -60,13 +71,13 @@ struct Schedule {
                 if (!cold_only) {
                     auto& station = owner[e] == 0 ? local : peer;
                     station.add(e,rows);
-                    if (pair_local && owner[e] == 0 && local.jobs.size()%2)
+                    if (pair_local && !compact && owner[e] == 0 && local.jobs.size()%2)
                         local.jobs.push_back(Job{e,0,{}});
                 }
                 rows.clear();
             }
-            local.ends[tile] = int(local.jobs.size());
-            peer.ends[tile] = int(peer.jobs.size());
+            local.finish_tile(tile,compact && tiled);
+            peer.finish_tile(tile,compact && tiled);
         };
         if (k > 2*device_rows || (k > device_rows && policy != Policy::cpu))
             throw std::invalid_argument("large chunks require CPU cold");

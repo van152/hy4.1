@@ -1198,11 +1198,16 @@ __global__ void q_combine_local(MoE p, uint64_t lo, uint64_t hi) {
 }
 } // namespace
 
-void gpu_quant_tiles(MoE p, int count, hipStream_t stream) {
+void gpu_quant_tiles(MoE p, int count, hipStream_t stream, int narrow) {
+    if (narrow < 0 || narrow > count) throw std::invalid_argument("invalid compact tile split");
     if (!count) return;
     q_prepare(p,p.batch,stream);
-    q_launch<8,false>(p,0,count,stream);
-    q_launch<8,true>(p,0,count,stream);
+    // The mixed decode grid handles small tails; avoid its register cost
+    // on full prefill jobs. The half input is prepared only once per tile.
+    q_launch<0,false>(p,0,narrow,stream);
+    q_launch<8,false>(p,narrow,count-narrow,stream);
+    q_launch<0,true>(p,0,narrow,stream);
+    q_launch<8,true>(p,narrow,count-narrow,stream);
 }
 
 void gpu_quant_moe(const Plan& host, MoE p, hipStream_t stream, bool mixed_grid) {

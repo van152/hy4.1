@@ -28,6 +28,14 @@ inline float half_to_float(uint16_t h) {
 #endif
 }
 
+// Move each vector at stripe s of a 32-column group into a contiguous
+// dim/4 strip. The single-job decoder still uses plain row offsets.
+template<bool Striped> inline int stripe(int i) {
+    static_assert(dim%32 == 0 && gq_block%32 == 0);
+    return Striped ? (i%32/8)*(dim/4)+(i/32)*8+i%8 : i;
+}
+
+template<bool Striped = false>
 inline void deq_q2(const uint8_t* blk, float* w) {
     const float d = half_to_float(uint16_t(blk[80] | (blk[81] << 8)));
     const float dmin = half_to_float(uint16_t(blk[82] | (blk[83] << 8)));
@@ -37,23 +45,28 @@ inline void deq_q2(const uint8_t* blk, float* w) {
     #pragma GCC unroll 2
     for (int half = 0; half < 2; ++half) {
         const __m256i q32 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qs + half*32));
+        auto a = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(sc+half*8)));
+        auto ds = _mm256_and_si256(a,_mm256_set1_epi32(15));
+        auto ms = _mm256_srli_epi32(a,4);
+        alignas(32) float scale[8], mn[8];
+        _mm256_store_ps(scale,_mm256_mul_ps(_mm256_cvtepi32_ps(ds),_mm256_set1_ps(d)));
+        _mm256_store_ps(mn,_mm256_mul_ps(_mm256_cvtepi32_ps(ms),_mm256_set1_ps(-dmin)));
         #pragma GCC unroll 4
         for (int j = 0; j < 4; ++j) {
             const int sh = 2*j, g0 = half*8 + j*2, g1 = g0 + 1;
             __m256i q = _mm256_and_si256(_mm256_srl_epi16(q32, _mm_cvtsi32_si128(sh)), mask);
             __m128i lo = _mm256_castsi256_si128(q), hi = _mm256_extracti128_si256(q,1);
             __m128i c0 = lo, c1 = _mm_srli_si128(lo,8), c2 = hi, c3 = _mm_srli_si128(hi,8);
-            float dl0 = d * (sc[g0] & 15), ml0 = dmin * (sc[g0] >> 4);
-            float dl1 = d * (sc[g1] & 15), ml1 = dmin * (sc[g1] >> 4);
-            __m256 dlv0 = _mm256_set1_ps(dl0), nml0 = _mm256_set1_ps(-ml0);
-            __m256 dlv1 = _mm256_set1_ps(dl1), nml1 = _mm256_set1_ps(-ml1);
-            _mm256_storeu_ps(w + g0*16,   _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(c0)), dlv0, nml0));
-            _mm256_storeu_ps(w + g0*16+8, _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(c1)), dlv0, nml0));
-            _mm256_storeu_ps(w + g1*16,   _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(c2)), dlv1, nml1));
-            _mm256_storeu_ps(w + g1*16+8, _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(c3)), dlv1, nml1));
+            __m256 dlv0 = _mm256_set1_ps(scale[j*2]), nml0 = _mm256_set1_ps(mn[j*2]);
+            __m256 dlv1 = _mm256_set1_ps(scale[j*2+1]), nml1 = _mm256_set1_ps(mn[j*2+1]);
+            _mm256_storeu_ps(w+stripe<Striped>(g0*16),   _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(c0)), dlv0, nml0));
+            _mm256_storeu_ps(w+stripe<Striped>(g0*16+8), _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(c1)), dlv0, nml0));
+            _mm256_storeu_ps(w+stripe<Striped>(g1*16),   _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(c2)), dlv1, nml1));
+            _mm256_storeu_ps(w+stripe<Striped>(g1*16+8), _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(c3)), dlv1, nml1));
         }
     }
 }
+template<bool Striped = false>
 inline void deq_q3(const uint8_t* blk, float* w) {
     const uint8_t* hm = blk;
     const uint8_t* qs = blk + 32;
@@ -73,6 +86,10 @@ inline void deq_q3(const uint8_t* blk, float* w) {
     #pragma GCC unroll 2
     for (int half = 0; half < 2; ++half) {
         const __m256i q32 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qs + half*32));
+        auto vals = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(scales+half*8)));
+        auto ds = _mm256_sub_epi32(vals,_mm256_set1_epi32(32));
+        alignas(32) float scale[8];
+        _mm256_store_ps(scale,_mm256_mul_ps(_mm256_cvtepi32_ps(ds),_mm256_set1_ps(d)));
         #pragma GCC unroll 4
         for (int j = 0; j < 4; ++j) {
             const int sh = 2*j, g0 = half*8 + j*2, g1 = g0 + 1;
@@ -82,16 +99,15 @@ inline void deq_q3(const uint8_t* blk, float* w) {
             q = _mm256_sub_epi8(q, _mm256_andnot_si256(set, four));
             __m128i lo = _mm256_castsi256_si128(q), hi = _mm256_extracti128_si256(q,1);
             __m128i c0 = lo, c1 = _mm_srli_si128(lo,8), c2 = hi, c3 = _mm_srli_si128(hi,8);
-            float dl0 = d * float(int(scales[g0]) - 32);
-            float dl1 = d * float(int(scales[g1]) - 32);
-            __m256 dv0 = _mm256_set1_ps(dl0), dv1 = _mm256_set1_ps(dl1);
-            _mm256_storeu_ps(w + g0*16,   _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(c0)), dv0));
-            _mm256_storeu_ps(w + g0*16+8, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(c1)), dv0));
-            _mm256_storeu_ps(w + g1*16,   _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(c2)), dv1));
-            _mm256_storeu_ps(w + g1*16+8, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(c3)), dv1));
+            auto dv0 = _mm256_set1_ps(scale[j*2]), dv1 = _mm256_set1_ps(scale[j*2+1]);
+            _mm256_storeu_ps(w+stripe<Striped>(g0*16),   _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(c0)), dv0));
+            _mm256_storeu_ps(w+stripe<Striped>(g0*16+8), _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(c1)), dv0));
+            _mm256_storeu_ps(w+stripe<Striped>(g1*16),   _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(c2)), dv1));
+            _mm256_storeu_ps(w+stripe<Striped>(g1*16+8), _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(c3)), dv1));
         }
     }
 }
+template<bool Striped = false>
 inline void deq_iq4_xs(const uint8_t* blk, float* w) {
     static constexpr int8_t lut8[16] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
     const float d = half_to_float(uint16_t(blk[0] | (blk[1] << 8)));
@@ -110,12 +126,13 @@ inline void deq_iq4_xs(const uint8_t* blk, float* w) {
             __m256i lo = _mm256_cvtepi8_epi32(vals);
             __m256i hi = _mm256_cvtepi8_epi32(_mm_srli_si128(vals,8));
             __m256 dv = _mm256_set1_ps(dl);
-            _mm256_storeu_ps(w + ib*32 + h*16, _mm256_mul_ps(_mm256_cvtepi32_ps(lo),dv));
-            _mm256_storeu_ps(w + ib*32 + h*16 + 8, _mm256_mul_ps(_mm256_cvtepi32_ps(hi),dv));
+            _mm256_storeu_ps(w+stripe<Striped>(ib*32 + h*16), _mm256_mul_ps(_mm256_cvtepi32_ps(lo),dv));
+            _mm256_storeu_ps(w+stripe<Striped>(ib*32 + h*16 + 8), _mm256_mul_ps(_mm256_cvtepi32_ps(hi),dv));
         }
     }
 }
 
+template<bool Striped = false>
 inline void deq_q4_k(const uint8_t* blk, float* w) {
     const float d = half_to_float(uint16_t(blk[0] | (blk[1] << 8)));
     const float dmin = half_to_float(uint16_t(blk[2] | (blk[3] << 8)));
@@ -141,29 +158,31 @@ inline void deq_q4_k(const uint8_t* blk, float* w) {
             auto conv = [&](__m128i v) {
                 return _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(v)),dsv),dmv);
             };
-            _mm256_storeu_ps(w + g*32 +  0, conv(a));
-            _mm256_storeu_ps(w + g*32 +  8, conv(_mm_srli_si128(a,8)));
-            _mm256_storeu_ps(w + g*32 + 16, conv(b));
-            _mm256_storeu_ps(w + g*32 + 24, conv(_mm_srli_si128(b,8)));
+            _mm256_storeu_ps(w+stripe<Striped>(g*32 +  0), conv(a));
+            _mm256_storeu_ps(w+stripe<Striped>(g*32 +  8), conv(_mm_srli_si128(a,8)));
+            _mm256_storeu_ps(w+stripe<Striped>(g*32 + 16), conv(b));
+            _mm256_storeu_ps(w+stripe<Striped>(g*32 + 24), conv(_mm_srli_si128(b,8)));
         }
     }
 }
 
+template<bool Striped = false>
 inline void deq_row(const uint8_t* row, uint8_t type, float* w) {
     const GQuant t = GQuant(type);
     const int bb = gq_block_bytes(t);
+    constexpr int step = Striped ? gq_block/4 : gq_block;
     switch (t) {
         case GQuant::Q2_K:
-            for (int b = 0; b < gq_blocks_per_row; ++b) deq_q2(row + b*bb, w + b*256);
+            for (int b = 0; b < gq_blocks_per_row; ++b) deq_q2<Striped>(row + b*bb, w + b*step);
             break;
         case GQuant::Q3_K:
-            for (int b = 0; b < gq_blocks_per_row; ++b) deq_q3(row + b*bb, w + b*256);
+            for (int b = 0; b < gq_blocks_per_row; ++b) deq_q3<Striped>(row + b*bb, w + b*step);
             break;
         case GQuant::IQ4_XS:
-            for (int b = 0; b < gq_blocks_per_row; ++b) deq_iq4_xs(row + b*bb, w + b*256);
+            for (int b = 0; b < gq_blocks_per_row; ++b) deq_iq4_xs<Striped>(row + b*bb, w + b*step);
             break;
         case GQuant::Q4_K:
-            for (int b = 0; b < gq_blocks_per_row; ++b) deq_q4_k(row + b*bb, w + b*256);
+            for (int b = 0; b < gq_blocks_per_row; ++b) deq_q4_k<Striped>(row + b*bb, w + b*step);
             break;
         default:
             throw std::invalid_argument("unsupported compact expert quant type");
@@ -462,45 +481,79 @@ void panel_q(MoE p, const Job& j, int start, int stop) {
     }
 }
 
-// Jobs belonging to one expert are consecutive. Instead of unpacking the
-// same row once per eight routes, share it across a bounded run of jobs.
-// No expanded matrix or repacked expert. Inputs and stores retain the
-// original token/rank addressing, including partial jobs and sparse masks.
+// The four independent K stripes reduce in the same order as dot_strip.
+// Each pass uses 12 YMM accumulators (4 weight rows x 3 token rows).
+// K stripes of the shared input and decoded weights are contiguous. Leave
+// the per-route mid in its original order so no conversion pass is needed.
+constexpr int strip_jobs = 12, strip_routes = strip_jobs*max_batch;
+template<int B, bool Down>
+inline void panel_dots(const float (&weights)[4][dim], const float* const* xs,
+                       float (&out)[4][strip_routes], int base) {
+    static_assert(B >= 1 && B <= 3);
+    __m256 partial[2][4][B];
+    #pragma GCC unroll 1
+    for (int s = 0; s < 4; ++s) {
+        __m256 acc[4][B]{};
+        for (int i = s*8; i < dim; i += 32) {
+            __m256 x[B];
+            #pragma GCC unroll 3
+            for (int b = 0; b < B; ++b)
+                x[b] = _mm256_loadu_ps(xs[b]+(Down ? i : stripe<true>(i)));
+            #pragma GCC unroll 4
+            for (int r = 0; r < 4; ++r) {
+                auto v = _mm256_load_ps(weights[r]+stripe<true>(i));
+                #pragma GCC unroll 3
+                for (int b = 0; b < B; ++b)
+                    acc[r][b] = _mm256_fmadd_ps(v,x[b],acc[r][b]);
+            }
+        }
+        for (int r = 0; r < 4; ++r) for (int b = 0; b < B; ++b) {
+            auto& sum = partial[s/2][r][b];
+            sum = (s&1) ? _mm256_add_ps(sum,acc[r][b]) : acc[r][b];
+        }
+    }
+    for (int r = 0; r < 4; ++r) for (int b = 0; b < B; ++b)
+        out[r][base+b] = hsum(_mm256_add_ps(partial[0][r][b],partial[1][r][b]));
+}
+
+// Consecutive jobs share one expert. Process two gate/up pairs or four
+// down rows together. Row scratch is thread-local, never a repacked model.
 template<bool Down>
 void grouped_panel(MoE p, int first, int end, int row0, int row1) {
-    constexpr int jobs_per_strip = 12, cap = jobs_per_strip*max_batch;
-    alignas(32) float w[dim];
-    float gate[cap], up[cap];
-    const float* xs[cap];
-    float* dest[cap];
+    const float* xs[strip_routes];
+    float* dest[strip_routes];
     const auto e = p.qviews[p.jobs[first].expert];
-    const auto t = Down ? p.qtype[2] : p.qtype[0];
-    const int stride = gq_row_bytes(GQuant(t));
-    const int up_stride = gq_row_bytes(GQuant(p.qtype[1]));
-    for (int base = first; base < end; base += jobs_per_strip) {
+    alignas(32) float weights[4][dim], y[4][strip_routes];
+    for (int base = first; base < end; base += strip_jobs) {
         int count = 0;
-        for (int j = base; j < std::min(base+jobs_per_strip,end); ++j) {
+        for (int j = base; j < std::min(base+strip_jobs,end); ++j) {
             const auto& job = p.jobs[j];
             for (int k = 0; k < job.count; ++k) {
                 const int r = job.route[k];
-                xs[count] = Down ? p.mid+r*dim : p.x+(r/routes)*dim;
+                xs[count] = Down ? p.mid+r*dim : p.part+(r/routes)*dim;
                 dest[count++] = (Down ? p.part : p.mid)+r*dim;
             }
         }
-        for (int row = row0; row < row1; ++row) {
-            deq_row((Down ? e.down : e.gate)+size_t(row)*stride,t,w);
-            dot_rows(w,xs,gate,count);
-            if constexpr (!Down) {
-                deq_row(e.up+size_t(row)*up_stride,p.qtype[1],w);
-                dot_rows(w,xs,up,count);
+        for (int row = row0; row < row1; row += (Down ? 4 : 2)) {
+            for (int i = 0; i < 4; ++i) {
+                const auto src = Down ? e.down : (i%2 ? e.up : e.gate);
+                const auto type = p.qtype[Down ? 2 : i%2];
+                const size_t offset = size_t(row+(Down ? i : i/2))*gq_row_bytes(GQuant(type));
+                deq_row<true>(src+offset,type,weights[i]);
             }
-            for (int b = 0; b < count; ++b) {
-                float v = gate[b];
-                if constexpr (!Down) {
-                    v = std::min(10.f,v);
-                    v = v/(1.f+std::exp(-v))*std::clamp(up[b],-10.f,10.f);
+            int b = 0;
+            for (; b+3 <= count; b += 3) panel_dots<3,Down>(weights,xs+b,y,b);
+            if (count-b == 2) panel_dots<2,Down>(weights,xs+b,y,b);
+            if (count-b == 1) panel_dots<1,Down>(weights,xs+b,y,b);
+            for (int j = 0; j < count; ++j) {
+                if constexpr (Down) {
+                    for (int i = 0; i < 4; ++i) dest[j][row+i] = y[i][j];
+                } else {
+                    for (int i = 0; i < 2; ++i) {
+                        float v = std::min(10.f,y[2*i][j]);
+                        dest[j][row+i] = v/(1.f+std::exp(-v))*std::clamp(y[2*i+1][j],-10.f,10.f);
+                    }
                 }
-                dest[b][row] = v;
             }
         }
     }
@@ -509,6 +562,7 @@ void grouped_panel(MoE p, int first, int end, int row0, int row1) {
 template<bool Down>
 void grouped_pass(MoE p, const std::vector<int>& offsets) {
     constexpr int block = 64, per_expert = dim/block;
+    static_assert(block%4 == 0 && dim%block == 0);
     const int tasks = (int(offsets.size())-1)*per_expert;
     #pragma omp for schedule(dynamic,2)
     for (int i = 0; i < tasks; ++i) {
@@ -584,6 +638,15 @@ void cpu_moe_q(const Plan& plan, MoE p) {
 void cpu_grouped_q(MoE p, const std::vector<int>& offsets, const uint16_t* mask, int batch) {
     #pragma omp parallel
     {
+        // p.part is unused until the down pass. One striped input per
+        // active token suffices, regardless of how many experts use it.
+        // Both omp-for barriers are required before reusing this scratch.
+        #pragma omp for schedule(static)
+        for (int i = 0; i < batch; ++i) {
+            if (!mask[i]) continue;
+            for (int j = 0; j < dim; j += 8)
+                _mm256_storeu_ps(p.part+i*dim+stripe<true>(j),_mm256_loadu_ps(p.x+i*dim+j));
+        }
         grouped_pass<false>(p,offsets);
         grouped_pass<true>(p,offsets);
         #pragma omp for nowait

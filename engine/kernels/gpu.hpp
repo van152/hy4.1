@@ -11,7 +11,8 @@ void gpu_moe(const Plan& host, MoE p, hipStream_t stream);
 // Decode only: mixed_grid schedules several route widths together. The plan
 // and reduction order stay identical to the separate-grid reference.
 void gpu_quant_moe(const Plan& host, MoE p, hipStream_t stream, bool mixed_grid = false);
-void gpu_quant_tiles(MoE p, int count, hipStream_t stream);
+// Prefix of small jobs (1..4 routes), followed by eight-wide jobs.
+void gpu_quant_tiles(MoE p, int count, hipStream_t stream, int narrow = 0);
 
 // Single-device approximation. Nonresident entries in views must be null.
 void gpu_hot(const float* logits, const float* bias, Job* jobs, float* gains,

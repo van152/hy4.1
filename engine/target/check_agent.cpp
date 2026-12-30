@@ -64,7 +64,47 @@ static void check_peer_deadline() {
     catch (const std::runtime_error&) {}
 }
 
+// An empty middle tile must not shift either neighbor. The same token
+// slot may be reused in the last partial tile, but never within a tile.
+static void check_resident_tiles() {
+    using namespace hy4;
+    using namespace hy4::prefill;
+    constexpr int n = 2*tile_rows+13;
+    std::vector<int> ids(n*routes);
+    std::vector<float> gains(n*routes);
+    auto owner = Schedule::prefix(8,8);
+    for (int t = 0; t < n; ++t) for (int j = 0; j < routes; ++j) {
+        const int r = t*routes+j;
+        ids[r] = j;
+        if (t < tile_rows ? t < j%8+1 : t >= 2*tile_rows && t-2*tile_rows <= 7-j%8)
+            gains[r] = 1.f;
+    }
+    Schedule plan(n,ids.data(),owner,Policy::cpu,false,gains.data(),true,true);
+    assert(plan.cpu.jobs.empty());
+    std::vector<int> seen(n*routes);
+    for (const auto* s : {&plan.local,&plan.peer}) {
+        int first = 0;
+        for (int t = 0; t < 3; ++t) {
+            assert(s->ends[t]-first == (t == 1 ? 0 : 8));
+            assert(s->narrow[t] == (t == 1 ? 0 : 4));
+            for (int i = first; i < s->ends[t]; ++i) {
+                const auto& job = s->jobs[i];
+                assert((i-first < s->narrow[t]) == (job.count <= 4));
+                assert(owner[job.expert] == (s == &plan.local ? 0 : 1));
+                for (int b = 0; b < job.count; ++b) {
+                    int index = t*packed_routes+job.route[b];
+                    assert(index >= 0 && index < n*routes && ids[index] == job.expert);
+                    ++seen[index];
+                }
+            }
+            first = s->ends[t];
+        }
+    }
+    for (int r = 0; r < n*routes; ++r) assert(seen[r] == int(gains[r]));
+}
+
 int main() {
+    check_resident_tiles();
     check_peer_deadline();
     check_tiles();
     static_assert(Layout::anchor_bytes == 30*512*1152);

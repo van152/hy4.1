@@ -35,11 +35,17 @@ static void check_mixed(const QuantExpertView* table, const uint8_t* types, hipS
     upload(jobs.p,plan.jobs.data(),k*sizeof(Job));
     MoE p{nullptr,jobs.p,dx.p,dg.p,mid.p,part.p,out.p,nullptr,nullptr,table,
           {types[0],types[1],types[2]}};
-    auto run = [&](bool mixed) {
+    auto run = [&](bool mixed, bool tiles = false) {
         HY4_HIP(hipMemsetAsync(mid.p,255,span*sizeof(float),stream));
         HY4_HIP(hipMemsetAsync(part.p,255,span*sizeof(float),stream));
         HY4_HIP(hipMemsetAsync(out.p,255,k*dim*sizeof(float),stream));
-        gpu_quant_moe(plan,p,stream,mixed);
+        if (tiles) {
+            p.batch = k;
+            // The prefill combine consumes an explicitly cleared part array.
+            HY4_HIP(hipMemsetAsync(part.p,0,span*sizeof(float),stream));
+            gpu_quant_tiles(p,int(plan.jobs.size()),stream,mixed ? plan.offsets[3] : 0);
+            gpu_reduce(p,k,stream);
+        } else gpu_quant_moe(plan,p,stream,mixed);
         sync(stream);
         std::vector<std::byte> values(span*(sizeof(uint16_t)+sizeof(float))+k*dim*sizeof(float));
         download(values.data(),mid.p,span*sizeof(uint16_t));
@@ -54,6 +60,8 @@ static void check_mixed(const QuantExpertView* table, const uint8_t* types, hipS
     };
     auto ref = run(false);
     if (ref != run(true)) throw std::runtime_error("mixed-grid output mismatch");
+    auto full = run(false,true);
+    if (full != run(true,true)) throw std::runtime_error("narrow prefill output mismatch");
 }
 
 int main(int argc, char** argv) try {
@@ -91,7 +99,7 @@ int main(int argc, char** argv) try {
     upload(dv.p,table,sizeof table);
     Queue q(device);
     check_mixed(dv.p,qt.data(),q.s);
-    std::printf("mixed-grid exact device=%d layer=%d\n",device,layer);
+    std::printf("mixed-grid exact device=%d layer=%d prefill=exact\n",device,layer);
     for (int batch = 1; batch <= max_batch; ++batch) {
         std::vector<int> ids(batch*routes, 1);
         for (int t=0;t<batch;t++) ids[t*routes]=0;
