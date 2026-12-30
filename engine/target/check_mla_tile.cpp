@@ -9,6 +9,44 @@
 using namespace hy4;
 using namespace hy4::target;
 
+static int check_scores(hipStream_t stream) {
+    constexpr int keys = 8200;
+    Floats q(max_batch*2048), factors(max_batch*16), pooled(keys*128), scores(max_batch*keys);
+    Buffer<int> ids(max_batch*2048);
+    std::mt19937 gen(8393);
+    auto init = [&](float* p, int count) {
+        std::vector<float> a(count);
+        for (float& f : a) f = float(int(gen()%2049)-1024)/1024.f;
+        upload(p,a.data(),count*sizeof(float));
+    };
+    init(q.p,max_batch*2048);
+    init(factors.p,max_batch*16);
+    init(pooled.p,keys*128);
+    int checks = 0;
+    for (bool ties : {false,true}) {
+        if (ties) HY4_HIP(hipMemsetAsync(factors.p,0,max_batch*16*sizeof(float),stream));
+        for (int n = 1; n <= max_batch; ++n) {
+            for (int tokens : {2049,2056,6201,6874,16381,32760,32769,32773}) {
+                auto run = [&](bool fused) {
+                    HY4_HIP(hipMemsetAsync(scores.p,0xff,max_batch*keys*sizeof(float),stream));
+                    HY4_HIP(hipMemsetAsync(ids.p,0xfe,max_batch*2048*sizeof(int),stream));
+                    auto select = fused ? prefill::verify_index : select_tile;
+                    select(q.p,factors.p,pooled.p,tokens,n,scores.p,ids.p,stream);
+                    sync(stream);
+                    std::vector<uint32_t> bits(max_batch*(keys+2048));
+                    download(bits.data(),scores.p,max_batch*keys*sizeof(float));
+                    download(bits.data()+max_batch*keys,ids.p,max_batch*2048*sizeof(int));
+                    return bits;
+                };
+                auto reference = run(false);
+                if (reference != run(true)) throw std::runtime_error("sparse scores or selected IDs");
+                ++checks;
+            }
+        }
+    }
+    return checks;
+}
+
 int main() try {
     HY4_HIP(hipSetDevice(0));
     hipDeviceProp_t prop{};
@@ -50,7 +88,7 @@ int main() try {
     Queue q(0);
     int tests = 0;
     for (int h : {32,64}) for (int n : {1,2,3,4,5,6,7,8,13,16,32}) {
-        for (int mode : {0,1,2,3,4,5}) {
+        for (int mode : {0,1,2,3,4,5,6}) {
             if (mode >= 3 && h != 32) continue;
             if (!mode && n > max_batch) continue;
             const int cols = h == 32 ? 2048 : 512;
@@ -60,7 +98,7 @@ int main() try {
                 // Compare the new tiled pipeline to the old generic layout.
                 // Include a masked tail in both 512- and 2048-key histories.
                 p.cache = {q8.p,KVFormat::q8_0_v1,capacity};
-                p.window = mode == 3 ? 512 : 2048;
+                p.window = mode == 3 ? 512 : (mode == 6 ? 1024 : 2048);
                 p.length = mode == 5 ? 455 : p.window;
                 if (mode == 5) p.ids = nullptr;
                 else {
@@ -78,7 +116,7 @@ int main() try {
                 HY4_HIP(hipMemsetAsync(result.p,0xff,y.size()*sizeof(float),q.s));
                 if (mode == 0) mla(p,q.s,n);
                 if (mode == 1) mla_tile(p,n,q.s);
-                if (mode >= 2) prefill::matrix_attention(p,n,q.s);
+                if (mode >= 2) prefill::matrix_attention(p,n,q.s,tiled_layout);
                 sync(q.s);
                 download(y.data(),result.p,y.size()*sizeof(float));
                 for (float v : y) if (!std::isfinite(v)) throw std::runtime_error("invalid MLA output");
@@ -92,5 +130,5 @@ int main() try {
             ++tests;
         }
     }
-    std::printf("MLA: %d bitwise layout checks passed\n",tests);
+    std::printf("MLA: %d bitwise layout checks, %d score/selection checks passed\n",tests,check_scores(q.s));
 } catch (const std::exception& e) { std::fprintf(stderr,"%s\n",e.what()); return 1; }

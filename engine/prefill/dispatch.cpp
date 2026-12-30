@@ -49,6 +49,7 @@ struct Gpu {
     Buffer<ExpertView> views{layers*experts};
     Buffer<QuantExpertView> qtable{layers*experts};
     bool compact = false;
+    LiveTile live;
     Buffer<Job> jobs;
     Pinned packed;
     Floats x, gains, scratch;
@@ -99,16 +100,21 @@ struct Gpu {
         HY4_HIP(hipSetDevice(queue.device));
         auto s = queue.s;
         mark(0);
-        if (!station.jobs.empty()) {
-            size_t bytes = station.jobs.size()*sizeof(Job);
-            std::memcpy(packed.data(),station.jobs.data(),bytes);
+        if (live.hits || !station.jobs.empty()) {
+            const auto& src = live.hits ? live.jobs : station.jobs;
+            size_t bytes = src.size()*sizeof(Job);
+            size_t extra = live.hits ? live.rows.size()*sizeof(uint32_t) : 0;
+            if (bytes+extra > packed.size()) throw std::logic_error("resident job staging");
+            std::memcpy(packed.data(),src.data(),bytes);
+            if (extra) std::memcpy(packed.data()+bytes,live.rows.data(),extra);
+            bytes += extra;
             if (mapped_jobs) pull_packet(jobs.p,mapped_jobs,bytes,s);
             else HY4_HIP(hipMemcpyAsync(jobs.p,packed.data(),bytes,hipMemcpyHostToDevice,s));
         }
         if (mapped_gains) pull_packet(gains.p,mapped_gains,k*routes*sizeof(float),s);
         else HY4_HIP(hipMemcpyAsync(gains.p,scale,k*routes*sizeof(float),hipMemcpyHostToDevice,s));
         auto part = scratch.p+std::min(k,tile)*routes*dim;
-        HY4_HIP(hipMemsetAsync(part,0,std::min(k,tile)*routes*dim*sizeof(float),s));
+        if (!live.hits) HY4_HIP(hipMemsetAsync(part,0,std::min(k,tile)*routes*dim*sizeof(float),s));
         MoE m{nullptr,jobs.p,input,gains.p,scratch.p,part,result,nullptr,
               compact ? nullptr : views.p+l*experts};
         if (compact) {
@@ -123,6 +129,13 @@ struct Gpu {
     void resident(MoE m, int k, const Schedule::Station& station) {
         auto s = queue.s;
         mark(1);
+        if (live.hits) {
+            const auto* rows = reinterpret_cast<const uint32_t*>(m.jobs+live.jobs.size());
+            gpu_quant_live(m,int(live.jobs.size()),live.narrow,live.hits,rows,
+                           size_t(2)*tile*routes*dim,s);
+            mark(2);
+            return;
+        }
         int done = 0;
         for (int off = 0; off < k; off += tile) {
             int n = std::min(tile,k-off);
@@ -351,10 +364,10 @@ struct Dispatch::Impl {
 
     void submit_gate(const Schedule& a, int l, GatePlan pick, Stream s) {
         // Borrow both idle W4 staging slots, never their packed format.
-        // Slot 0: up to five gate/up byte pairs followed by Job metadata.
+        // Slot 0: whole gate/up pairs sized by format, then Job metadata.
         // Slot 1: any remaining pairs. The return reuses slot 0 in order.
-        constexpr int split = GatePlan::per_slot;
         const GQuant type = GQuant(qtypes[l][0]);
+        const int split = GatePlan::slot_capacity(type);
         const int width = gq_tensor_bytes(type);
         const int left = std::min(split,pick.groups);
         const size_t bytes = pick.groups*2*width, first = left*2*width;
@@ -586,6 +599,20 @@ struct Dispatch::Impl {
         Schedule a(k,ids.data(),owners,turbo && policy == Policy::split ? Policy::cpu : policy,
                    false,turbo ? gains : nullptr,paired,local.compact);
         if (a.local.jobs.size() > size_t(k*routes)) throw std::logic_error("owner job capacity");
+        local.live.hits = vii.live.hits = 0;
+        if (r.agent_pair && paired && local.compact && !a.streamed && local.tile == tile_rows &&
+            mapped_cpu && k == device_rows) {
+            // Leave the logical schedule intact: either device may exceed
+            // its arena and fall back to the original four tiles independently.
+            auto pack = [&](Gpu& d, const Schedule::Station& station) {
+                if (d.live.build(k,ids.data(),gains,owners,d.queue.device,station.hits)) {
+                    ++stats.live_tiles;
+                    stats.saved_jobs += station.jobs.size()-d.live.jobs.size();
+                }
+            };
+            pack(local,a.local);
+            pack(vii,a.peer);
+        }
         if (trace) stats.schedule_us += elapsed(start);
         stats.cold += a.cold;
         stats.streamed += a.streamed;
@@ -616,7 +643,8 @@ struct Dispatch::Impl {
         if (turbo && !a.streamed) {
             bool assist = r.agent_pair && local.compact && mapped_cpu && k == device_rows &&
                           vii.tile == tile_rows && qtypes[l][0] == qtypes[l][1];
-            if (assist) pick = GatePlan::choose(a,GQuant(qtypes[l][0]));
+            if (assist) pick = GatePlan::choose(a,GQuant(qtypes[l][0]),
+                                                vii.live.hits ? int(vii.live.jobs.size()) : 0);
             stream(a,l,k,inputs,true,assist ? &pick : nullptr);
         } else feeder = std::async(std::launch::async,[&] {
             bind_feeder();

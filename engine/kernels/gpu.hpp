@@ -14,6 +14,10 @@ void gpu_moe(const Plan& host, MoE p, hipStream_t stream);
 void gpu_quant_moe(const Plan& host, MoE p, hipStream_t stream, bool mixed_grid = false);
 // Prefix of small jobs (1..4 routes), followed by eight-wide jobs.
 void gpu_quant_tiles(MoE p, int count, hipStream_t stream, int narrow = 0);
+// One resident packet with dense live slots. p.mid owns arena_floats;
+// p.batch row words specify the first live slot and original rank mask.
+void gpu_quant_live(MoE p, int count, int narrow, int hits, const uint32_t* rows,
+                    size_t arena_floats, hipStream_t stream);
 
 // Single-device approximation. Nonresident entries in views must be null.
 void gpu_hot(const float* logits, const float* bias, Job* jobs, float* gains,

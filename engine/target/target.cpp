@@ -305,8 +305,9 @@ struct Stage {
             if (prune) r.timed(Profile::dsa_index,[&] {
                 // Scores are dead before the first MLA partial is written.
                 static_assert((max_context+3)/4 <= 64*32*514);
-                select_tile(a.index_q.p+b*2048,a.factors.p+b*16,state.pooled.p,
-                            r.pos+b+1,group,a.splits.p,selection(i,b),r.s);
+                auto select = r.agent_verify ? prefill::verify_index : select_tile;
+                select(a.index_q.p+b*2048,a.factors.p+b*16,state.pooled.p,
+                       r.pos+b+1,group,a.splits.p,selection(i,b),r.s);
             });
             r.timed(sparse ? Profile::dsa_mla : Profile::swa_mla,[&] {
                 MLA job{kv_b,state.view(),a.q.p+b*size,a.gate.p+b*size,sink,
@@ -321,7 +322,7 @@ struct Stage {
                     static_assert(vocab >= 32*2048 && vocab >= 64*576);
                     job.length = r.pos+b+1;
                     job.context = a.logits.p;
-                    prefill::matrix_attention(job,group,r.s);
+                    prefill::matrix_attention(job,group,r.s,r.agent_verify);
                 } else mla(job,r.s,group);
             });
             b += group;

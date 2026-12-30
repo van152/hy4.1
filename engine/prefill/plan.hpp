@@ -142,26 +142,83 @@ struct Schedule {
     }
 };
 
+// Keep token order inside each expert, and rank order inside each token.
+// One job route stores [source token:16 | live slot:16]. The per-token
+// word stores [first slot:16 | original active rank mask:16].
+struct LiveTile {
+    std::vector<uint32_t> rows;
+    std::vector<Job> jobs;
+    int narrow = 0, hits = 0;
+    bool build(int k, const int* ids, const float* gains, const Schedule::Owners& owner,
+               int device, int active) {
+        static_assert(routes == 16 && device_rows*routes < 65536);
+        hits = 0;
+        if (k <= tile_rows || k > device_rows || active <= 0 || active > k*routes ||
+            3*active+k > 4*packed_routes) return false;
+        // One half input per token, a half mid and FP32 result per hit.
+        // The fallback uses two 256 x 16 FP32 arrays in the same arena.
+        rows.resize(k);
+        jobs.clear();
+        // A slot per live route, with one final partial job per expert.
+        jobs.reserve(std::min(active,active/max_batch+experts));
+        int last[experts]{};
+        for (int t = 0; t < k; ++t) {
+            unsigned word = unsigned(hits)<<16;
+            for (int rank = 0; rank < routes; ++rank) {
+                int r = t*routes+rank;
+                if (!gains[r]) continue;
+                int e = ids[r];
+                if (unsigned(e) >= experts) throw std::invalid_argument("live route ID");
+                if (owner[e] != device) continue;
+                word |= 1u<<rank;
+                if (!last[e] || jobs[last[e]-1].count == max_batch) {
+                    jobs.push_back(Job{e,0,{}});
+                    last[e] = int(jobs.size());
+                }
+                auto& job = jobs[last[e]-1];
+                job.route[job.count++] = (t<<16) | hits++;
+            }
+            rows[t] = word;
+        }
+        if (hits != active) throw std::logic_error("inconsistent live route count");
+        narrow = int(std::partition(jobs.begin(),jobs.end(),[](const Job& j) {
+            return j.count <= 4;
+        })-jobs.begin());
+        return true;
+    }
+};
+
 // Temporary projections only: a job remains on the CPU owner list and
 // retains its original route and mask. Use the actual multiplicity order.
 struct GatePlan {
     static constexpr int per_slot = 5, max_jobs = 96;
     int groups = 0, jobs = 0, hits = 0;
 
-    static GatePlan choose(const Schedule& plan, GQuant type) {
+    // Split only on complete raw gate/up pairs. Reserve the largest job
+    // header in slot zero, even when the first packet uses fewer jobs.
+    static int slot_capacity(GQuant type) {
+        size_t bytes = gq_tensor_bytes(type);
+        return bytes ? int((panel*sizeof(Expert)-max_jobs*sizeof(Job))/(2*bytes)) : 0;
+    }
+
+    static GatePlan choose(const Schedule& plan, GQuant type, int live_jobs = 0) {
         if (plan.streamed || (type != GQuant::Q2_K && type != GQuant::Q3_K &&
                               type != GQuant::IQ4_XS)) return {};
         // Calibrated microsecond estimates on the 3900X + VII. Charge
         // transfer and GPU work AND the CPU work saved against slack.
         int slack = 82*plan.cold+15*plan.cpu.hits-22*int(plan.peer.jobs.size())-1550;
+        // Only spend time saved on a successfully packed VII packet.
+        const int saved = live_jobs ? std::max(0,int(plan.peer.jobs.size())-live_jobs) : 0;
+        slack += 15*saved;
         const int fixed = gq_tensor_bytes(type)/5500+48;
         GatePlan pick;
-        const int limit = std::min(2*per_slot,int(plan.offsets.size())-1);
+        const int slots = live_jobs ? slot_capacity(type) : per_slot;
+        const int limit = std::min(2*slots,int(plan.offsets.size())-1);
         for (int i = 0; i < limit; ++i) {
             int first = plan.offsets[i], end = plan.offsets[i+1];
             if (first >= end || end > max_jobs) break;
             int n = (end-first-1)*max_batch+plan.cpu.jobs[end-1].count;
-            if (n < 24) break; // never send plain-layout singletons or pairs
+            if (n < (live_jobs ? 16 : 24)) break; // never send plain-layout singletons or pairs
             slack -= fixed+(type == GQuant::IQ4_XS ? 20 : 16)*n;
             if (slack < 0) break;
             pick = {i+1,end,pick.hits+n};

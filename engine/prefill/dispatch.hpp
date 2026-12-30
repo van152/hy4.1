@@ -10,6 +10,7 @@ void host_gate(GQuant type, const uint8_t* raw, const Job* jobs, const float* x,
 
 struct Stats {
     size_t gate_groups = 0, gate_hits = 0, gate_bytes = 0, prepared_sites = 0;
+    size_t live_tiles = 0, saved_jobs = 0;
     size_t cold = 0, streamed = 0, hits[3]{}, unique_rows = 0;
     size_t sparse = 0, evicted = 0, checked_dsa = 0, checked_swa = 0;
     double schedule_us = 0, cpu_us = 0, peer_us = 0, merge_us = 0;

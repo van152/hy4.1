@@ -1173,6 +1173,15 @@ __device__ __forceinline__ void q_planes(const uint8_t* bp, int lane, QPack (&w)
         }
     }
 }
+// For a packed prefill job the high 16 bits identify the original token,
+// the low 16 its compact output slot. Ordinary jobs remain tile-relative.
+template<bool Live> __device__ __forceinline__ unsigned q_slot(unsigned r) {
+    return Live ? r&0xffffu : r;
+}
+template<bool Live> __device__ __forceinline__ unsigned q_token(unsigned r) {
+    return Live ? r>>16 : r/routes;
+}
+
 // B=0 is a mixed decode grid. Every workgroup owns one job, so the
 // width branch is uniform. Visit the widest jobs first to avoid ending
 // the grid with just a few long-running workgroups. No route is remapped.
@@ -1182,7 +1191,7 @@ __device__ __forceinline__ const Job& select_job(const MoE& p, int first) {
     return p.jobs[first+job];
 }
 
-template<int R, int B, bool Down, int T>
+template<int R, int B, bool Down, int T, bool Live = false>
 __device__ __forceinline__ void plane_job(MoE p, const Job& j) {
     const auto e = p.qviews[j.expert];
     constexpr int BB = gq_block_bytes(GQuant(T));
@@ -1211,7 +1220,7 @@ __device__ __forceinline__ void plane_job(MoE p, const Job& j) {
             #pragma unroll
             for (int k = 0; k < 16; ++k) {
         #endif
-                auto x = Down ? p.midh+route[b]*dim : p.xh+route[b]/routes*dim;
+                auto x = Down ? p.midh+q_slot<Live>(route[b])*dim : p.xh+q_token<Live>(route[b])*dim;
                 int col = blk*256+(lane/4)*128+(lane%4)*8+(k/4)*32;
                 auto z = reinterpret_cast<const QPack*>(x+col)->v[k%4];
                 #pragma unroll
@@ -1234,7 +1243,7 @@ __device__ __forceinline__ void plane_job(MoE p, const Job& j) {
                 y *= sigmoid(y) * fmaxf(-10.f, fminf(10.f, up));
             }
             if (!lane && b < j.count) {
-                int i = route[b]*dim+row;
+                int i = q_slot<Live>(route[b])*dim+row;
                 if constexpr (Down) p.part[i] = y;
                 else p.midh[i] = __half_as_ushort(__float2half_rn(y));
             }
@@ -1242,7 +1251,7 @@ __device__ __forceinline__ void plane_job(MoE p, const Job& j) {
     }
 }
 
-template<int R, int B, bool Down, int T>
+template<int R, int B, bool Down, int T, bool Live = false>
 #if defined(__gfx906__)
 __global__ __launch_bounds__(128,3)
 #else
@@ -1251,11 +1260,11 @@ __global__ __launch_bounds__(128)
 void project_planes(MoE p, int first) {
     const Job& j = select_job<B>(p,first);
     if (!j.count) return;
-    if constexpr (B != 0) plane_job<R,B,Down,T>(p,j);
-    else if (j.count == 1) plane_job<R,1,Down,T>(p,j);
-    else if (j.count == 2) plane_job<R,2,Down,T>(p,j);
-    else if (j.count <= 4) plane_job<R,4,Down,T>(p,j);
-    else plane_job<R,8,Down,T>(p,j);
+    if constexpr (B != 0) plane_job<R,B,Down,T,Live>(p,j);
+    else if (j.count == 1) plane_job<R,1,Down,T,Live>(p,j);
+    else if (j.count == 2) plane_job<R,2,Down,T,Live>(p,j);
+    else if (j.count <= 4) plane_job<R,4,Down,T,Live>(p,j);
+    else plane_job<R,8,Down,T,Live>(p,j);
 }
 
 __device__ __forceinline__ void q4_scale_min(const uint8_t* q, int j, float d, float dm, float& ds, float& mn) {
@@ -1312,12 +1321,12 @@ __device__ __forceinline__ void q_dec8_h2(const uint8_t* bp, int lane, const int
     }
 
 }
-template<int R, int B, bool Down, int T>
+template<int R, int B, bool Down, int T, bool Live = false>
 __device__ __forceinline__ void half_job(MoE p, const Job& j, const int8_t* qlut) {
     const auto e = p.qviews[j.expert];
     int group = threadIdx.x / 32, lane = threadIdx.x % 32;
     int row0 = blockIdx.x*(4*R) + group*R;
-    int route[B];
+    unsigned route[B];
     #pragma unroll
     for (int b=0;b<B;++b) route[b]=j.route[b<j.count?b:0];
     constexpr int RB = gq_row_bytes(GQuant(T));
@@ -1348,8 +1357,8 @@ __device__ __forceinline__ void half_job(MoE p, const Job& j, const int8_t* qlut
         int col = blk*256 + lane*8;
         #pragma unroll
         for (int b=0;b<B;++b) {
-            const __half* xp = Down ? xmh + route[b]*dim + col
-                                   : xh + (route[b]/routes)*dim + col;
+            const __half* xp = Down ? xmh + q_slot<Live>(route[b])*dim + col
+                                   : xh + q_token<Live>(route[b])*dim + col;
             const QH2x4 xv = *reinterpret_cast<const QH2x4*>(xp);
             __half2 x0=xv.a, x1=xv.b, x2=xv.c, x3=xv.d;
             #pragma unroll
@@ -1379,7 +1388,7 @@ __device__ __forceinline__ void half_job(MoE p, const Job& j, const int8_t* qlut
                 y *= sigmoid(y) * fmaxf(-10.f, fminf(10.f, up));
             }
             if (!lane && b < j.count) {
-                int i = route[b]*dim+row;
+                int i = q_slot<Live>(route[b])*dim+row;
                 if constexpr (Down) p.part[i] = y;
                 else p.midh[i] = __half_as_ushort(__float2half_rn(y));
             }
@@ -1387,7 +1396,7 @@ __device__ __forceinline__ void half_job(MoE p, const Job& j, const int8_t* qlut
     }
 }
 
-template<int R, int B, bool Down, int T>
+template<int R, int B, bool Down, int T, bool Live = false>
 __global__ __launch_bounds__(128) void project_quant_h(MoE p, int first) {
     __shared__ int8_t qlut[16];
     if constexpr (T == int(GQuant::IQ4_XS)) {
@@ -1399,11 +1408,11 @@ __global__ __launch_bounds__(128) void project_quant_h(MoE p, int first) {
     }
     const Job& j = select_job<B>(p,first);
     if (!j.count) return;
-    if constexpr (B != 0) half_job<R,B,Down,T>(p,j,qlut);
-    else if (j.count == 1) half_job<R,1,Down,T>(p,j,qlut);
-    else if (j.count == 2) half_job<R,2,Down,T>(p,j,qlut);
-    else if (j.count <= 4) half_job<R,4,Down,T>(p,j,qlut);
-    else half_job<R,8,Down,T>(p,j,qlut);
+    if constexpr (B != 0) half_job<R,B,Down,T,Live>(p,j,qlut);
+    else if (j.count == 1) half_job<R,1,Down,T,Live>(p,j,qlut);
+    else if (j.count == 2) half_job<R,2,Down,T,Live>(p,j,qlut);
+    else if (j.count <= 4) half_job<R,4,Down,T,Live>(p,j,qlut);
+    else half_job<R,8,Down,T,Live>(p,j,qlut);
 }
 __global__ void q_convert_f32_half(const float* src, uint16_t* dst, int count4) {
     int i = blockIdx.x*blockDim.x + threadIdx.x;
@@ -1435,7 +1444,7 @@ void q_prepare(MoE& p, int batch, hipStream_t stream, bool prepared = false) {
     q_convert_rows(p.x,xh,batch,stream);
 }
 
-template<int B, bool Down>
+template<int B, bool Down, bool Live = false>
 void q_launch(MoE p, int first, int count, hipStream_t stream) {
     if (!count) return;
     // Mixed grids trade adjacent rows for more independent workgroups.
@@ -1444,10 +1453,10 @@ void q_launch(MoE p, int first, int count, hipStream_t stream) {
     constexpr int wide = (Down ? 2 : 1)*(B != 0 ? 2 : 1);
     dim3 grid4(dim/(4*wide),count);
     switch (GQuant(p.qtype[Down ? 2 : 0])) {
-    case GQuant::Q2_K: project_planes<rows,B,Down,1><<<grid,128,0,stream>>>(p,first); break;
-    case GQuant::Q3_K: project_planes<rows,B,Down,2><<<grid,128,0,stream>>>(p,first); break;
-    case GQuant::IQ4_XS: project_quant_h<wide,B,Down,3><<<grid4,128,0,stream>>>(p,first); break;
-    case GQuant::Q4_K: project_quant_h<wide,B,Down,4><<<grid4,128,0,stream>>>(p,first); break;
+    case GQuant::Q2_K: project_planes<rows,B,Down,1,Live><<<grid,128,0,stream>>>(p,first); break;
+    case GQuant::Q3_K: project_planes<rows,B,Down,2,Live><<<grid,128,0,stream>>>(p,first); break;
+    case GQuant::IQ4_XS: project_quant_h<wide,B,Down,3,Live><<<grid4,128,0,stream>>>(p,first); break;
+    case GQuant::Q4_K: project_quant_h<wide,B,Down,4,Live><<<grid4,128,0,stream>>>(p,first); break;
     default: throw std::invalid_argument("unknown compact quant type");
     }
 }
@@ -1470,6 +1479,21 @@ __device__ inline void q_reduce_routes(MoE p, int i, unsigned active) {
     }
     p.out[i] = acc;
 }
+// Fixed order and gains from the original token. Slots advance only for
+// resident nonzero routes. Preserve even the cleared terms of gpu_reduce.
+__global__ void combine_live(MoE p, const uint32_t* rows) {
+    int i = blockIdx.x*128+threadIdx.x, token = i/dim;
+    unsigned word = rows[token], slot = word>>16;
+    float acc = 0;
+    #pragma unroll
+    for (int rank = 0; rank < routes; ++rank) {
+        float value = 0;
+        if (word & (1u<<rank)) value = p.part[slot++*dim+i%dim];
+        acc = fmaf(p.gains[token*routes+rank],value,acc);
+    }
+    p.out[i] = acc;
+}
+
 __global__ void q_combine(MoE p) {
     q_reduce_routes(p, blockIdx.x*128 + threadIdx.x, ~0u);
 }
@@ -1479,6 +1503,27 @@ __global__ void q_combine_local(MoE p, uint64_t lo, uint64_t hi) {
     q_reduce_routes(p, i, unsigned(bits >> (routes*(token%4))));
 }
 } // namespace
+
+void gpu_quant_live(MoE p, int count, int narrow, int hits, const uint32_t* rows,
+                    size_t arena_floats, hipStream_t stream) {
+    // The caller checks the arena size against the live packet, not the
+    // number of input rows. All slices are aligned by the latent width.
+    if (p.batch < 1 || p.batch > 1024 || hits < 1 || hits > p.batch*routes ||
+        count < 1 || count > hits || hits > count*max_batch || narrow < 0 || narrow > count ||
+        !rows || !p.x || !p.jobs || !p.gains || !p.out ||
+        size_t(3*hits+p.batch)*dim/2 > arena_floats)
+        throw std::invalid_argument("invalid resident packet");
+    q_prepare(p,p.batch,stream,true);
+    auto xh = p.midh+size_t(hits)*dim;
+    p.xh = xh;
+    p.part = reinterpret_cast<float*>(xh+size_t(p.batch)*dim);
+    q_convert_rows(p.x,xh,p.batch,stream);
+    q_launch<0,false,true>(p,0,narrow,stream);
+    q_launch<8,false,true>(p,narrow,count-narrow,stream);
+    q_launch<0,true,true>(p,0,narrow,stream);
+    q_launch<8,true,true>(p,narrow,count-narrow,stream);
+    combine_live<<<p.batch*dim/128,128,0,stream>>>(p,rows);
+}
 
 void gpu_quant_tiles(MoE p, int count, hipStream_t stream, int narrow) {
     if (narrow < 0 || narrow > count) throw std::invalid_argument("invalid compact tile split");

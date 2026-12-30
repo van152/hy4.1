@@ -1,4 +1,5 @@
 #include "runtime.hpp"
+#include "../prefill/plan.hpp"
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -64,6 +65,79 @@ static void check_mixed(const QuantExpertView* table, const uint8_t* types, hipS
     if (full != run(true,true)) throw std::runtime_error("narrow prefill output mismatch");
 }
 
+// Sparse ranks in each of four old tiles. At least one full 8-way
+// packet, narrow tails, genuinely empty tokens, and a partial last job.
+static void check_live(const QuantExpertView* table, const uint8_t* types, hipStream_t stream, bool full) {
+    using namespace hy4::prefill;
+    constexpr int n = device_rows, arena = 2*packed_routes*dim;
+    std::vector<int> ids(n*routes);
+    std::vector<float> x(n*dim), gains(n*routes);
+    for (int i = 0; i < n*dim; ++i) x[i] = std::sin(i*.00137f)*.125f;
+    for (int t = 0; t < n; ++t) {
+        if (!full && t%31 == 11) continue;
+        for (int e = 0; e < max_batch; ++e) {
+            if (full ? e >= 5 : (e >= 6 ? t >= e-3 : (t+e*3)%13 > e)) continue;
+            int r = t*routes+(7*t+5*e)%routes;
+            ids[r] = e;
+            gains[r] = (e+1)*.025f;
+        }
+    }
+    auto owner = Schedule::prefix(max_batch,0);
+    Schedule old(n,ids.data(),owner,Policy::cpu,false,gains.data(),true,true);
+    LiveTile live;
+    if (!live.build(n,ids.data(),gains.data(),owner,0,old.local.hits) ||
+        (full ? live.hits != 5120 : !live.narrow || live.jobs.size() >= old.local.jobs.size()))
+        throw std::runtime_error("live fixture");
+    Floats dx(n*dim), dg(n*routes), buf(arena+16), out(n*dim);
+    Buffer<Job> jobs(n*routes);
+    Buffer<uint32_t> rows(n);
+    upload(dx.p,x.data(),x.size()*sizeof(float));
+    upload(dg.p,gains.data(),gains.size()*sizeof(float));
+    auto run = [&](bool compact) {
+        const auto& list = compact ? live.jobs : old.local.jobs;
+        upload(jobs.p,list.data(),list.size()*sizeof(Job));
+        upload(rows.p,live.rows.data(),n*sizeof(uint32_t));
+        HY4_HIP(hipMemsetAsync(buf.p,255,(arena+16)*sizeof(float),stream));
+        HY4_HIP(hipMemsetAsync(out.p,255,n*dim*sizeof(float),stream));
+        MoE p{nullptr,jobs.p,dx.p,dg.p,buf.p,buf.p+packed_routes*dim,out.p,
+              nullptr,nullptr,table,{types[0],types[1],types[2]}};
+        if (compact) {
+            p.batch = n;
+            if (full) {
+                // One float short must reject before publishing any work.
+                try {
+                    gpu_quant_live(p,int(list.size()),live.narrow,live.hits,rows.p,arena-1,stream);
+                    throw std::runtime_error("accepted undersized live arena");
+                } catch (const std::invalid_argument&) {}
+            }
+            gpu_quant_live(p,int(list.size()),live.narrow,live.hits,rows.p,arena,stream);
+        } else {
+            p.batch = tile_rows;
+            int done = 0;
+            for (int i = 0; i < n/tile_rows; ++i) {
+                int count = old.local.ends[i]-done;
+                HY4_HIP(hipMemsetAsync(p.part,0,packed_routes*dim*sizeof(float),stream));
+                gpu_quant_tiles(p,count,stream,old.local.narrow[i]);
+                gpu_reduce(p,tile_rows,stream);
+                p.jobs += count; p.x += tile_rows*dim; p.gains += packed_routes;
+                p.out += tile_rows*dim;
+                done += count;
+            }
+        }
+        sync(stream);
+        uint32_t guard[16];
+        download(guard,buf.p+arena,sizeof guard);
+        for (auto word : guard) if (word != ~0u) throw std::runtime_error("live bounds");
+        std::vector<float> y(n*dim);
+        download(y.data(),out.p,y.size()*sizeof(float));
+        for (float v : y) if (!std::isfinite(v)) throw std::runtime_error("nonfinite live output");
+        return y;
+    };
+    auto ref = run(false), dense = run(true);
+    if (std::memcmp(ref.data(),dense.data(),ref.size()*sizeof(float)))
+        throw std::runtime_error("live output mismatch");
+}
+
 int main(int argc, char** argv) try {
     if (argc != 5) { std::fprintf(stderr,"usage: check_quant MODEL LAYER EXPERT DEVICE\n"); return 2; }
     Catalog c(argv[1]);
@@ -99,7 +173,9 @@ int main(int argc, char** argv) try {
     upload(dv.p,table,sizeof table);
     Queue q(device);
     check_mixed(dv.p,qt.data(),q.s);
-    std::printf("mixed-grid exact device=%d layer=%d prefill=exact\n",device,layer);
+    check_live(dv.p,qt.data(),q.s,false);
+    check_live(dv.p,qt.data(),q.s,true);
+    std::printf("mixed-grid exact device=%d layer=%d prefill=exact live=exact\n",device,layer);
     for (int batch = 1; batch <= max_batch; ++batch) {
         std::vector<int> ids(batch*routes, 1);
         for (int t=0;t<batch;t++) ids[t*routes]=0;

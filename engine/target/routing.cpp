@@ -579,7 +579,7 @@ struct Routing::Impl {
                           compact ? qtypes[layer].data() : nullptr,x7);
             peer_done.record(remote.s);
             HY4_HIP(hipSetDevice(0));
-            if (compact && scope->policy.pace_vii && r.stats) note_peer(*scope);
+            if (compact && scope->policy.pace_vii && (r.stats || r.agent_verify)) note_peer(*scope);
         }
         if (!split && home) {
             std::copy_n(gains,r.k*routes,local);

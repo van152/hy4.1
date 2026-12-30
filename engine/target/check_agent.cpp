@@ -195,11 +195,71 @@ static void check_agent_tiles() {
     auto full = GatePlan::choose(huge,GQuant::Q2_K);
     assert(full.jobs == GatePlan::max_jobs && full.groups == 8 && full.hits == 768);
     assert(!GatePlan::choose(plan(23,16),GQuant::Q2_K).groups);
+    assert(GatePlan::slot_capacity(GQuant::Q2_K) == 9);
+    assert(GatePlan::slot_capacity(GQuant::Q3_K) == 7);
+    assert(GatePlan::slot_capacity(GQuant::IQ4_XS) == 5);
+    std::vector<int> ids(device_rows*routes);
+    std::vector<float> gains(device_rows*routes);
+    for (int t = 0; t < device_rows; ++t) {
+        ids[t*routes] = 8+t%32;
+        ids[t*routes+1] = t%8;
+        gains[t*routes] = gains[t*routes+1] = .5f;
+    }
+    Schedule packed(device_rows,ids.data(),Schedule::prefix(0,8),Policy::cpu,false,gains.data(),true,true);
+    auto wide = GatePlan::choose(packed,GQuant::Q3_K,128);
+    assert(wide.groups == 14 && wide.hits == 448 && wide.jobs == 56);
+    assert(!GatePlan::choose(packed,GQuant::Q4_K,40).groups);
     a.peer.jobs.resize(1024);
     assert(!GatePlan::choose(a,GQuant::Q2_K).groups);
 }
 
+static void check_live_packet() {
+    using namespace hy4;
+    using namespace hy4::prefill;
+    constexpr int n = device_rows;
+    const auto owners = Schedule::prefix(15,15);
+    std::vector<int> ids(n*routes);
+    std::vector<float> gains(n*routes);
+    LiveTile tile;
+    // 5120 live slots exactly fill the old 256-token FP32 mid/part pair.
+    for (int live : {0,1,7,8,9,769,3967,5119,5120,5121,6144}) {
+        std::fill(gains.begin(),gains.end(),0.f);
+        for (int r = 0; r < live; ++r) {
+            int t = r%n, j = (r/n+7*t)%routes;
+            int id = (r/n+11*t)%15;
+            ids[t*routes+j] = id;
+            gains[t*routes+j] = .25f;
+        }
+        Schedule plan(n,ids.data(),owners,Policy::cpu,false,gains.data(),true,true);
+        assert(plan.local.hits == live);
+        bool ok = tile.build(n,ids.data(),gains.data(),owners,0,live);
+        assert(ok == (live && live <= 5120));
+        if (!ok) { assert(!tile.hits); continue; }
+        std::vector<int> lookup;
+        for (int t = 0; t < n; ++t) {
+            assert(tile.rows[t]>>16 == lookup.size());
+            for (int j = 0; j < routes; ++j) {
+                assert(bool(tile.rows[t] & (1u<<j)) == bool(gains[t*routes+j]));
+                if (gains[t*routes+j]) lookup.push_back(t*routes+j);
+            }
+        }
+        assert(int(lookup.size()) == live && tile.hits == live);
+        for (int i = 0; i < int(tile.jobs.size()); ++i) {
+            const auto& job = tile.jobs[i];
+            assert((i < tile.narrow) == (job.count <= 4));
+            for (int b = 0; b < job.count; ++b) {
+                int word = job.route[b];
+                int& r = lookup.at(word&65535);
+                assert(r >= 0 && r/routes == word>>16 && ids[r] == job.expert);
+                r = -1;
+            }
+        }
+        for (int r : lookup) assert(r == -1);
+    }
+}
+
 int main() {
+    check_live_packet();
     check_agent_tiles();
     check_plans();
     check_resident_tiles();

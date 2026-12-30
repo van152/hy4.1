@@ -276,7 +276,7 @@ struct Engine::Impl {
             job.tiled = tiled_weights;
 #ifdef HY4_TURBO_HIP
             if (turbo && (r.k >= 128 || (r.pos >= device_rows && r.k >= 32)))
-                matrix_attention(job,count,r.s);
+                matrix_attention(job,count,r.s,r.agent_pair);
             else
 #endif
                 mla_tile(job,count,r.s);
@@ -574,6 +574,8 @@ struct Engine::Impl {
                       << " gate_groups=" << stats.gate_groups-before.gate_groups
                       << " gate_hits=" << stats.gate_hits-before.gate_hits
                       << " gate_bytes=" << stats.gate_bytes-before.gate_bytes
+                      << " live_tiles=" << stats.live_tiles-before.live_tiles
+                      << " saved_jobs=" << stats.saved_jobs-before.saved_jobs
                       << " hits=" << stats.hits[0]-before.hits[0] << "," << stats.hits[1]-before.hits[1]
                       << "," << stats.hits[2]-before.hits[2] << "\n";
         }

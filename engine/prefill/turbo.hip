@@ -193,6 +193,89 @@ __global__ void gather(MLA p, int keys, H* v, int valid) {
     }
 }
 
+// Exact short-history index scores. Share each query across several
+// adjacent pooled keys instead of reloading it in a CTA per key. Keep
+// both 16-lane reduction trees and the original per-lane FMA order.
+template<int Groups, int Strips>
+__global__ void score_keys(const float* q, const float* heads, const float* k,
+                           float* scores, int stride) {
+    const int base = blockIdx.x*Groups, row = blockIdx.y, t = threadIdx.x;
+    const int lane = t%16, group = t/16;
+    __shared__ float partial[Groups][16];
+    q += row*2048;
+    heads += row*16;
+    #pragma unroll
+    for (int z = 0; z < Strips; ++z) {
+        int h = group+z*(16/Strips);
+        float s[Groups]{};
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int d = i*16+lane;
+            float a = q[h*128+d];
+            #pragma unroll
+            for (int j = 0; j < Groups; ++j)
+                s[j] = fmaf(a,k[min(base+j,stride-1)*128+d],s[j]);
+        }
+        #pragma unroll
+        for (int j = 0; j < Groups; ++j) {
+            float a = fmaxf(sum<16>(s[j]),0.f)*heads[h];
+            if (!lane) partial[j][h] = a;
+        }
+    }
+    __syncthreads();
+    for (int j = group; j < Groups; j += 16/Strips) {
+        float total = sum<16>(partial[j][lane]);
+        if (!lane && base+j < stride) scores[row*stride+base+j] = total*rsqrtf(16.f*128.f);
+    }
+}
+
+// One CTA per 16 selected keys. Stage the same Q8 lanes as gather<true>
+// including a zero row for holes. Two waves score all 32 heads directly
+// from LDS. Only the transposed values need to reach the next kernel.
+__global__ void gather_scores(MLA p, int keys, H* v) {
+    __shared__ _Float16 sm[16][584];
+    int t = threadIdx.x, q = blockIdx.y, base = blockIdx.x*16;
+    int row = t/16, id = p.ids[q*2048+base+row];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int g = i*16+t%16;
+        H x{};
+        if (id >= 0) {
+            const auto& block = static_cast<const Q8Row*>(p.cache.data)[id].block[g/4];
+            I bytes;
+            __builtin_memcpy(&bytes,block.q+(g%4)*8,8);
+            x = __builtin_convertvector(bytes,H)*block.d;
+        }
+        *reinterpret_cast<H*>(&sm[row][g*8]) = x;
+    }
+    if (t%16 < 8) {
+        H x{};
+        if (id >= 0) x = bf8(static_cast<const Q8Row*>(p.cache.data)[id].rope+t%16*8);
+        *reinterpret_cast<H*>(&sm[row][512+t%16*8]) = x;
+    }
+    __syncthreads();
+    if (t < 64) {
+        int lane = t%16, half = t/16%2, head = t/32*16;
+        auto a = reinterpret_cast<const H*>(p.absorbed)+q*32*72+head+lane;
+        auto b = reinterpret_cast<const H*>(sm[lane]);
+        F acc{};
+        #pragma clang loop unroll_count(12)
+        for (int i = 0; i < 72; i += 2) acc = mm(a[(i+half)*32],b[i+half],acc);
+        bool valid = p.ids[q*2048+base+lane] >= 0;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i)
+            p.context[(q*32+head+8*half+i)*keys+base+lane] = valid ? acc[i]*(1.f/16.f) : -INFINITY;
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int col = i*256+t;
+        H x;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) x[j] = sm[col/512*8+j][col%512];
+        v[(q*keys+base)*64+col] = x;
+    }
+}
+
 __global__ void scores(MLA p, int keys) {
     int t = threadIdx.x, lane = t%16, part = t/16%2;
     if (int(blockIdx.x)*64 >= keys) return;
@@ -578,7 +661,22 @@ void matrix_index(const float* q, const float* factors, const float* pooled, int
     select_scored(scores,tokens,queries,ids,keep,s);
 }
 
-void matrix_attention(MLA p, int queries, hipStream_t s) {
+void verify_index(const float* q, const float* heads, const float* pooled, int tokens,
+                  int queries, float* scores, int* ids, hipStream_t s) {
+    // Keep long histories on select_tile: they accumulate across heads
+    // in a different order. Never mix the two paths in one append.
+    if (queries < 1 || queries > max_batch || tokens <= 2048 || tokens > max_context-(queries-1) ||
+        (tokens+queries-2)/4 > 8192)
+        return select_tile(q,heads,pooled,tokens,queries,scores,ids,s);
+    int stride = (tokens+queries-2)/4;
+    if (queries == 1)
+        score_keys<4,2><<<dim3((stride+3)/4,queries),128,0,s>>>(q,heads,pooled,scores,stride);
+    else
+        score_keys<6,4><<<dim3((stride+5)/6,queries),64,0,s>>>(q,heads,pooled,scores,stride);
+    select_scored(scores,tokens,queries,ids,2048,s);
+}
+
+void matrix_attention(MLA p, int queries, hipStream_t s, bool fuse) {
     // SWA shares a single 576-key packed window across all 32 queries.
     // Sparse attention still bounds per-query K/V scratch at 16 slices.
     const int tile = p.heads == 64 && !p.ids && p.window == 512 ? 32 : 16;
@@ -593,12 +691,17 @@ void matrix_attention(MLA p, int queries, hipStream_t s) {
         else if (p.tiled) project<false,false,true><<<dim3(9,p.heads,kg.z),128,0,s>>>(p,n);
         else project<false><<<kg,128,0,s>>>(p,n);
         dim3 grid(keys/16,slices);
-        if (p.cache.format == KVFormat::q8_0_v1) gather<true><<<grid,256,0,s>>>(p,keys,value,valid);
-        else gather<false><<<grid,256,0,s>>>(p,keys,value,valid);
-        // On gfx1201 an otherwise full final group can stall these short
-        // grids. One trailing inactive block, no extra query or KV slot.
-        const bool pad = p.tiled && p.ids && n >= 8 && keys == 2048;
-        scores<<<dim3(keys/64+pad,p.heads/16,n),128,0,s>>>(p,keys);
+        if (fuse && p.tiled && p.ids && p.heads == 32 && p.cache.format == KVFormat::q8_0_v1 &&
+            keys == valid && (keys == 512 || keys == 1024 || keys == 2048)) {
+            gather_scores<<<grid,256,0,s>>>(p,keys,value);
+        } else {
+            if (p.cache.format == KVFormat::q8_0_v1) gather<true><<<grid,256,0,s>>>(p,keys,value,valid);
+            else gather<false><<<grid,256,0,s>>>(p,keys,value,valid);
+            // On gfx1201 an otherwise full final group can stall these short
+            // grids. One trailing inactive block, no extra query or KV slot.
+            const bool pad = p.tiled && p.ids && n >= 8 && keys == 2048;
+            scores<<<dim3(keys/64+pad,p.heads/16,n),128,0,s>>>(p,keys);
+        }
         const int jobs = n*p.heads+1;
         if (p.tiled && keys == 2048) tile_softmax<2048><<<jobs,256,0,s>>>(p,n);
         else if (p.tiled && keys == 576) tile_softmax<576><<<jobs,256,0,s>>>(p,n);
