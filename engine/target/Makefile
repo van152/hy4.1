@@ -22,10 +22,14 @@ cpu-check: build/test_profiles build/profiles.bin build/test_decode build/test_k
 	./build/test_overlap
 	./build/test_profiles build/profiles.bin
 
-agent-check: build/check_agent build/check_agent_cold build/check_compact build/profiles.bin build/agent.bin
+agent-check: build/check_agent build/check_routes build/check_agent_cold build/check_compact build/profiles.bin build/agent.bin
 	./build/check_agent
+	./build/check_routes
 	OMP_NUM_THREADS=4 ./build/check_agent_cold
 	./build/check_compact build/profiles.bin build/agent.bin
+
+build/check_routes: check_routes.cpp route_select.hpp ../kernels/moe.hpp ../kernels/gguf_q.hpp | build
+	$(CXX) $(FLAGS) -mavx2 -mfma -MMD -MP $< -o $@
 
 build/check_agent: check_agent.cpp decode.hpp peer_gap.hpp layout.hpp ../kernels/mla_tile.hpp | build
 	$(CXX) $(FLAGS) -pthread -MMD -MP $< -o $@

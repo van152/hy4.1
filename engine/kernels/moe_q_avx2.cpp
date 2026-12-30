@@ -567,16 +567,16 @@ void grouped_panel(MoE p, int first, int end, int row0, int row1) {
     }
 }
 
-template<bool Down>
-void grouped_pass(MoE p, const std::vector<int>& offsets, int prefix = 0) {
-    constexpr int block = 64, per_expert = dim/block;
+template<bool Down, int block>
+void grouped_blocks(MoE p, const std::vector<int>& offsets, int prefix) {
+    constexpr int per_expert = dim/block;
     static_assert(block%4 == 0 && dim%block == 0);
     const int tasks = (int(offsets.size())-1-prefix)*per_expert;
     #pragma omp for schedule(dynamic,2)
     for (int i = 0; i < tasks; ++i) {
         // Spread the first wave across independent inputs, not twelve
         // simultaneous readers of one freshly produced high-fanout mid.
-        // Keep adjacent 64-row pairs together and retain longest-first
+        // Keep adjacent block pairs together and retain longest-first
         // priority between small groups of experts.
         constexpr int group = 6;
         static_assert(per_expert%2 == 0);
@@ -594,6 +594,14 @@ void grouped_pass(MoE p, const std::vector<int>& offsets, int prefix = 0) {
         else if (first+1 == end && j.count == 2) panel_q<2,Down>(p,j,row,row+block);
         else grouped_panel<Down>(p,first,end,row,row+block);
     }
+}
+
+template<bool Down>
+void grouped_pass(MoE p, const std::vector<int>& offsets, int prefix = 0) {
+    // Large cold lists have enough independent experts to amortize a
+    // longer row run. Keep the fine-grained split for short prompt tails.
+    if (int(offsets.size())-1-prefix >= 48) grouped_blocks<Down,256>(p,offsets,prefix);
+    else grouped_blocks<Down,64>(p,offsets,prefix);
 }
 
 template<bool Down>

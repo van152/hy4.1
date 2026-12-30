@@ -205,10 +205,11 @@ static void check_agent_tiles() {
         ids[t*routes+1] = t%8;
         gains[t*routes] = gains[t*routes+1] = .5f;
     }
-    Schedule packed(device_rows,ids.data(),Schedule::prefix(0,8),Policy::cpu,false,gains.data(),true,true);
-    auto wide = GatePlan::choose(packed,GQuant::Q3_K,128);
+    Schedule packed(device_rows,ids.data(),Schedule::prefix(0,8),Policy::cpu,false,gains.data(),true,true,true);
+    assert(packed.peer.packed() && packed.peer.jobs.size() == 128);
+    auto wide = GatePlan::choose(packed,GQuant::Q3_K);
     assert(wide.groups == 14 && wide.hits == 448 && wide.jobs == 56);
-    assert(!GatePlan::choose(packed,GQuant::Q4_K,40).groups);
+    assert(!GatePlan::choose(packed,GQuant::Q4_K).groups);
     a.peer.jobs.resize(1024);
     assert(!GatePlan::choose(a,GQuant::Q2_K).groups);
 }
@@ -220,7 +221,6 @@ static void check_live_packet() {
     const auto owners = Schedule::prefix(15,15);
     std::vector<int> ids(n*routes);
     std::vector<float> gains(n*routes);
-    LiveTile tile;
     // 5120 live slots exactly fill the old 256-token FP32 mid/part pair.
     for (int live : {0,1,7,8,9,769,3967,5119,5120,5121,6144}) {
         std::fill(gains.begin(),gains.end(),0.f);
@@ -230,11 +230,12 @@ static void check_live_packet() {
             ids[t*routes+j] = id;
             gains[t*routes+j] = .25f;
         }
-        Schedule plan(n,ids.data(),owners,Policy::cpu,false,gains.data(),true,true);
-        assert(plan.local.hits == live);
-        bool ok = tile.build(n,ids.data(),gains.data(),owners,0,live);
+        Schedule plan(n,ids.data(),owners,Policy::cpu,false,gains.data(),true,true,true);
+        const auto& tile = plan.local;
+        assert(tile.hits == live);
+        bool ok = tile.packed();
         assert(ok == (live && live <= 5120));
-        if (!ok) { assert(!tile.hits); continue; }
+        if (!ok) { assert(tile.ends[3] == int(tile.jobs.size())); continue; }
         std::vector<int> lookup;
         for (int t = 0; t < n; ++t) {
             assert(tile.rows[t]>>16 == lookup.size());
@@ -246,7 +247,7 @@ static void check_live_packet() {
         assert(int(lookup.size()) == live && tile.hits == live);
         for (int i = 0; i < int(tile.jobs.size()); ++i) {
             const auto& job = tile.jobs[i];
-            assert((i < tile.narrow) == (job.count <= 4));
+            assert((i < tile.narrow[0]) == (job.count <= 4));
             for (int b = 0; b < job.count; ++b) {
                 int word = job.route[b];
                 int& r = lookup.at(word&65535);
@@ -258,7 +259,67 @@ static void check_live_packet() {
     }
 }
 
+// Compare the direct pass to the original per-tile packets, including
+// a card that cannot compact while the other card can. Host counts may
+// include rows pruned since the histogram was collected.
+static void check_direct_schedule() {
+    using namespace hy4;
+    using namespace hy4::prefill;
+    constexpr int n = device_rows;
+    std::mt19937 rng(294);
+    std::vector<int> ids(n*routes);
+    std::vector<float> gains(n*routes);
+    auto same = [](const auto& a, const auto& b) {
+        return a.size() == b.size() && (a.empty() || !std::memcmp(a.data(),b.data(),a.size()*sizeof(Job)));
+    };
+    for (int trial = 0; trial < 96; ++trial) {
+        auto owners = Schedule::prefix(trial%3 == 0 ? 300 : 75,trial%3 == 1 ? 320 : 87);
+        int counts[experts]{};
+        for (int t = 0; t < n; ++t) {
+            int start = rng()%experts;
+            for (int j = 0; j < routes; ++j) {
+                int r = t*routes+j, e = ids[r] = (start+j*37)%experts;
+                bool active = rng()%17 < unsigned(trial%18);
+                if (active) ++counts[e];
+                gains[r] = active && (owners[e] >= 0 || rng()%4) ? .25f : 0.f;
+            }
+        }
+        Schedule ref(n,ids.data(),owners,Policy::cpu,false,gains.data(),true,true);
+        Schedule a(n,ids.data(),owners,Policy::cpu,false,gains.data(),true,true,true,trial%2 ? counts : nullptr);
+        assert(a.cpu.hits == ref.cpu.hits && same(a.cpu.jobs,ref.cpu.jobs));
+        assert(a.mask == ref.mask && a.offsets == ref.offsets && a.cold == ref.cold);
+        for (int d : {0,1}) {
+            const auto& s = d ? a.peer : a.local;
+            const auto& old = d ? ref.peer : ref.local;
+            assert(s.hits == old.hits && s.packed() == (s.hits > 0 && s.hits <= 5120));
+            if (!s.packed()) {
+                assert(s.ends == old.ends && s.narrow == old.narrow && same(s.jobs,old.jobs));
+                continue;
+            }
+            assert(s.separate == int(old.jobs.size()) && s.jobs.size() <= old.jobs.size());
+            std::vector<int> slots;
+            for (int t = 0; t < n; ++t) {
+                assert((s.rows[t]>>16) == slots.size());
+                for (int j = 0; j < routes; ++j) {
+                    int r = t*routes+j;
+                    bool active = gains[r] && owners[ids[r]] == d;
+                    assert(active == bool(s.rows[t] & (1u<<j)));
+                    if (active) slots.push_back(r);
+                }
+            }
+            for (auto& job : s.jobs) for (int i = 0; i < job.count; ++i) {
+                int word = job.route[i];
+                int& r = slots.at(word&65535);
+                assert(r >= 0 && r/routes == word>>16 && ids[r] == job.expert);
+                r = -1;
+            }
+            assert(int(slots.size()) == s.hits && std::all_of(slots.begin(),slots.end(),[](int r){return r == -1;}));
+        }
+    }
+}
+
 int main() {
+    check_direct_schedule();
     check_live_packet();
     check_agent_tiles();
     check_plans();

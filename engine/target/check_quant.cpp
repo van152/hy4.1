@@ -84,9 +84,10 @@ static void check_live(const QuantExpertView* table, const uint8_t* types, hipSt
     }
     auto owner = Schedule::prefix(max_batch,0);
     Schedule old(n,ids.data(),owner,Policy::cpu,false,gains.data(),true,true);
-    LiveTile live;
-    if (!live.build(n,ids.data(),gains.data(),owner,0,old.local.hits) ||
-        (full ? live.hits != 5120 : !live.narrow || live.jobs.size() >= old.local.jobs.size()))
+    Schedule packed(n,ids.data(),owner,Policy::cpu,false,gains.data(),true,true,true);
+    const auto& live = packed.local;
+    if (!live.packed() || live.hits != old.local.hits || live.separate != int(old.local.jobs.size()) ||
+        (full ? live.hits != 5120 : !live.narrow[0] || live.jobs.size() >= old.local.jobs.size()))
         throw std::runtime_error("live fixture");
     Floats dx(n*dim), dg(n*routes), buf(arena+16), out(n*dim);
     Buffer<Job> jobs(n*routes);
@@ -106,11 +107,11 @@ static void check_live(const QuantExpertView* table, const uint8_t* types, hipSt
             if (full) {
                 // One float short must reject before publishing any work.
                 try {
-                    gpu_quant_live(p,int(list.size()),live.narrow,live.hits,rows.p,arena-1,stream);
+                    gpu_quant_live(p,int(list.size()),live.narrow[0],live.hits,rows.p,arena-1,stream);
                     throw std::runtime_error("accepted undersized live arena");
                 } catch (const std::invalid_argument&) {}
             }
-            gpu_quant_live(p,int(list.size()),live.narrow,live.hits,rows.p,arena,stream);
+            gpu_quant_live(p,int(list.size()),live.narrow[0],live.hits,rows.p,arena,stream);
         } else {
             p.batch = tile_rows;
             int done = 0;

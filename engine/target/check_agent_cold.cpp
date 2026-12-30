@@ -90,6 +90,40 @@ void check(GQuant gt, GQuant dt) {
             assert(!std::memcmp(part.data()+offset,pp.data()+i*dim,dim*sizeof(float)));
         }
     }
+    // Three disjoint token ranges produce 48 independent groups and
+    // exercise the longer AVX2 block schedule with the same exact oracle.
+    {
+        constexpr int copies = 3;
+        std::vector<Job> work;
+        std::vector<int> ends{0};
+        std::vector<float> xx, gg, m2(copies*mid.size()), p2(m2.size()), y2(copies*out.size());
+        std::vector<uint16_t> active;
+        for (int i = 0; i < copies; ++i) {
+            xx.insert(xx.end(),x.begin(),x.end());
+            gg.insert(gg.end(),gains.begin(),gains.end());
+            active.insert(active.end(),mask,mask+batch);
+        }
+        for (int e = 0; e < count; ++e) for (int i = 0; i < copies; ++i) {
+            for (int j = offsets[e]; j < offsets[e+1]; ++j) {
+                auto job = jobs[j];
+                for (int b = 0; b < job.count; ++b) job.route[b] += i*batch*routes;
+                work.push_back(job);
+            }
+            ends.push_back(int(work.size()));
+        }
+        MoE wide = m;
+        wide.jobs = work.data(); wide.x = xx.data(); wide.gains = gg.data();
+        wide.mid = m2.data(); wide.part = p2.data(); wide.out = y2.data();
+        cpu_grouped_q(wide,ends,active.data(),batch*copies);
+        for (int i = 0; i < copies; ++i) {
+            assert(!std::memcmp(out.data(),y2.data()+i*out.size(),out.size()*sizeof(float)));
+            for (const auto& job : jobs) for (int b = 0; b < job.count; ++b) {
+                int off = job.route[b]*dim;
+                assert(!std::memcmp(mid.data()+off,m2.data()+i*mid.size()+off,dim*sizeof(float)));
+                assert(!std::memcmp(part.data()+off,p2.data()+i*part.size()+off,dim*sizeof(float)));
+            }
+        }
+    }
     if (stress) {
         // Repeat the exact buffer handoff, not just the final argmax. Keep
         // the first buffers immutable after their independent decode check.

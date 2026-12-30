@@ -21,6 +21,46 @@ struct Schedule {
         int hits = 0;
         std::array<int,max_tiles> ends{}, narrow{};
 
+        // In a packed station each route stores [source token:16 | live slot:16].
+        // Each token stores [first slot:16 | original active rank mask:16].
+        std::vector<uint32_t> rows;
+        int separate = 0; // jobs the four ordinary resident tiles would issue
+        bool packed() const { return !rows.empty(); }
+        void enable(int k, int active) {
+            static_assert(routes == 16 && device_rows*routes < 65536);
+            // A half input per token, half mid and FP32 result per hit.
+            if (k <= tile_rows || k > device_rows || active <= 0 || active > k*routes ||
+                3*active+k > 4*packed_routes) return;
+            rows.resize(k);
+            jobs.reserve(std::min(active,active/max_batch+experts));
+        }
+        void append(int e, int r, int& last) {
+            int t = r/routes;
+            if (last) {
+                const auto& prev = jobs[last-1];
+                if ((prev.route[prev.count-1]>>16) == t) throw std::invalid_argument("duplicate route");
+            }
+            if (!last || jobs[last-1].count == max_batch) {
+                jobs.push_back(Job{e,0,{}});
+                last = int(jobs.size());
+            }
+            auto& job = jobs[last-1];
+            job.route[job.count++] = (t<<16) | hits++;
+            rows[t] |= 1u<<(r%routes);
+        }
+        void finish_live() {
+            if (!packed()) return;
+            unsigned base = 0;
+            for (auto& word : rows) {
+                unsigned mask = word;
+                word |= base<<16;
+                base += __builtin_popcount(mask);
+            }
+            if (base != unsigned(hits) || 3*hits+int(rows.size()) > 4*packed_routes ||
+                int(jobs.size()) > separate) throw std::logic_error("inconsistent live schedule");
+            finish_tile(0,true);
+        }
+
         void finish_tile(int tile, bool compact) {
             int start = tile ? ends[tile-1] : 0;
             ends[tile] = int(jobs.size());
@@ -57,13 +97,31 @@ struct Schedule {
     Schedule(int k, const int* ids, int n0, int n1, Policy policy, bool cold_only = false)
         : Schedule(k,ids,prefix(n0,n1),policy,cold_only) {}
     Schedule(int k, const int* ids, const Owners& owner, Policy policy, bool cold_only = false,
-             const float* gains = nullptr, bool pair_local = false, bool compact = false)
+             const float* gains = nullptr, bool pair_local = false, bool compact = false,
+             bool pack = false, const int* counts = nullptr)
         : mask(k) {
         int active = 0;
         std::array<std::vector<int>,experts> groups;
-        // Only the resident kernels use tile-relative token indices. Flush
-        // their lists at each boundary, retaining all CPU groups until the end.
+        // Packed stations take full-token routes directly. Flush ordinary
+        // resident lists per tile but keep CPU groups for the entire run.
         bool tiled = pair_local && policy == Policy::cpu;
+        // trim_rare only removes CPU routes. Its pre-trim histogram is
+        // still exact on both GPUs. Without it, count resident hits here.
+        int tail[experts]{}, within[experts]{};
+        if (pack && tiled && compact && !cold_only && gains && k > tile_rows && k <= device_rows) {
+            int count[2]{};
+            if (counts) {
+                for (int e = 0; e < experts; ++e) if (unsigned(owner[e]) < 2) count[owner[e]] += counts[e];
+            } else {
+                for (int r = 0; r < k*routes; ++r) if (gains[r]) {
+                    if (unsigned(ids[r]) >= experts) throw std::invalid_argument("route ID");
+                    const int device = owner[ids[r]];
+                    if (unsigned(device) < 2) ++count[device];
+                }
+            }
+            local.enable(k,count[0]);
+            peer.enable(k,count[1]);
+        }
         auto flush = [&](int tile) {
             for (int e = 0; e < experts; ++e) {
                 auto& rows = groups[e];
@@ -76,8 +134,9 @@ struct Schedule {
                 }
                 rows.clear();
             }
-            local.finish_tile(tile,compact && tiled);
-            peer.finish_tile(tile,compact && tiled);
+            if (!local.packed()) local.finish_tile(tile,compact && tiled);
+            if (!peer.packed()) peer.finish_tile(tile,compact && tiled);
+            if (pack) std::fill_n(within,experts,0);
         };
         if (k > 2*device_rows || (k > device_rows && policy != Policy::cpu))
             throw std::invalid_argument("large chunks require CPU cold");
@@ -87,12 +146,24 @@ struct Schedule {
             ++active;
             int e = ids[r];
             if (e < 0 || e >= experts) throw std::invalid_argument("route ID");
+            if (pack && owner[e] >= 0) {
+                auto& s = owner[e] == 0 ? local : peer;
+                if (s.packed()) {
+                    // Preserve the old tile count for GatePlan without
+                    // constructing or staging any of the superseded jobs.
+                    if (within[e]++%max_batch == 0) ++s.separate;
+                    s.append(e,r,tail[e]);
+                    continue;
+                }
+            }
             auto& g = groups[e];
             int index = tiled && owner[e] != -1 ? r%packed_routes : r;
             if (!g.empty() && g.back()/routes == index/routes) throw std::invalid_argument("duplicate route");
             g.push_back(index);
         }
         flush(tiled ? (k-1)/tile_rows : 0);
+        local.finish_live();
+        peer.finish_live();
         std::vector<int> order;
         double cpu_us = 0;
         for (int e = 0; e < experts; ++e) if (!groups[e].empty()) {
@@ -142,52 +213,6 @@ struct Schedule {
     }
 };
 
-// Keep token order inside each expert, and rank order inside each token.
-// One job route stores [source token:16 | live slot:16]. The per-token
-// word stores [first slot:16 | original active rank mask:16].
-struct LiveTile {
-    std::vector<uint32_t> rows;
-    std::vector<Job> jobs;
-    int narrow = 0, hits = 0;
-    bool build(int k, const int* ids, const float* gains, const Schedule::Owners& owner,
-               int device, int active) {
-        static_assert(routes == 16 && device_rows*routes < 65536);
-        hits = 0;
-        if (k <= tile_rows || k > device_rows || active <= 0 || active > k*routes ||
-            3*active+k > 4*packed_routes) return false;
-        // One half input per token, a half mid and FP32 result per hit.
-        // The fallback uses two 256 x 16 FP32 arrays in the same arena.
-        rows.resize(k);
-        jobs.clear();
-        // A slot per live route, with one final partial job per expert.
-        jobs.reserve(std::min(active,active/max_batch+experts));
-        int last[experts]{};
-        for (int t = 0; t < k; ++t) {
-            unsigned word = unsigned(hits)<<16;
-            for (int rank = 0; rank < routes; ++rank) {
-                int r = t*routes+rank;
-                if (!gains[r]) continue;
-                int e = ids[r];
-                if (unsigned(e) >= experts) throw std::invalid_argument("live route ID");
-                if (owner[e] != device) continue;
-                word |= 1u<<rank;
-                if (!last[e] || jobs[last[e]-1].count == max_batch) {
-                    jobs.push_back(Job{e,0,{}});
-                    last[e] = int(jobs.size());
-                }
-                auto& job = jobs[last[e]-1];
-                job.route[job.count++] = (t<<16) | hits++;
-            }
-            rows[t] = word;
-        }
-        if (hits != active) throw std::logic_error("inconsistent live route count");
-        narrow = int(std::partition(jobs.begin(),jobs.end(),[](const Job& j) {
-            return j.count <= 4;
-        })-jobs.begin());
-        return true;
-    }
-};
-
 // Temporary projections only: a job remains on the CPU owner list and
 // retains its original route and mask. Use the actual multiplicity order.
 struct GatePlan {
@@ -201,24 +226,26 @@ struct GatePlan {
         return bytes ? int((panel*sizeof(Expert)-max_jobs*sizeof(Job))/(2*bytes)) : 0;
     }
 
-    static GatePlan choose(const Schedule& plan, GQuant type, int live_jobs = 0) {
+    static GatePlan choose(const Schedule& plan, GQuant type) {
         if (plan.streamed || (type != GQuant::Q2_K && type != GQuant::Q3_K &&
                               type != GQuant::IQ4_XS)) return {};
         // Calibrated microsecond estimates on the 3900X + VII. Charge
         // transfer and GPU work AND the CPU work saved against slack.
-        int slack = 82*plan.cold+15*plan.cpu.hits-22*int(plan.peer.jobs.size())-1550;
+        const int jobs = int(plan.peer.jobs.size());
+        const bool live = plan.peer.packed();
+        const int separate = live ? plan.peer.separate : jobs;
+        int slack = 82*plan.cold+15*plan.cpu.hits-22*separate-1550;
         // Only spend time saved on a successfully packed VII packet.
-        const int saved = live_jobs ? std::max(0,int(plan.peer.jobs.size())-live_jobs) : 0;
-        slack += 15*saved;
+        slack += 15*(separate-jobs);
         const int fixed = gq_tensor_bytes(type)/5500+48;
         GatePlan pick;
-        const int slots = live_jobs ? slot_capacity(type) : per_slot;
+        const int slots = live ? slot_capacity(type) : per_slot;
         const int limit = std::min(2*slots,int(plan.offsets.size())-1);
         for (int i = 0; i < limit; ++i) {
             int first = plan.offsets[i], end = plan.offsets[i+1];
             if (first >= end || end > max_jobs) break;
             int n = (end-first-1)*max_batch+plan.cpu.jobs[end-1].count;
-            if (n < (live_jobs ? 16 : 24)) break; // never send plain-layout singletons or pairs
+            if (n < (live ? 16 : 24)) break; // never send plain-layout singletons or pairs
             slack -= fixed+(type == GQuant::IQ4_XS ? 20 : 16)*n;
             if (slack < 0) break;
             pick = {i+1,end,pick.hits+n};
