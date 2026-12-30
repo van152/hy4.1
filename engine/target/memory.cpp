@@ -313,11 +313,13 @@ size_t Memory::prepare(const Run& r, int layer, const vector<int>& history) {
     return unique;
 }
 
-void Memory::apply(const Run& r, int layer, float* streams, bool release) {
-    if (r.k < 1 || r.k > capacity || !sites.count(layer) || (r.trace && delta.device < 0))
+void Memory::apply(const Run& r, int layer, float* streams, bool release, int row) {
+    if (r.k < 1 || r.k > capacity || row < 0 || row > capacity-r.k ||
+        (row && (capacity == max_batch || release || r.trace)) ||
+        !sites.count(layer) || (r.trace && delta.device < 0))
         throw std::invalid_argument("Engram site");
     auto z = staging(capacity == max_batch && pipeline(r),layer);
-    r.copy(features.p,z,r.k*dim*sizeof(float),hipMemcpyHostToDevice,r.s);
+    r.copy(features.p,z+row*dim,r.k*dim*sizeof(float),hipMemcpyHostToDevice,r.s);
     if (release) r.wait(r.s); // Let the next chunk producer reuse stage.
     r.timed(Profile::engram_compute,[&] {
         auto p = "model.layers."+to_string(layer)+".engram_layer.";

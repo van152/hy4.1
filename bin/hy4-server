@@ -28,6 +28,7 @@ into matrix attention and a faster routed expert policy. Per-width graphs also
 apply to short fast-path text turns; HY4_GRAPH=0 disables graph capture.
 Native GGUF: --text-only --max-ctx 204800 --profile code with HY4_AGENT=1
 uses a calibrated Agent order and incremental KV continuation by default.
+HY4_AGENT_PIPE=0 disables native long-tile gate assistance and Engram lookahead.
 HY4_AGENT_VII_PACE=0 disables bounded VII idle-gap markers during Agent verification.
 HY4_AGENT_OPT=0 restores the previous native path; HY4_AGENT_CONTINUE=0
 keeps canonical bulk-tile history. --model overrides HY4_MODEL, then MODEL.

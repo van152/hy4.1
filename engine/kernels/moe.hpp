@@ -2,6 +2,7 @@
 #include "../geometry.hpp"
 #include "gguf_q.hpp"
 #include <algorithm>
+#include <functional>
 #include <array>
 #include <cstdint>
 #include <stdexcept>
@@ -156,5 +157,8 @@ void cpu_grouped(MoE, const std::vector<int>& offsets, const uint16_t* mask, int
 void cpu_moe_q(const Plan&, MoE);
 // mid and part are scratch: for >2 routes grouped mid stores four contiguous
 // 8-lane K stripes. The per-route down results and merged output are row-major.
-void cpu_grouped_q(MoE, const std::vector<int>& offsets, const uint16_t* mask, int batch);
+// Optional prefix of high-reuse groups: fetch returns raw FP32 gate and up
+// as [job, max_batch, 2, dim]. Activation and down stay on the CPU.
+void cpu_grouped_q(MoE, const std::vector<int>& offsets, const uint16_t* mask, int batch,
+                   int prefix = 0, const std::function<const float*()>& fetch = {});
 } // namespace hy4

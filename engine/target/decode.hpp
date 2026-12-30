@@ -2,6 +2,9 @@
 
 #include "state.hpp"
 #include "peer_gap.hpp"
+#include "../prefill/history.hpp"
+#include <cstdlib>
+#include <cstring>
 #include "../kernels/moe.hpp"
 #include "../runtime/hybrid.hpp"
 #include <algorithm>
@@ -95,6 +98,7 @@ struct DecodeScope {
     DecodePolicy policy;
     PhraseScore* scoring = nullptr;
     std::unique_ptr<PeerGap> peer_gap;
+    prefill::PromptTile tile;
     double router_us = 0, peer_us = 0;
     explicit DecodeScope(DecodePolicy p) : policy(p) { current = this; }
     ~DecodeScope() { current = previous; }
@@ -354,6 +358,12 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
     // One producer for every physical row. A full bulk tip includes its own
     // post-norm capture and recall; never rewind a ring to replay that row.
     const int chunk = target.chunk_size();
+    if (chunk && opt.policy.agent_heat) {
+        const char* flag = std::getenv("HY4_AGENT_PIPE");
+        if (flag && std::strcmp(flag,"0") && std::strcmp(flag,"1"))
+            throw std::invalid_argument("HY4_AGENT_PIPE: 0 | 1");
+        if (!flag || *flag == '1') scope.tile.prompt = &prompt;
+    }
     while (chunk && size_t(target.length()) < prompt.size()) {
         auto i = prompt.begin()+target.length();
         int n = std::min(chunk,int(prompt.end()-i));
@@ -367,6 +377,7 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         if (final) output.push_back(best(logits.data()));
         if (!publish(final ? 1 : 0)) return result;
     }
+    scope.tile = {};
     for (size_t i = target.length(); i < prompt.size(); i += max_batch) {
         auto end = std::min(prompt.size(),i+max_batch);
         StepStats stats;

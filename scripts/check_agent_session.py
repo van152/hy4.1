@@ -64,6 +64,17 @@ async def check(target, model):
         last, _ = await turn("after-cancel", prompt, cancel="prefill")
         assert before > 0 and after == last == 0
         assert restored == cut, "lost initial prompt anchor"
+
+        # Interrupt after the first 2048 rows of a turn with an eligible
+        # next tile. A changed second tile must not inherit the ticket.
+        missed, _ = await turn("cancel-lookahead", longer, cancel="prefill")
+        changed = list(longer)
+        changed[2100] = 802 if changed[2100] != 802 else 299
+        cold, response = await turn("changed-lookahead", changed)
+        assert missed == cold == 0
+        keep, _ = await turn("cancel-warm", changed, cancel="prefill")
+        fresh, replay = await turn("changed-replay", changed)
+        assert keep > 0 and fresh == 0 and replay == response
     finally:
         await worker.close()
 

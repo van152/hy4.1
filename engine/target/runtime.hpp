@@ -88,6 +88,7 @@ struct Run {
     StepStats* stats = nullptr;
     bool overlap = false;
     int image_start = 0, image_end = 0;
+    bool agent_pair = false; // full, equal halves in native Agent bulk only
 
     template<class F> void timed(Profile::Stage stage, F work, bool on_device = true) const {
         if (!profile) return work();
@@ -208,7 +209,7 @@ public:
     // One outstanding producer per reader. apply() releases host staging
     // after H2D; subsequent projections only reference device features.
     size_t prepare(const Run&, int layer, const vector<int>& history);
-    void apply(const Run&, int layer, float* streams, bool release = true);
+    void apply(const Run&, int layer, float* streams, bool release = true, int row = 0);
     void add(const Run&, int layer, const vector<int>& history, float* streams);
 };
 } // namespace hy4::target

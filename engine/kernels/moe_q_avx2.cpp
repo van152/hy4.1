@@ -568,10 +568,10 @@ void grouped_panel(MoE p, int first, int end, int row0, int row1) {
 }
 
 template<bool Down>
-void grouped_pass(MoE p, const std::vector<int>& offsets) {
+void grouped_pass(MoE p, const std::vector<int>& offsets, int prefix = 0) {
     constexpr int block = 64, per_expert = dim/block;
     static_assert(block%4 == 0 && dim%block == 0);
-    const int tasks = (int(offsets.size())-1)*per_expert;
+    const int tasks = (int(offsets.size())-1-prefix)*per_expert;
     #pragma omp for schedule(dynamic,2)
     for (int i = 0; i < tasks; ++i) {
         // Spread the first wave across independent inputs, not twelve
@@ -580,9 +580,9 @@ void grouped_pass(MoE p, const std::vector<int>& offsets) {
         // priority between small groups of experts.
         constexpr int group = 6;
         static_assert(per_expert%2 == 0);
-        const int base = i/(group*per_expert)*group;
+        const int base = prefix+i/(group*per_expert)*group;
         const int count = std::min(group,int(offsets.size())-1-base);
-        const int pair = (i-base*per_expert)/2;
+        const int pair = (i%(group*per_expert))/2;
         const int e = base+pair%count;
         const int row = (pair/count*2+i%2)*block;
         const int first = offsets[e], end = offsets[e+1];
@@ -655,9 +655,16 @@ void cpu_moe_q(const Plan& plan, MoE p) {
     }
 }
 
-void cpu_grouped_q(MoE p, const std::vector<int>& offsets, const uint16_t* mask, int batch) {
-    #pragma omp parallel
-    {
+void cpu_grouped_q(MoE p, const std::vector<int>& offsets, const uint16_t* mask, int batch,
+                   int prefix, const std::function<const float*()>& fetch) {
+    if (prefix < 0 || prefix >= int(offsets.size()) || (prefix && !fetch))
+        throw std::invalid_argument("invalid gate prefix");
+    for (int i = 0; i < prefix; ++i) {
+        int begin = offsets[i], end = offsets[i+1];
+        if (begin >= end || (begin+1 == end && p.jobs[begin].count <= 2))
+            throw std::invalid_argument("unstriped gate prefix");
+    }
+    auto up = [&] {
         // p.part is unused until the down pass. One striped input per
         // active token suffices, regardless of how many experts use it.
         // Both omp-for barriers are required before reusing this scratch.
@@ -667,7 +674,9 @@ void cpu_grouped_q(MoE p, const std::vector<int>& offsets, const uint16_t* mask,
             for (int j = 0; j < dim; j += 8)
                 _mm256_storeu_ps(p.part+i*dim+stripe<true>(j),_mm256_loadu_ps(p.x+i*dim+j));
         }
-        grouped_pass<false>(p,offsets);
+        grouped_pass<false>(p,offsets,prefix);
+    };
+    auto down = [&] {
         grouped_pass<true>(p,offsets);
         #pragma omp for nowait
         for (int t = 0; t < batch; ++t) {
@@ -678,6 +687,33 @@ void cpu_grouped_q(MoE p, const std::vector<int>& offsets, const uint16_t* mask,
                 for (int d = 0; d < dim; ++d) y[d] += p.gains[r]*p.part[r*dim+d];
             }
         }
+    };
+    if (!prefix) {
+        #pragma omp parallel
+        { up(); down(); }
+        return;
+    }
+    // Wait outside OpenMP: errors must propagate on the submitting thread.
+    #pragma omp parallel
+    { up(); }
+    const float* gu = fetch();
+    if (!gu) throw std::invalid_argument("missing gate results");
+    const int count = offsets[prefix]*max_batch;
+    #pragma omp parallel
+    {
+        #pragma omp for schedule(static)
+        for (int i = 0; i < count; ++i) {
+            const auto& job = p.jobs[i/max_batch];
+            int b = i%max_batch;
+            if (b >= job.count) continue;
+            auto gate = gu+2*i*dim;
+            auto dst = p.mid+job.route[b]*dim;
+            for (int d = 0; d < dim; ++d) {
+                float v = std::min(10.f,gate[d]);
+                dst[stripe<true>(d)] = v/(1.f+std::exp(-v))*std::clamp(gate[dim+d],-10.f,10.f);
+            }
+        }
+        down();
     }
 }
 } // namespace hy4

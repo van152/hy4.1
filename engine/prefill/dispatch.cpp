@@ -94,16 +94,19 @@ struct Gpu {
     }
 
     MoE begin(int l, int k, const Schedule::Station& station, const float* input,
-              const float* scale, float* result, const uint8_t* qt = nullptr) {
+              const float* scale, float* result, const uint8_t* qt = nullptr,
+              const std::byte* mapped_jobs = nullptr, const float* mapped_gains = nullptr) {
         HY4_HIP(hipSetDevice(queue.device));
         auto s = queue.s;
         mark(0);
         if (!station.jobs.empty()) {
             size_t bytes = station.jobs.size()*sizeof(Job);
             std::memcpy(packed.data(),station.jobs.data(),bytes);
-            HY4_HIP(hipMemcpyAsync(jobs.p,packed.data(),bytes,hipMemcpyHostToDevice,s));
+            if (mapped_jobs) pull_packet(jobs.p,mapped_jobs,bytes,s);
+            else HY4_HIP(hipMemcpyAsync(jobs.p,packed.data(),bytes,hipMemcpyHostToDevice,s));
         }
-        HY4_HIP(hipMemcpyAsync(gains.p,scale,k*routes*sizeof(float),hipMemcpyHostToDevice,s));
+        if (mapped_gains) pull_packet(gains.p,mapped_gains,k*routes*sizeof(float),s);
+        else HY4_HIP(hipMemcpyAsync(gains.p,scale,k*routes*sizeof(float),hipMemcpyHostToDevice,s));
         auto part = scratch.p+std::min(k,tile)*routes*dim;
         HY4_HIP(hipMemsetAsync(part,0,std::min(k,tile)*routes*dim*sizeof(float),s));
         MoE m{nullptr,jobs.p,input,gains.p,scratch.p,part,result,nullptr,
@@ -325,16 +328,96 @@ struct Dispatch::Impl {
             (void)hipEventSynchronize(merged_ready.event);
         }
         (void)hipSetDevice(1);
+        // An exception can bypass the normal event waits. Do not release
+        // any mapped staging slot while the peer may still be using it.
+        if (input_map) (void)hipStreamSynchronize(vii.queue.s);
     }
 
-    void stream(const Schedule& a, int l, int k, const float* inputs, bool async = false) {
+    Event gate_ready;
+    std::byte* gate_map[2]{};
+    const std::byte *input_map = nullptr, *job_map = nullptr;
+
+    void map_peer() {
+        if (input_map) return;
+        auto alias = [](const Pinned& storage) {
+            void* mapped;
+            HY4_HIP(hipHostGetDevicePointer(&mapped,storage.data(),0));
+            return static_cast<std::byte*>(mapped);
+        };
+        for (int i : {0,1}) gate_map[i] = alias(slots[i].stage);
+        job_map = alias(vii.packed);
+        input_map = alias(host_data);
+    }
+
+    void submit_gate(const Schedule& a, int l, GatePlan pick, Stream s) {
+        // Borrow both idle W4 staging slots, never their packed format.
+        // Slot 0: up to five gate/up byte pairs followed by Job metadata.
+        // Slot 1: any remaining pairs. The return reuses slot 0 in order.
+        constexpr int split = GatePlan::per_slot;
+        const GQuant type = GQuant(qtypes[l][0]);
+        const int width = gq_tensor_bytes(type);
+        const int left = std::min(split,pick.groups);
+        const size_t bytes = pick.groups*2*width, first = left*2*width;
+        const size_t meta = pick.jobs*sizeof(Job);
+        const size_t result = size_t(pick.jobs)*max_batch*2*dim*sizeof(float);
+        if (first+meta > slots[0].stage.size() || bytes-first > slots[1].stage.size() ||
+            result > slots[0].stage.size() ||
+            bytes+meta+result > size_t(2*tile_rows*routes*dim)*sizeof(float))
+            throw std::logic_error("insufficient host gate staging");
+        auto table = qtable.data()+l*experts;
+        auto header = slots[0].stage.data()+first;
+        for (int i = 0; i < pick.groups; ++i) {
+            for (int j = a.offsets[i]; j < a.offsets[i+1]; ++j) {
+                Job job = a.cpu.jobs[j];
+                job.expert = i; // local to this submission; do not mutate a
+                std::memcpy(header+j*sizeof(Job),&job,sizeof(Job));
+            }
+        }
+        // Independent fixed-size ranges provide enough parallel copies even
+        // when there are just a few large CPU panels.
+        constexpr int ranges = 16;
+        #pragma omp parallel for schedule(static)
+        for (int b = 0; b < pick.groups*2*ranges; ++b) {
+            int e = b/(2*ranges), part = b/ranges%2, off = b%ranges*(width/ranges);
+            auto v = table[a.cpu.jobs[a.offsets[e]].expert];
+            auto dst = slots[e/split].stage.data()+(e%split*2+part)*width;
+            std::memcpy(dst+off,(part ? v.up : v.gate)+off,width/ranges);
+        }
+        // Keep all transfers on the compute queue. Interleaved SDMA copies
+        // caused periodic stalls on this peer. The normal resident pass
+        // reclaims scratch only after this stream has returned the results.
+        auto raw = reinterpret_cast<std::byte*>(vii.scratch.p);
+        pull_packet(raw,gate_map[0],first,s);
+        if (bytes > first) pull_packet(raw+first,gate_map[1],bytes-first,s);
+        pull_packet(raw+bytes,gate_map[0]+first,meta,s);
+        auto out = reinterpret_cast<float*>(raw+bytes+meta);
+        host_gate(type,reinterpret_cast<uint8_t*>(raw),reinterpret_cast<Job*>(raw+bytes),
+                  vii.x.p,out,pick.jobs,s);
+        pull_packet(gate_map[0],out,result,s);
+        gate_ready.record(s);
+        stats.gate_groups += pick.groups;
+        stats.gate_hits += pick.hits;
+        stats.gate_bytes += bytes+meta+result;
+    }
+
+    void stream(const Schedule& a, int l, int k, const float* inputs, bool async = false,
+                const GatePlan* gate = nullptr) {
         // Only resident turbo batches can bypass the host readback. The
         // streamed and crossover paths still need the original host result.
         bool direct = async && mapped_cpu;
-        auto m = vii.begin(l,k,a.peer,vii.x.p,gains,direct ? local.x.p : vii.x.p,qtypes[l].data());
         auto s = vii.queue.s;
         size_t bytes = k*dim*sizeof(float);
-        HY4_HIP(hipMemcpyAsync(vii.x.p,inputs,bytes,hipMemcpyHostToDevice,s));
+        if (gate) {
+            HY4_HIP(hipSetDevice(1));
+            map_peer();
+            auto host = reinterpret_cast<const float*>(input_map);
+            pull_packet(vii.x.p,host+(inputs-router),bytes,s);
+            if (gate->groups) submit_gate(a,l,*gate,s);
+        }
+        auto m = vii.begin(l,k,a.peer,vii.x.p,gains,direct ? local.x.p : vii.x.p,qtypes[l].data(),
+                           gate ? job_map : nullptr,
+                           gate ? reinterpret_cast<const float*>(input_map)+(gains-router) : nullptr);
+        if (!gate) HY4_HIP(hipMemcpyAsync(vii.x.p,inputs,bytes,hipMemcpyHostToDevice,s));
 #ifdef HY4_TURBO_HIP
         if (async) {
             vii.resident(m,k,a.peer);
@@ -363,7 +446,7 @@ struct Dispatch::Impl {
     }
 
     void residual(const Schedule& a, int l, int k, const float* inputs, float* result,
-                  cold::GatePolicy gate = {}, int offset = 0) {
+                  cold::GatePolicy gate = {}, int offset = 0, int submitted = 0) {
         // The grouped gate pass consumes FP32 mid into Q8 before Down writes
         // any part. The reference path needs both arrays simultaneously.
         bool grouped = gate.up_rows != 0 && placement.cold_format == ColdFormat::w4;
@@ -386,7 +469,12 @@ struct Dispatch::Impl {
             m.qviews = qtable.data()+l*experts;
             m.qtype[0] = qtypes[l][0]; m.qtype[1] = qtypes[l][1]; m.qtype[2] = qtypes[l][2];
         }
-        if (grouped)
+        if (submitted) {
+            cpu_grouped_q(m,a.offsets,a.mask.data(),k,submitted,[&] {
+                gate_ready.finish();
+                return reinterpret_cast<const float*>(slots[0].stage.data());
+            });
+        } else if (grouped)
             cold::gate_grouped(m,a.offsets,a.mask.data(),k,gate);
         else cold[l].grouped(a.cpu.jobs,k,m,a.offsets,a.mask.data());
     }
@@ -524,8 +612,13 @@ struct Dispatch::Impl {
         // With no panel DMA to feed, queue the entire VII pass including
         // readback before entering OpenMP. No extra thread on core zero.
         std::future<void> feeder;
-        if (turbo && !a.streamed) stream(a,l,k,inputs,true);
-        else feeder = std::async(std::launch::async,[&] {
+        GatePlan pick;
+        if (turbo && !a.streamed) {
+            bool assist = r.agent_pair && local.compact && mapped_cpu && k == device_rows &&
+                          vii.tile == tile_rows && qtypes[l][0] == qtypes[l][1];
+            if (assist) pick = GatePlan::choose(a,GQuant(qtypes[l][0]));
+            stream(a,l,k,inputs,true,assist ? &pick : nullptr);
+        } else feeder = std::async(std::launch::async,[&] {
             bind_feeder();
             stream(a,l,k,inputs);
         });
@@ -542,7 +635,8 @@ struct Dispatch::Impl {
         // The unused pinned readback is now the CPU partial. Both buffers
         // remain live through the merge on r.s, including recursive tiles.
         bool direct = turbo && !a.streamed && mapped_cpu;
-        residual(a,l,k,inputs,direct ? peer : out.data(),turbo ? limits.gate : cold::GatePolicy{});
+        residual(a,l,k,inputs,direct ? peer : out.data(),turbo ? limits.gate : cold::GatePolicy{},
+                 0,pick.groups);
         auto cold_us = elapsed(begin);
         if (feeder.valid()) feeder.get();
         else {

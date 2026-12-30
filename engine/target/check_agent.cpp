@@ -151,7 +151,56 @@ static void check_plans() {
     try { Plan bad(1,ids); assert(false); } catch (const std::invalid_argument&) {}
 }
 
+static void check_agent_tiles() {
+    using namespace hy4;
+    using namespace hy4::prefill;
+    std::vector<int> prompt(20);
+    std::iota(prompt.begin(),prompt.end(),9);
+    auto seen = prompt;
+    PromptTile t;
+    assert(!t.matches(seen,8));
+    t.prompt = &prompt;
+    assert(t.matches(seen,8));
+    for (int i : {6,7,8,19}) {
+        ++seen[i];
+        assert(!t.matches(seen,8));
+        --seen[i];
+    }
+    t.owner = &seen; t.start = 8;
+    assert(!t.take(&prompt,8) && !t.take(&seen,8));
+    t.owner = &seen; t.start = 8;
+    assert(!t.take(&seen,9));
+    t.owner = &seen; t.start = 8;
+    assert(t.take(&seen,8) && !t.take(&seen,8));
+    seen.push_back(13);
+    assert(!t.matches(seen,8));
+
+    // Deliberately hot host input, with no resident traffic. Do not allow
+    // the staged copy to change the job list or borrow any singleton mid.
+    auto plan = [](int k, int active) {
+        std::vector<int> ids(k*routes);
+        std::vector<float> gains(k*routes);
+        for (int i = 0; i < k*routes; ++i) {
+            ids[i] = i%routes;
+            gains[i] = i%routes < active ? 1.f : 0.f;
+        }
+        return Schedule(k,ids.data(),Schedule::prefix(0,0),Policy::cpu,false,gains.data(),true,true);
+    };
+    auto a = plan(48,16);
+    auto p = GatePlan::choose(a,GQuant::Q3_K);
+    assert(p.groups == 10 && p.jobs == 60 && p.hits == 480);
+    assert(a.cpu.jobs.size() == 96 && a.cpu.jobs[60].expert == 10);
+    assert(!GatePlan::choose(a,GQuant::Q4_K).groups);
+    auto huge = plan(96,16);
+    auto full = GatePlan::choose(huge,GQuant::Q2_K);
+    assert(full.jobs == GatePlan::max_jobs && full.groups == 8 && full.hits == 768);
+    assert(!GatePlan::choose(plan(23,16),GQuant::Q2_K).groups);
+    a.peer.jobs.resize(1024);
+    assert(!GatePlan::choose(a,GQuant::Q2_K).groups);
+}
+
 int main() {
+    check_agent_tiles();
     check_plans();
     check_resident_tiles();
     check_peer_deadline();

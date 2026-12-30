@@ -1,5 +1,6 @@
 // Device-side regression for the fixed native Agent decoder. No model load.
 #include "runtime.hpp"
+#include "../prefill/dispatch.hpp"
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -53,7 +54,93 @@ static void check_fp6(Queue& q, std::mt19937& rng) {
     }
 }
 
-int main() try {
+// Exercise the actual mapped peer return. The prefill CPU reference owns
+// every route including the long groups, so all live buffers must match.
+static void check_peer(GQuant gt, GQuant dt, std::mt19937& rng) {
+    DeviceGuard restore;
+    Queue q(1);
+    constexpr int k = 113, counts[] = {113,97,49,39,32,25,17,8,3,2,1};
+    constexpr int count = sizeof(counts)/sizeof(counts[0]), prefix = 6;
+    auto fill = [&](GQuant t, int copies) {
+        int stride = gq_block_bytes(t);
+        std::vector<uint8_t> bytes(copies*gq_tensor_bytes(t));
+        for (auto& v : bytes) v = uint8_t(rng());
+        for (size_t off = 0; off < bytes.size(); off += stride) {
+            auto scale = [&](int i) {
+                uint16_t h = 1+rng()%0x1800;
+                std::memcpy(bytes.data()+off+i,&h,2);
+            };
+            if (t == GQuant::Q2_K) { scale(80); scale(82); }
+            if (t == GQuant::Q3_K) scale(108);
+            if (t == GQuant::IQ4_XS || t == GQuant::Q4_K) scale(0);
+            if (t == GQuant::Q4_K) scale(2);
+        }
+        return bytes;
+    };
+    auto weights = fill(gt,count*2), down = fill(dt,count);
+    std::vector<QuantExpertView> views(count);
+    std::vector<float> x(k*dim), gain(k*routes), mid(k*routes*dim), part(mid.size()), out(k*dim);
+    for (auto& f : x) f = (int(rng()%2049)-1024)/1024.f;
+    std::vector<Job> jobs;
+    std::vector<int> offsets{0};
+    uint16_t mask[k]{};
+    for (int e = 0; e < count; ++e) {
+        int id = count-1-e;
+        auto gate = weights.data()+2*e*gq_tensor_bytes(gt);
+        views[id] = {gate,gate+gq_tensor_bytes(gt),down.data()+id*gq_tensor_bytes(dt)};
+        for (int t = 0; t < counts[e]; ++t) {
+            int rank = (e+3*t)%routes, r = t*routes+rank;
+            mask[t] |= uint16_t(1u<<rank);
+            gain[r] = float(1+rng()%128)/512.f;
+            if (t%max_batch == 0) jobs.push_back({id,0,{}});
+            auto& job = jobs.back();
+            job.route[job.count++] = r;
+        }
+        offsets.push_back(int(jobs.size()));
+    }
+    MoE p{nullptr,jobs.data(),x.data(),gain.data(),mid.data(),part.data(),out.data()};
+    p.qviews = views.data();
+    p.qtype[0] = p.qtype[1] = uint8_t(gt); p.qtype[2] = uint8_t(dt);
+    cpu_grouped_q(p,offsets,mask,k);
+    auto ref_mid = mid, ref_part = part, ref_out = out;
+    std::fill(mid.begin(),mid.end(),-17.f);
+    std::fill(part.begin(),part.end(),-17.f);
+    std::fill(out.begin(),out.end(),-17.f);
+    const int n = offsets[prefix];
+    size_t bytes = prefix*2*gq_tensor_bytes(gt), result = n*max_batch*2*dim*sizeof(float);
+    Pinned stage(std::max(bytes,result));
+    void* mapped;
+    HY4_HIP(hipHostGetDevicePointer(&mapped,stage.data(),0));
+    std::copy_n(reinterpret_cast<const std::byte*>(weights.data()),bytes,stage.data());
+    Buffer<uint8_t> raw(bytes);
+    Buffer<Job> list(n);
+    std::vector<Job> h(jobs.begin(),jobs.begin()+n);
+    for (auto& j : h) j.expert = count-1-j.expert;
+    Floats input(x.size()), gu(result/sizeof(float));
+    upload(input.p,x.data(),x.size()*sizeof(float));
+    upload(list.p,h.data(),n*sizeof(Job));
+    pull_packet(raw.p,mapped,bytes,q.s);
+    prefill::host_gate(gt,raw.p,list.p,input.p,gu.p,n,q.s);
+    pull_packet(mapped,gu.p,result,q.s);
+    Fence done;
+    done.record(q.s);
+    cpu_grouped_q(p,offsets,mask,k,prefix,[&] {
+        HY4_HIP(hipEventSynchronize(done.event));
+        return reinterpret_cast<const float*>(stage.data());
+    });
+    for (auto& j : jobs) for (int b = 0; b < j.count; ++b) {
+        int off = j.route[b]*dim;
+        if (std::memcmp(mid.data()+off,ref_mid.data()+off,dim*sizeof(float)) ||
+            std::memcmp(part.data()+off,ref_part.data()+off,dim*sizeof(float)))
+            throw std::runtime_error("peer gate intermediate mismatch");
+    }
+    if (std::memcmp(out.data(),ref_out.data(),out.size()*sizeof(float)))
+        throw std::runtime_error("peer gate merge mismatch");
+}
+
+int main(int argc, char** argv) try {
+    const bool peer = argc == 2 && !std::strcmp(argv[1],"--peer");
+    if (argc > 1 && !peer) return 2;
     HY4_HIP(hipSetDevice(0));
     hipDeviceProp_t prop{};
     HY4_HIP(hipGetDeviceProperties(&prop,0));
@@ -110,5 +197,11 @@ int main() try {
         compare(k*wide);
     }
     check_fp6(q,rng);
+    if (peer) {
+        check_peer(GQuant::Q2_K,GQuant::Q3_K,rng);
+        check_peer(GQuant::Q3_K,GQuant::Q4_K,rng);
+        check_peer(GQuant::IQ4_XS,GQuant::IQ4_XS,rng);
+        std::puts("Agent: 3 bitwise VII/AVX2 gate, down and reduction checks passed");
+    }
     std::puts("Agent: 24 paired BF16, 8 direct FP8 and 8 FP6 stripe comparisons passed");
 } catch (const std::exception& e) { std::fprintf(stderr,"%s\n",e.what()); return 1; }

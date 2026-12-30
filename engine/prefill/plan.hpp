@@ -141,4 +141,32 @@ struct Schedule {
             throw std::logic_error("lost routes");
     }
 };
+
+// Temporary projections only: a job remains on the CPU owner list and
+// retains its original route and mask. Use the actual multiplicity order.
+struct GatePlan {
+    static constexpr int per_slot = 5, max_jobs = 96;
+    int groups = 0, jobs = 0, hits = 0;
+
+    static GatePlan choose(const Schedule& plan, GQuant type) {
+        if (plan.streamed || (type != GQuant::Q2_K && type != GQuant::Q3_K &&
+                              type != GQuant::IQ4_XS)) return {};
+        // Calibrated microsecond estimates on the 3900X + VII. Charge
+        // transfer and GPU work AND the CPU work saved against slack.
+        int slack = 82*plan.cold+15*plan.cpu.hits-22*int(plan.peer.jobs.size())-1550;
+        const int fixed = gq_tensor_bytes(type)/5500+48;
+        GatePlan pick;
+        const int limit = std::min(2*per_slot,int(plan.offsets.size())-1);
+        for (int i = 0; i < limit; ++i) {
+            int first = plan.offsets[i], end = plan.offsets[i+1];
+            if (first >= end || end > max_jobs) break;
+            int n = (end-first-1)*max_batch+plan.cpu.jobs[end-1].count;
+            if (n < 24) break; // never send plain-layout singletons or pairs
+            slack -= fixed+(type == GQuant::IQ4_XS ? 20 : 16)*n;
+            if (slack < 0) break;
+            pick = {i+1,end,pick.hits+n};
+        }
+        return pick.hits >= 88 ? pick : GatePlan{};
+    }
+};
 } // namespace hy4::prefill

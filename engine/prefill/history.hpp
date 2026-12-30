@@ -1,8 +1,34 @@
 #pragma once
 #include <algorithm>
+#include <cstddef>
+#include <vector>
 
 namespace hy4::prefill {
 constexpr int window = 512;
+
+// A single-use ticket for an already gathered first Engram site. The
+// caller owns prompt for one synchronous generation only. Never carry this
+// ticket across a worker command, cancellation, or profile change.
+struct PromptTile {
+    const std::vector<int>* prompt = nullptr;
+    const void* owner = nullptr;
+    int start = -1;
+    std::size_t unique = 0;
+
+    // A site hashes at most two predecessor tokens and the current tile.
+    bool matches(const std::vector<int>& history, int pos) const {
+        if (!prompt || pos < 0 || std::size_t(pos) > history.size() || history.size() > prompt->size())
+            return false;
+        int from = std::max(0,pos-2);
+        return std::equal(history.begin()+from,history.end(),prompt->begin()+from);
+    }
+    bool take(const void* consumer, int pos) {
+        bool ready = owner == consumer && start == pos;
+        owner = nullptr;
+        start = -1;
+        return ready;
+    }
+};
 
 // A chronological suffix of the sequence ending at 'end', possibly wrapped.
 // Offsets are rows, not bytes. During commit only write surviving new keys.

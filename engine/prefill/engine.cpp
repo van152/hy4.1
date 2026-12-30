@@ -3,6 +3,7 @@
 #include "turbo.hpp"
 #endif
 #include "../target/context.hpp"
+#include "../target/decode.hpp"
 #include "../target/lora.hpp"
 #include <future>
 #include <iostream>
@@ -424,14 +425,45 @@ struct Engine::Impl {
         cache.bind(r);
         history.insert(history.end(),ids.begin(),ids.end());
         auto site = w.c.tables().lower_bound(first);
+        auto scope = DecodeScope::current;
+        auto ticket = scope ? &scope->tile : nullptr;
+        const bool full = ticket && ticket->prompt && turbo && !profile && !audit && !sweep &&
+                          !input && !output && !last && !rows && !first && end == layers &&
+                          k == 2*device_rows && w.c.compact_experts() && !cache.image.height &&
+                          site != w.c.tables().end() && site->first == 1 &&
+                          ticket->prompt->size() <= size_t(capacity) && ticket->matches(history,r.pos);
+        bool prepared = ticket && ticket->take(this,r.pos) && full;
+        // Only a known, non-final complete tile from this very prompt. A
+        // terminal tile can be subdivided or handed to the verifier.
+        const auto* prompt = full ? ticket->prompt : nullptr;
+        const bool advance = prompt && history.size()+k < prompt->size() &&
+            std::all_of(prompt->begin()+history.size(),prompt->begin()+history.size()+k,
+                [](int id) { return id >= 0 && id < vocab && id != runtime::pad &&
+                                    id != 120124 && id != Image::pad; });
         std::future<size_t> pending;
         auto ahead = [&] {
             if (site != w.c.tables().end() && site->first < end)
                 pending = std::async(std::launch::async,[&,i=site->first] {
                     return memory.prepare(r,i,history);
                 });
+            else if (advance) {
+                // The last real site has released its host staging. Launch
+                // the next first-site read, but never publish any KV here.
+                Run next = r;
+                next.pos += k;
+                pending = std::async(std::launch::async,[this,next,prompt] {
+                    return memory.prepare(next,1,*prompt);
+                });
+            }
         };
-        ahead();
+        auto acquire = [&] {
+            auto start = Clock::now();
+            stats.unique_rows += prepared ? ticket->unique : pending.get();
+            prepared = false;
+            stats.wait_io_us += elapsed(start);
+        };
+        if (prepared) ++stats.prepared_sites;
+        else ahead();
         size_t bytes = k*4*width*sizeof(float);
         if (input) r.copy(streams.p,input,bytes,hipMemcpyHostToDevice,r.s);
         else {
@@ -458,8 +490,17 @@ struct Engine::Impl {
         // dead on GPU0. Keep shared and merged intact until its FFN ends.
         // Host copies alternate between disjoint halves of the pinned arena.
         const bool gate_ahead = overlap && k == 2*device_rows && w.c.compact_experts();
+        a.agent_pair = b.agent_pair = full && gate_ahead;
+        const bool cross = a.agent_pair;
         HC staged_hc{};
         auto prepare_next = [&](const Run& tile, int i, int row) {
+            // partials_ready orders this shared scratch after local MoE.
+            // Only touch the half not used by the current FFN; the other
+            // half has not finished its preceding layer yet.
+            if (cross && site != w.c.tables().end() && i == site->first) {
+                if (!row) acquire();
+                memory.apply(tile,i,streams.p+row*4*width,false,row);
+            }
             attention(tile,i,row,true,nullptr);
             if (gate_ahead) {
                 float* router = shared_base(tile.k)+tile.k*width;
@@ -468,10 +509,10 @@ struct Engine::Impl {
             }
         };
         for (int i = first; i < end; ++i) {
-            if (site != w.c.tables().end() && i == site->first) {
-                auto start = Clock::now();
-                stats.unique_rows += pending.get();
-                stats.wait_io_us += elapsed(start);
+            const bool at_site = site != w.c.tables().end() && i == site->first;
+            const bool split_site = at_site && cross && primed;
+            if (at_site && !split_site) {
+                acquire();
                 memory.apply(r,i,streams.p);
                 ++site;
                 ahead();
@@ -482,10 +523,13 @@ struct Engine::Impl {
                 continue;
             }
             // A(i), B(i), A(i+1), ... in strictly causal order per layer.
-            // Engram needs both halves and reuses the arena, so drain there.
+            // Only the native equal-half path can issue Engram one half at a time.
             if (!primed) attention(a,i,0,true,nullptr);
             mlp(a,i,0,true,false,[&] { prepare_next(b,i,a.k); },false,primed ? staged_hc : HC{});
-            primed = i+1 < end && (site == w.c.tables().end() || site->first != i+1);
+            // dispatch.run() fenced the second H2D on the owner stream. It is now
+            // safe for the next host producer to reuse both halves.
+            if (split_site) { ++site; ahead(); }
+            primed = i+1 < end && (cross || site == w.c.tables().end() || site->first != i+1);
             if (primed) mlp(b,i,a.k,true,false,[&] { prepare_next(a,i+1,0); },false,staged_hc);
             else mlp(b,i,a.k,true,false,{},false,staged_hc);
         }
@@ -502,6 +546,12 @@ struct Engine::Impl {
             r.copy(result.data(),logits.p,result.size()*sizeof(float),hipMemcpyDeviceToHost,r.s);
         }
         sync(r.s);
+        if (advance) {
+            // Always join before the caller can cancel or release prompt.
+            ticket->unique = pending.get();
+            ticket->owner = this;
+            ticket->start = r.pos+k;
+        }
         cache.high_water = std::max(cache.high_water,int(history.size()));
         failed = false;
         if (profile) {
@@ -520,6 +570,10 @@ struct Engine::Impl {
                       << " moe=" << (stats.moe_us-before.moe_us)/k
                       << " total=" << elapsed(t0)/k << "us; panels="
                       << stats.cold-before.cold << " streamed=" << stats.streamed-before.streamed
+                      << " prepared=" << stats.prepared_sites-before.prepared_sites
+                      << " gate_groups=" << stats.gate_groups-before.gate_groups
+                      << " gate_hits=" << stats.gate_hits-before.gate_hits
+                      << " gate_bytes=" << stats.gate_bytes-before.gate_bytes
                       << " hits=" << stats.hits[0]-before.hits[0] << "," << stats.hits[1]-before.hits[1]
                       << "," << stats.hits[2]-before.hits[2] << "\n";
         }
