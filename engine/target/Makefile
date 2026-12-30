@@ -5,7 +5,7 @@ export CCACHE_DIR ?= /mnt/z/aiproject/hy4-infra/cache/ccache
 ARCH := --offload-arch=gfx1201 --offload-arch=gfx906:sramecc+:xnack-
 FLAGS := -O3 -std=c++17 -Wall -Wextra
 CPU := $(FLAGS) -mavx2 -mfma -fopenmp -D__HIP_PLATFORM_AMD__ -isystem $(ROCM)/include -MMD -MP
-kernels := $(addprefix ../kernels/build/,fp8.o ihc.o indexer.o mla.o moe.o moe_avx2.o cold_mixedbit.o)
+kernels := $(addprefix ../kernels/build/,fp8.o ihc.o indexer.o mla.o moe.o moe_avx2.o moe_q_avx2.o cold_mixedbit.o)
 objects := build/target.o build/spec.o build/routing.o build/memory.o build/ops.o build/prefill.o build/dispatch.o build/turbo.o
 
 .PHONY: all deps cpu-check
@@ -80,6 +80,14 @@ build/profiles.bin: ../../tracks/hotset/profiles.bin | build
 build/bench_packed: build/bench_packed.o build/ops.o deps
 	hipcc $(ARCH) build/bench_packed.o build/ops.o $(kernels) ../core/build/libhy4_tier.a \
 	    -lgomp -l:libjansson.so.4 -pthread -o $@
+
+# Optional native GGUF regression checks. The HIP test links the same ops
+# object as the target; no extra projection instantiations.
+build/check_compact: ../core/check_compact.cpp ../core/expert_plan.hpp ../core/tier_loader.hpp ../kernels/gguf_q.hpp | build
+	$(CXX) $(FLAGS) -I../core $< -o $@
+
+build/check_quant: build/check_quant.o build/ops.o deps
+	hipcc $(ARCH) build/check_quant.o build/ops.o $(kernels) ../runtime/build/libhy4_runtime.a ../core/build/libhy4_tier.a -lgomp -l:libjansson.so.4 -pthread -o $@
 
 build/target: build/main.o build/libtarget.a build/profiles.bin deps
 	hipcc $(ARCH) build/main.o build/libtarget.a $(kernels) ../runtime/build/libhy4_runtime.a ../core/build/libhy4_tier.a \

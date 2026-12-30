@@ -38,6 +38,7 @@ inline int best(const float* row) {
 // Non-intrusive counters. Wait time includes queued work, not just PCIe.
 struct StepStats {
     size_t cold_jobs = 0, bytes = 0, waits = 0, graph_launches = 0, head_bytes = 0;
+    size_t cold_bytes = 0; // sum of actual panel widths over distinct jobs per layer
     // Placement after routing/backfill and before pruning; active routes after pruning.
     std::array<size_t,3> selected{}, active{};
     // Wave 3 payload legs. Control-only packets and Engram/logits are separate.

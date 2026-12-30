@@ -120,6 +120,11 @@ int main(int argc, char** argv) try {
     Layout layout{n,k,kv_format(n)};
     layout.reserve(budget);
     expert_policy(budget);
+    if (catalog.compact_experts()) {
+        budget.cold_format = ColdFormat::gguf_q;
+        if (mode != "prefill" || policy != "cpu")
+            throw std::invalid_argument("compact GGUF experts require prefill mode and CPU cold");
+    }
     if (budget.cold_format == ColdFormat::mixedbit && (mode != "prefill" || policy != "cpu"))
         throw std::invalid_argument("mixedbit requires prefill mode and CPU cold");
     Model model(catalog,budget);

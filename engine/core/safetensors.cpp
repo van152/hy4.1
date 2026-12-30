@@ -6,6 +6,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <filesystem>
 #include <stdexcept>
 #include <system_error>
 #include <sys/stat.h>
@@ -163,9 +164,17 @@ bool ends(const std::string& s, const std::string& suffix) {
     return s.size() >= suffix.size() && s.compare(s.size()-suffix.size(), suffix.size(), suffix) == 0;
 }
 
-void pair_weights(std::map<std::string, Tensor>& ts) {
-    size_t n_moe = 0, n_draft = 0, n_fp8 = 0;
+void pair_weights(std::map<std::string, Tensor>& ts, bool compact) {
+    size_t n_moe = 0, n_draft = 0, n_fp8 = 0, n_compact = 0;
     for (auto& [name, t] : ts) {
+        if (t.encoding == Encoding::gguf_q) {
+            check(t.kind == Kind::expert && t.expert_layer >= 1 &&
+                  t.expert_layer <= moe_layers && gq_valid(GQuant(t.gguf_type)) &&
+                  t.bytes == size_t(experts)*gq_tensor_bytes(GQuant(t.gguf_type)),
+                  "invalid compact GGUF expert: " + name);
+            ++n_compact;
+            continue;
+        }
         const bool moe = name.find(".mlp.experts.") != std::string::npos;
         if (moe) t.kind = Kind::expert;
         Shape scale;
@@ -208,17 +217,32 @@ void pair_weights(std::map<std::string, Tensor>& ts) {
         const auto& s = ts.at(t.scale);
         check(s.shape == scale && s.dtype == DType::BF16, "bad scales: " + t.scale);
     }
-    check(n_moe == 82 && n_draft == 4 && n_fp8 == 154, "incomplete Hy4.1 quantized weights");
+    check((compact ? n_moe == 0 && n_compact == moe_layers*3 : n_moe == 82 && n_compact == 0) &&
+          n_draft == 4 && n_fp8 == 154, "incomplete Hy4.1 quantized weights");
     for (int i = 1; i <= moe_layers; ++i) {
         const auto base = "model.layers." + std::to_string(i) + ".mlp.experts.";
-        check(ts.at(base + "gate_up_proj_packed").shape == Shape{experts,3072,192} &&
-              ts.at(base + "down_proj_packed").shape == Shape{experts,1536,192},
-              "wrong expert layout: " + base);
-        for (auto key : {"gate_up_proj_packed", "down_proj_packed"}) {
-            auto& weight = ts.at(base + key);
-            weight.expert_layer = ts.at(weight.scale).expert_layer = i;
+        if (!compact) {
+            check(ts.at(base + "gate_up_proj_packed").shape == Shape{experts,3072,192} &&
+                  ts.at(base + "down_proj_packed").shape == Shape{experts,1536,192},
+                  "wrong expert layout: " + base);
+            for (auto key : {"gate_up_proj_packed", "down_proj_packed"}) {
+                auto& weight = ts.at(base + key);
+                weight.expert_layer = ts.at(weight.scale).expert_layer = i;
+            }
+        } else {
+            for (int part = 0; part < 3; ++part)
+                check(ts.at(Catalog::expert_quant_name(i, part)).expert_layer == i,
+                      "wrong compact expert layer: " + base);
         }
     }
+}
+
+uint8_t gguf_gquant(const std::string& type) {
+    if (type == "Q2_K") return uint8_t(GQuant::Q2_K);
+    if (type == "Q3_K") return uint8_t(GQuant::Q3_K);
+    if (type == "IQ4_XS") return uint8_t(GQuant::IQ4_XS);
+    if (type == "Q4_K") return uint8_t(GQuant::Q4_K);
+    throw std::runtime_error("unsupported GGUF expert quant: " + type);
 }
 
 }  // namespace
@@ -270,9 +294,14 @@ Catalog::Catalog(const std::string& dir) {
               "invalid shard name: " + file);
         ++files[file];
     });
+    const std::string gpath = dir + "/gguf_experts.json";
+    const bool native = std::ifstream(gpath).good();
     size_t total = 0;
     for (const auto& [name, count] : files) {
-        auto file = std::make_shared<Shard>(dir + "/" + name);
+        auto path = dir + "/" + name;
+        // Only native Engram aliases may refer to the external base checkpoint.
+        if (native && name.rfind("hy4-engram-",0) == 0) path = std::filesystem::canonical(path).string();
+        auto file = std::make_shared<Shard>(path);
         size_t start;
         auto h = header(*file, start);
         std::vector<std::pair<size_t, size_t>> extents;
@@ -293,7 +322,50 @@ Catalog::Catalog(const std::string& dir) {
         check(start == file->size(), "unindexed bytes: " + name);
     }
     check(total == number(get(get(index.get(), "metadata"), "total_size")), "wrong total_size");
-    pair_weights(tensors_);
+    // Optional compact GGUF expert manifest. The raw Q2_K/Q3_K/IQ4_XS byte
+    // streams are read directly from the GGUF shard, never converted to W4.
+    if (native) {
+        const auto manifest = document(gpath);
+        const auto gguf_path = string(get(manifest.get(), "gguf"));
+        auto gguf_file = std::make_shared<Shard>(gguf_path);
+        auto* layers = get(manifest.get(), "experts");
+        size_t seen_layers = 0;
+        std::vector<bool> layer_seen(moe_layers);
+        items(layers, [&](const std::string& layer_key, auto* obj) {
+            const int layer = std::stoi(layer_key);
+            check(layer >= 1 && layer <= moe_layers && layer_key == std::to_string(layer) && !layer_seen[layer-1],
+                  "invalid or duplicate compact expert layer: " + layer_key);
+            layer_seen[layer-1] = true;
+            ++seen_layers;
+            for (int part = 0; part < 3; ++part) {
+                const char* keys[3] = {"gate", "up", "down"};
+                auto* e = get(obj, keys[part]);
+                const auto type = gguf_gquant(string(get(e, "type")));
+                const auto offset = number(get(e, "offset"));
+                const auto bytes = number(get(e, "bytes"));
+                check(offset <= gguf_file->size() && bytes <= gguf_file->size() - offset &&
+                      bytes == size_t(experts)*gq_tensor_bytes(GQuant(type)),
+                      "invalid compact expert range: " + layer_key);
+                Tensor t;
+                t.file = gguf_file;
+                t.offset = offset;
+                t.bytes = bytes;
+                t.dtype = DType::GGUF_Q;
+                t.shape = {size_t(experts), size_t(gq_rows), size_t(gq_cols)};
+                t.kind = Kind::expert;
+                t.encoding = Encoding::gguf_q;
+                t.expert_layer = layer;
+                t.gguf_type = type;
+                const auto name = Catalog::expert_quant_name(layer, part);
+                check(tensors_.emplace(name, std::move(t)).second, "duplicate tensor: " + name);
+                if (part == 1) check(type == qtypes_[layer-1][0], "mismatched gate/up formats: " + layer_key);
+                qtypes_[layer-1][part] = type;
+            }
+        });
+        check(seen_layers == moe_layers, "incomplete compact expert manifest");
+        compact_ = true;
+    }
+    pair_weights(tensors_, compact_);
 
     auto* text = get(cfg.get(), "text_config");
     const auto layers = dims(get(text, "engram_layer_ids"));

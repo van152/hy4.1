@@ -45,6 +45,19 @@ Resident from_model(const Model& m, int layer, int id) {
                reinterpret_cast<const uint16_t (*)[dim/128]>(b.scales.data)}};
 }
 
+QuantExpertView from_model_quant(const Model& m, int layer, int id) {
+    auto a = m.view(Catalog::expert_quant_name(layer,0),id);
+    auto b = m.view(Catalog::expert_quant_name(layer,1),id);
+    auto c = m.view(Catalog::expert_quant_name(layer,2),id);
+    int d = m.placement().owner.at(layer-1).at(id);
+    if (a.device != d || b.device != d || c.device != d ||
+        !a.data || !b.data || !c.data)
+        throw std::runtime_error("invalid compact expert view");
+    return {reinterpret_cast<const uint8_t*>(a.data),
+            reinterpret_cast<const uint8_t*>(b.data),
+            reinterpret_cast<const uint8_t*>(c.data)};
+}
+
 namespace {
 // Remote A0: [x | gains | jobs]. Local B25: [CPU result | gains | jobs];
 // the two packets use disjoint pinned ranges until their streams retire.
@@ -52,10 +65,11 @@ constexpr size_t packet_bytes = (n+nr)*sizeof(float)+nr*sizeof(Job);
 struct Device {
     int id;
     Buffer<ExpertView> table;
+    Buffer<QuantExpertView> qtable;
     Buffer<std::byte> packet{packet_bytes};
     Floats mid{n*routes}, part{n*routes}, out{n};
     hipEvent_t begin{}, end{};
-    explicit Device(int d) : id(d), table(layers*experts) {
+    explicit Device(int d) : id(d), table(layers*experts), qtable(layers*experts) {
         HY4_HIP(hipEventCreate(&begin));
         HY4_HIP(hipEventCreate(&end));
     }
@@ -67,7 +81,8 @@ struct Device {
 
     void launch(const Run& r, int layer, const Plan& plan, float* staging,
                 const float* local_x, float* merged, Stream s, bool residual = false,
-                const float* mapped_input = nullptr) {
+                const float* mapped_input = nullptr,
+                const uint8_t* qt = nullptr) {
         int inputs = local_x && !residual ? 0 : r.k*dim;
         int floats = inputs+r.k*routes;
         size_t job_bytes = plan.jobs.size()*sizeof(Job);
@@ -85,8 +100,13 @@ struct Device {
         auto base = reinterpret_cast<const float*>(packet.p);
         auto jobs = reinterpret_cast<const Job*>(base+floats);
         if (r.profile) HY4_HIP(hipEventRecord(begin,s));
-        gpu_moe(plan,{nullptr,jobs,local_x ? local_x : base,base+inputs,mid.p,part.p,merged,
-                      nullptr,table.p+layer*experts},s);
+        MoE m{nullptr,jobs,local_x ? local_x : base,base+inputs,mid.p,part.p,merged,
+              nullptr,qt ? nullptr : table.p+layer*experts};
+        if (qt) {
+            m.qviews = qtable.p+layer*experts;
+            m.qtype[0] = qt[0]; m.qtype[1] = qt[1]; m.qtype[2] = qt[2];
+            gpu_quant_moe(plan,m,s);
+        } else gpu_moe(plan,m,s);
         if (r.profile) HY4_HIP(hipEventRecord(end,s));
     }
 
@@ -252,6 +272,9 @@ struct Routing::Impl {
     Layer map[layers];
     ColdDispatch cold[layers];
     vector<ExpertView> table;
+    vector<QuantExpertView> qtable;
+    bool compact = false;
+    std::array<std::array<uint8_t,3>,layers> qtypes{};
     vector<float> mid, part;
     float out[n];
     Pinned bounce{sizeof(float)*(max_batch*experts+n)+2*packet_bytes};
@@ -266,9 +289,16 @@ struct Routing::Impl {
     float* peer_x = nullptr;
 
     Impl(Weights w, PlacementFn place, RouteFn trace)
-        : weights(w), topology(w.m.placement().topology), observe(std::move(trace)), table(layers*experts), mid(n*routes), part(n*routes) {
+        : weights(w), topology(w.m.placement().topology), observe(std::move(trace)),
+          table(layers*experts), qtable(layers*experts),
+          compact(w.m.placement().cold_format == ColdFormat::gguf_q),
+          mid(n*routes), part(n*routes) {
         if (place && w.m.placement().cold_format == ColdFormat::mixedbit)
             throw std::invalid_argument("mixedbit requires frozen model placement");
+        if (compact) {
+            if (place) throw std::invalid_argument("compact experts require frozen model placement");
+            for (int l = 1; l < layers; ++l) qtypes[l] = w.c.expert_qtype(l);
+        }
         HY4_HIP(hipSetDevice(0));
         for (int l = 1; l < layers; ++l) {
             auto name = "model.layers."+to_string(l)+".mlp.gate.e_score_correction_bias";
@@ -297,6 +327,37 @@ struct Routing::Impl {
         const auto& placement = weights.m.placement();
         const bool profiled = !placement.expert_profile.empty();
         std::array<size_t,2> resident{};
+        if (compact) {
+            qtable.assign(layers*experts,{});
+            for (int l = 1; l < layers; ++l) {
+                int d = layer_device(topology,l);
+                cold[l].bind(weights.m,l);
+                for (int id = 0; id < experts; ++id) {
+                    int owner = placement.owner[l-1][id];
+                    auto q = from_model_quant(weights.m,l,id);
+                    qtable[l*experts+id] = q;
+                    if (owner != host) {
+                        if (owner != d && topology == Topology::B25)
+                            throw std::invalid_argument("nonlocal compact expert");
+                        ++resident[owner];
+                    }
+                    int o = owner == host ? cpu : owner;
+                    for (int t = 0; t < 3; ++t) map[l].slot[t][id] = o == t ? id : -1;
+                }
+            }
+            if (profiled && resident != placement.gpu_slots)
+                throw std::runtime_error("profile owner count mismatch");
+            for (auto* device : {&second,&first}) {
+                HY4_HIP(hipSetDevice(device->id));
+                vector<QuantExpertView> local(qtable.size());
+                for (int l = 1; l < layers; ++l)
+                    for (int id = 0; id < experts; ++id)
+                        if (map[l].slot[device->id][id] >= 0)
+                            local[l*experts+id] = qtable[l*experts+id];
+                upload(device->qtable.p,local.data(),local.size()*sizeof(QuantExpertView));
+            }
+            return;
+        }
         for (int l = 1; l < layers; ++l) {
             int d = layer_device(topology,l);
             cold[l].bind(weights.m,l);
@@ -331,6 +392,7 @@ struct Routing::Impl {
     // No host routing, readback, peer or CPU fallback. The device table
     // contains nulls for every nonlocal expert, including host-resident IDs.
     void screen(const Run& r, int layer, const float* packet, float* merged) {
+        if (compact) throw std::invalid_argument("compact expert VRAM screening is unsupported");
         int d = tail_device(topology);
         auto& local = d ? second : first;
         Weights w{weights.c,weights.m,d};
@@ -437,6 +499,13 @@ struct Routing::Impl {
 
         if (r.stats) {
             r.stats->cold_jobs += c.jobs.size();
+            if (compact) {
+                for (auto type : qtypes[layer])
+                    r.stats->cold_bytes += c.jobs.size()*gq_tensor_bytes(GQuant(type));
+            } else {
+                const bool mixed = weights.m.placement().cold_format == ColdFormat::mixedbit;
+                r.stats->cold_bytes += c.jobs.size()*(mixed ? cold::example_bytes : sizeof(Expert));
+            }
             for (int j = 0; j < r.k*routes; ++j) {
                 int d = m.slot[0][ids[j]] >= 0 ? 0 : m.slot[1][ids[j]] >= 0 ? 1 : cpu;
                 ++r.stats->selected[d];
@@ -457,7 +526,8 @@ struct Routing::Impl {
             auto staging = peer_x ? gains : x;
             auto input = mapped[1]-(peer-staging);
             second.launch(r,layer,b,staging,peer_x,peer_write ? first.out.p : mapped[1],
-                          remote.s,false,input);
+                          remote.s,false,input,
+                          compact ? qtypes[layer].data() : nullptr);
             peer_done.record(remote.s);
             HY4_HIP(hipSetDevice(0));
         }
@@ -465,21 +535,30 @@ struct Routing::Impl {
             std::copy_n(gains,r.k*routes,local);
             auto input = fast ? mapped[0]-(peer-local) : nullptr;
             first.launch(r,layer,a,local,packet+r.k*experts,merged,r.overlap ? hot.s : r.s,
-                         false,input);
+                         false,input,
+                         compact ? qtypes[layer].data() : nullptr);
             if (r.overlap) hot_done.record(hot.s);
         }
         if (!fast && !r.overlap && !r.profile) shared();
         if (!fast && away) {
             HY4_HIP(hipSetDevice(1));
-            second.launch(r,layer,b,x,nullptr,second.out.p,remote.s);
+            second.launch(r,layer,b,x,nullptr,second.out.p,remote.s,false,nullptr,
+                          compact ? qtypes[layer].data() : nullptr);
             r.copy(peer,second.out.p,bytes,hipMemcpyDeviceToHost,remote.s,true);
             if (r.overlap) peer_done.record(remote.s);
         }
         bool has_cpu = !c.jobs.empty();
         if (!fast || has_cpu) {
             auto before = Clock::now();
-            cold[layer].run(c,{nullptr,c.jobs.data(),x,gains,mid.data(),part.data(),
-                               fast ? peer-n : out,nullptr,table.data()+layer*experts});
+            MoE cm{nullptr,c.jobs.data(),x,gains,mid.data(),part.data(),
+                   fast ? peer-n : out,nullptr,compact ? nullptr : table.data()+layer*experts};
+            if (compact) {
+                cm.qviews = qtable.data()+layer*experts;
+                cm.qtype[0] = qtypes[layer][0];
+                cm.qtype[1] = qtypes[layer][1];
+                cm.qtype[2] = qtypes[layer][2];
+            }
+            cold[layer].run(c,cm);
             double us = elapsed(before);
             if (r.stats) r.stats->cpu_us += us;
             if (r.profile) {
@@ -505,7 +584,8 @@ struct Routing::Impl {
                 r.copy(merged,x,bytes,hipMemcpyHostToDevice,r.s,true);
                 return;
             }
-            device.launch(r,layer,plan,x,packet+r.k*experts,merged,r.s,true);
+            device.launch(r,layer,plan,x,packet+r.k*experts,merged,r.s,true,nullptr,
+                          compact ? qtypes[layer].data() : nullptr);
             if (r.profile) { r.wait(r.s); device.record(*r.profile); }
             r.timed(Profile::dispatch,[&] {
                 add_shard(reinterpret_cast<const float*>(device.packet.p),merged,r.k,r.s);

@@ -47,6 +47,8 @@ struct Slot {
 struct Gpu {
     Queue queue;
     Buffer<ExpertView> views{layers*experts};
+    Buffer<QuantExpertView> qtable{layers*experts};
+    bool compact = false;
     Buffer<Job> jobs;
     Pinned packed;
     Floats x, gains, scratch;
@@ -92,7 +94,7 @@ struct Gpu {
     }
 
     MoE begin(int l, int k, const Schedule::Station& station, const float* input,
-              const float* scale, float* result) {
+              const float* scale, float* result, const uint8_t* qt = nullptr) {
         HY4_HIP(hipSetDevice(queue.device));
         auto s = queue.s;
         mark(0);
@@ -104,7 +106,14 @@ struct Gpu {
         HY4_HIP(hipMemcpyAsync(gains.p,scale,k*routes*sizeof(float),hipMemcpyHostToDevice,s));
         auto part = scratch.p+std::min(k,tile)*routes*dim;
         HY4_HIP(hipMemsetAsync(part,0,std::min(k,tile)*routes*dim*sizeof(float),s));
-        return {nullptr,jobs.p,input,gains.p,scratch.p,part,result,nullptr,views.p+l*experts};
+        MoE m{nullptr,jobs.p,input,gains.p,scratch.p,part,result,nullptr,
+              compact ? nullptr : views.p+l*experts};
+        if (compact) {
+            m.qviews = qtable.p+l*experts;
+            m.qtype[0] = qt[0]; m.qtype[1] = qt[1]; m.qtype[2] = qt[2];
+            m.batch = k;
+        }
+        return m;
     }
 
 #ifdef HY4_TURBO_HIP
@@ -116,7 +125,12 @@ struct Gpu {
             int n = std::min(tile,k-off);
             int count = station.ends[off/tile]-done;
             if (off) HY4_HIP(hipMemsetAsync(m.part,0,n*routes*dim*sizeof(float),s));
-            if (queue.device) peer_tiles(m,x.p+off*dim,n,count,s);
+            if (compact) {
+                // Schedule uses tile-relative GPU routes and pads local pairs
+                // with zero-count jobs. The native kernels skip that padding.
+                m.batch = n;
+                gpu_quant_tiles(m,count,s);
+            } else if (queue.device) peer_tiles(m,x.p+off*dim,n,count,s);
             else owner_tiles(m,count/2,s);
             gpu_reduce(m,n,s);
             done += count;
@@ -225,6 +239,8 @@ struct Dispatch::Impl {
     Stats& stats;
     const Placement& placement;
     vector<ExpertView> table;
+    vector<QuantExpertView> qtable;
+    std::array<std::array<uint8_t,3>,layers> qtypes{};
     target::ColdDispatch cold[layers];
     float bias[layers][experts];
     vector<float> mid, part, out;
@@ -247,7 +263,8 @@ struct Dispatch::Impl {
 
     Impl(Weights w, int k, int first, int end, Policy mode, Stats& counters, bool turbo)
         : enabled(turbo), policy(mode), stats(counters), placement(w.m.placement()), table(layers*experts),
-          part((turbo && bulk.gate.up_rows ? std::min(k,tile_rows) : k)*routes*dim),
+          qtable(layers*experts),
+          part((turbo && placement.cold_format == ColdFormat::w4 && bulk.gate.up_rows ? std::min(k,tile_rows) : k)*routes*dim),
           out(k*dim), ids(k*routes),
           host_data(k*(experts+2*dim+routes)*sizeof(float)),
           local(0,k,resident_tile(turbo,mode)),
@@ -272,10 +289,25 @@ struct Dispatch::Impl {
             auto name = "model.layers."+to_string(l)+".mlp.gate.e_score_correction_bias";
             download(bias[l],w.fp(name,experts),sizeof(bias[l]));
         }
+        if (placement.cold_format == ColdFormat::gguf_q) {
+            local.compact = vii.compact = true;
+            for (int l = 1; l < layers; ++l) qtypes[l] = w.c.expert_qtype(l);
+        }
         bind(w.m,first,end);
     }
 
     void bind(const Model& model, int first, int end) {
+        if (placement.cold_format == ColdFormat::gguf_q) {
+            for (int l = std::max(first,1); l < end; ++l) {
+                cold[l].bind(model,l);
+                for (int e = 0; e < experts; ++e) qtable[l*experts+e] = from_model_quant(model,l,e);
+            }
+            for (Gpu* g : {&vii,&local}) {
+                HY4_HIP(hipSetDevice(g->queue.device));
+                upload(g->qtable.p,qtable.data(),qtable.size()*sizeof(QuantExpertView));
+            }
+            return;
+        }
         for (int l = std::max(first,1); l < end; ++l) {
             cold[l].bind(model,l);
             for (int e = 0; e < experts; ++e)
@@ -293,7 +325,7 @@ struct Dispatch::Impl {
         // Only resident turbo batches can bypass the host readback. The
         // streamed and crossover paths still need the original host result.
         bool direct = async && mapped_cpu;
-        auto m = vii.begin(l,k,a.peer,vii.x.p,gains,direct ? local.x.p : vii.x.p);
+        auto m = vii.begin(l,k,a.peer,vii.x.p,gains,direct ? local.x.p : vii.x.p,qtypes[l].data());
         auto s = vii.queue.s;
         size_t bytes = k*dim*sizeof(float);
         HY4_HIP(hipMemcpyAsync(vii.x.p,input,bytes,hipMemcpyHostToDevice,s));
@@ -306,7 +338,8 @@ struct Dispatch::Impl {
             return;
         }
 #endif
-        gpu_tiles(m,a.hot_tiles,s);
+        if (m.qviews) gpu_quant_tiles(m,a.hot_tiles,s);
+        else gpu_tiles(m,a.hot_tiles,s);
         for (size_t i = 0; i < a.packets.size(); ++i) {
             auto& slot = slots[i%2];
             const auto& packet = a.packets[i];
@@ -326,7 +359,7 @@ struct Dispatch::Impl {
     void residual(const Schedule& a, int l, int k, float* result, cold::GatePolicy gate = {}, int offset = 0) {
         // The grouped gate pass consumes FP32 mid into Q8 before Down writes
         // any part. The reference path needs both arrays simultaneously.
-        bool grouped = gate.up_rows != 0;
+        bool grouped = gate.up_rows != 0 && placement.cold_format == ColdFormat::w4;
         if (grouped && a.cpu.hits > packed_routes) {
             // An unusually cold layer can exceed the packed arena. Split
             // the CPU pass only; the owner and peer jobs are already queued.
@@ -341,7 +374,11 @@ struct Dispatch::Impl {
         if (!grouped) mid.resize(k*routes*dim);
         MoE m{nullptr,a.cpu.jobs.data(),input+offset*dim,gains+offset*routes,
               grouped ? part.data() : mid.data(),part.data(),result+offset*dim,
-              nullptr,table.data()+l*experts};
+              nullptr,placement.cold_format == ColdFormat::gguf_q ? nullptr : table.data()+l*experts};
+        if (placement.cold_format == ColdFormat::gguf_q) {
+            m.qviews = qtable.data()+l*experts;
+            m.qtype[0] = qtypes[l][0]; m.qtype[1] = qtypes[l][1]; m.qtype[2] = qtypes[l][2];
+        }
         if (grouped)
             cold::gate_grouped(m,a.offsets,a.mask.data(),k,gate);
         else cold[l].grouped(a.cpu.jobs,k,m,a.offsets,a.mask.data());
@@ -423,7 +460,7 @@ struct Dispatch::Impl {
         if (sweep) {
             if (local.tile == tile_rows)
                 throw std::invalid_argument("crossover requires HY4_PP_TURBO=0");
-            if (placement.cold_format == ColdFormat::mixedbit)
+            if (placement.cold_format != ColdFormat::w4)
                 throw std::invalid_argument("stream crossover requires W4");
             if (k != 1024) throw std::invalid_argument("sweep needs 1024 rows");
             crossover(l);
@@ -442,13 +479,14 @@ struct Dispatch::Impl {
         stats.hits[0] += a.local.hits;
         stats.hits[1] += a.peer.hits;
         stats.hits[2] += a.cpu.hits;
-        auto m = local.begin(l,k,a.local,x,gains,merged);
+        auto m = local.begin(l,k,a.local,x,gains,merged,qtypes[l].data());
 #ifdef HY4_TURBO_HIP
         if (paired) local.resident(m,k,a.local);
         else
 #endif
         {
-            gpu_tiles(m,int(a.local.jobs.size()),local.queue.s);
+            if (m.qviews) gpu_quant_tiles(m,int(a.local.jobs.size()),local.queue.s);
+            else gpu_tiles(m,int(a.local.jobs.size()),local.queue.s);
             gpu_reduce(m,k,local.queue.s);
         }
         // With no panel DMA to feed, queue the entire VII pass including

@@ -531,8 +531,14 @@ int Target::length() const { return int(impl_->history.size()); }
 
 int Target::chunk_size() const { return impl_->chunk; }
 size_t Target::cold_panel_bytes() const {
-    return impl_->front.w.m.placement().cold_format == ColdFormat::mixedbit
-        ? cold::example_bytes : sizeof(Expert);
+    // Forecast only. Observed bytes are accumulated using each layer’s format.
+    const auto& w = impl_->front.w;
+    if (!w.c.compact_experts())
+        return w.m.placement().cold_format == ColdFormat::mixedbit ? cold::example_bytes : sizeof(Expert);
+    size_t bytes = 0;
+    for (int l = 1; l <= moe_layers; ++l)
+        for (auto t : w.c.expert_qtype(l)) bytes += gq_tensor_bytes(GQuant(t));
+    return bytes/moe_layers;
 }
 void Target::set_image(Image image) {
     DeviceGuard guard;

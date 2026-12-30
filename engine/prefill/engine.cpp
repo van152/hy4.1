@@ -12,10 +12,10 @@ namespace hy4::prefill {
 namespace {
 constexpr int Q = 32, wide = 64*256, dense = 13824;
 
-// Only full W4/Q8 sessions use turbo by default. HY4_PP_TURBO=0 opts out.
+// Full Q8 sessions can share the matrix backbone and resident tile pipeline.
 bool use_turbo(Weights w, const Context& c, int first, int end, bool audit) {
     if (audit || first || end != layers || c.format != KVFormat::q8_0_v1 ||
-        w.m.placement().cold_format != ColdFormat::w4) return false;
+        w.m.placement().cold_format == ColdFormat::mixedbit) return false;
     auto flag = std::getenv("HY4_PP_TURBO");
 #ifdef HY4_TURBO_HIP
     if (flag && std::strcmp(flag,"1")) return false;
@@ -26,7 +26,7 @@ bool use_turbo(Weights w, const Context& c, int first, int end, bool audit) {
     return !std::strncmp(local.gcnArchName,"gfx1201",7) &&
            !std::strncmp(peer.gcnArchName,"gfx906",6);
 #else
-    return flag && !std::strcmp(flag,"1"); // grouped CPU only
+    return w.m.placement().cold_format == ColdFormat::w4 && flag && !std::strcmp(flag,"1"); // grouped CPU only
 #endif
 }
 int sparse_keys() {
@@ -124,7 +124,7 @@ struct Engine::Impl {
         static_assert(8*MiB+2*ffn_half*sizeof(float) <= phase_floats*sizeof(float));
         static_assert(16*512*(576+512)/2+ffn_half <= phase_floats);
         if (k > device_rows && (!turbo || mode == Policy::stream))
-            throw std::invalid_argument("large chunks require turbo W4/Q8 with CPU cold");
+            throw std::invalid_argument("large chunks require turbo Q8 with CPU cold");
     }
 
     HC hyper(const Run& r, const string& base, bool final = false, int row = 0) {

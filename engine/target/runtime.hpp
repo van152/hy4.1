@@ -157,6 +157,7 @@ struct Weights {
 
 bool enable_peer_access(int device, int peer);
 Resident from_model(const Model&, int layer, int id);
+QuantExpertView from_model_quant(const Model&, int layer, int id);
 void choose(const float* logits, const float* bias, int* ids, float* gains);
 
 class Routing {

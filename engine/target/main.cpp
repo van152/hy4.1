@@ -50,9 +50,7 @@ void ready(const Budget& budget, const Placement& placement) {
 }
 struct Measurement {
     bool profile, replay;
-    size_t panel_bytes;
-    Measurement(bool profile, bool replay, const Target& t)
-        : profile(profile), replay(replay), panel_bytes(t.cold_panel_bytes()) {}
+    Measurement(bool profile, bool replay) : profile(profile), replay(replay) {}
     Profile p;
     StepStats stats;
     vector<double> calls;
@@ -89,7 +87,7 @@ struct Measurement {
         print(predictions);
         cout << R"(,"host_wait_us":)" << stats.wait_us << R"(,"waits":)" << stats.waits
              << R"(,"aio_wait_us":)" << stats.aio_wait_us << R"(,"cpu_us":)" << stats.cpu_us
-             << R"(,"cold_bytes":)" << stats.cold_jobs*panel_bytes
+             << R"(,"cold_bytes":)" << stats.cold_bytes
              << R"(,"copy_bytes":)" << stats.bytes
              << R"(,"data_legs":)" << stats.data_legs << R"(,"copies":)" << stats.copies
              << R"(,"head_bytes":)" << stats.head_bytes
@@ -121,7 +119,7 @@ struct Measurement {
 
 void exercise(Target& target, const vector<int>& prompt, int blocks, const Trace& trace, bool profile, bool compact) {
     const bool replay = trace || profile || !compact;
-    Measurement prefill(profile,replay,target), decode(profile,replay,target), verify(profile,replay,target);
+    Measurement prefill(profile,replay), decode(profile,replay), verify(profile,replay);
     prefill.run(target,prompt,trace);
     int next = prefill.predictions.back();
     if (!trace) prefill.report("prefill");
@@ -183,7 +181,7 @@ void report(const Generation& g, const string& mode) {
     double cpu = 0, sync = 0, aio = 0, draft = 0, verify = 0;
     size_t heads = 0, drafts = 0, rows = 0, bypasses = 0, injected = 0, relaxed = 0;
     for (const auto& r : g.rounds) {
-        cold += r.stats.cold_jobs*g.panel_bytes;
+        cold += r.stats.cold_bytes;
         copies += r.stats.bytes;
         waits += r.stats.waits;
         legs += r.stats.data_legs;
@@ -220,7 +218,7 @@ void report(const Generation& g, const string& mode) {
              << R"(,"forecast_bytes":)" << r.forecast_bytes << R"(,"draft_us":)" << r.draft_us
              << R"(,"draft_readback_us":)" << r.readback_us
              << R"(,"verify_us":)" << r.verify_us << R"(,"round_us":)" << r.wall_us
-             << R"(,"cold_bytes":)" << r.stats.cold_jobs*g.panel_bytes
+             << R"(,"cold_bytes":)" << r.stats.cold_bytes
              << R"(,"copy_bytes":)" << r.stats.bytes << R"(,"head_bytes":)" << r.stats.head_bytes
              << R"(,"cpu_us":)" << r.stats.cpu_us
              << R"(,"waits":)" << r.stats.waits << R"(,"sync_us":)" << r.stats.wait_us
@@ -605,6 +603,15 @@ int main(int argc, char** argv) try {
     if (cores.count != std::min(threads,10u))
         throw std::runtime_error("incomplete loader CPU mask");
     Catalog catalog(argv[1]);
+    if (catalog.compact_experts()) {
+        if (budget.cold_format == ColdFormat::mixedbit)
+            throw std::invalid_argument("compact GGUF experts cannot use HY4_COLD_FORMAT=mixedbit");
+        if (screening) throw std::invalid_argument("compact experts do not support W4 screening");
+        budget.cold_format = ColdFormat::gguf_q;
+        cfg.policy = prefill::Policy::cpu;
+    } else if (budget.cold_format == ColdFormat::gguf_q) {
+        throw std::invalid_argument("HY4_COLD_FORMAT=ggufq requires compact GGUF experts");
+    }
     Monitor monitor;
     auto start = Clock::now();
     budget.topology = topo;
@@ -629,8 +636,8 @@ int main(int argc, char** argv) try {
         };
     }
     if (auto arg = std::getenv("HY4_BF16_PACK")) {
-        budget.pack_bf16 = string(arg) == "z0";
-        if (!budget.pack_bf16 && string(arg) != "0")
+        budget.pack_bf16 = !catalog.compact_experts() && string(arg) == "z0";
+        if (string(arg) != "z0" && string(arg) != "0")
             throw std::invalid_argument("HY4_BF16_PACK: 0 | z0");
         if (budget.pack_bf16 && topo != Topology::A0)
             throw std::invalid_argument("HY4_BF16_PACK=z0 requires A0");
@@ -672,7 +679,8 @@ int main(int argc, char** argv) try {
     if (long_text && cap > 128*1024 && stack && !std::getenv("HY4_CHUNK") &&
         (!turbo || string(turbo) == "1")) {
         const bool grouped = cfg.policy != prefill::Policy::stream && cold::prefill_policy().up_rows;
-        if (auto_slots) cfg.chunk = grouped ? 2*prefill::device_rows : 512;
+        if (auto_slots && catalog.compact_experts()) cfg.chunk = prefill::device_rows;
+        else if (auto_slots) cfg.chunk = grouped ? 2*prefill::device_rows : 512;
         // Fixed residency need not force 128-row prefill. Stay below the
         // wide-batch DSA and route-trimming threshold for agent prompts.
         else if (worker && agent_mode && grouped) cfg.chunk = 512;
@@ -683,7 +691,7 @@ int main(int argc, char** argv) try {
     layout.prefix = text_worker && !check_worker && topo == Topology::A0 &&
                     cfg.format == KVFormat::q8_0_v1 && cfg.chunk && cfg.chunk%4 == 0;
     cfg.prefix = layout.prefix = layout.spare_rows() >= runtime::window;
-    if (auto_slots) {
+    if (auto_slots && budget.cold_format != ColdFormat::gguf_q) {
         if (oak_text && cap == 4096) budget.base_slots = {budget.pack_fp6 ? 1460u : 1250u,4150};
         if (oak_text && cap == 32768) budget.base_slots = {1280,4150};
         if (long_text) {
@@ -714,7 +722,8 @@ int main(int argc, char** argv) try {
                   << " bytes (fp6=" << p.fp6_savings << " z0=" << p.z0_savings << ")\n";
     cout << R"({"load_s":)" << elapsed(start)/1e6 << R"(,"ranked":)" << !budget.expert_rank.empty();
     cout << R"(,"topology":")" << (topo == Topology::B25 ? "B25" : "A0")
-         << R"(","cold_format":")" << (mixed ? "mixedbit" : "w4")
+         << R"(","cold_format":")" << (budget.cold_format == ColdFormat::gguf_q ? "ggufq" :
+                                        mixed ? "mixedbit" : "w4")
          << R"(","vram_cascade":)" << screening;
     if (topo == Topology::B25)
         cout << R"(,"slot_cap":[)" << budget.slot_cap[0] << ',' << budget.slot_cap[1] << ']';
@@ -826,7 +835,7 @@ int main(int argc, char** argv) try {
                 if (stats && !result.cancelled) {
                     size_t calls = 0, skipped = 0, gated = 0, rows = 0, injected = 0, relaxed = 0, wide = 0;
                     double cpu = 0, sync = 0, aio = 0, draft_time = 0, build = 0;
-                    size_t launches = 0, rescued = 0, cold_jobs = 0, accepted = 0;
+                    size_t launches = 0, rescued = 0, cold_jobs = 0, cold_bytes = 0, accepted = 0;
                     size_t selected[3]{}, active[3]{}, draft_rows = 0, draft_hits = 0;
                     double verify = 0, verify_k[max_batch]{};
                     int samples[max_batch]{};
@@ -845,6 +854,7 @@ int main(int argc, char** argv) try {
                             draft_hits += r.committed-1;
                         }
                         cold_jobs += r.stats.cold_jobs;
+                        cold_bytes += r.stats.cold_bytes;
                         for (int d = 0; d < 3; ++d) {
                             selected[d] += r.stats.selected[d];
                             active[d] += r.stats.active[d];
@@ -873,7 +883,7 @@ int main(int argc, char** argv) try {
                               << R"(,"agent":)" << opt.policy.agent << R"(,"accepted":)" << accepted
                               << R"(,"draft_rows":)" << draft_rows << R"(,"draft_hits":)" << draft_hits
                               << R"(,"verify_us":)" << verify
-                              << R"(,"cold_jobs":)" << cold_jobs
+                              << R"(,"cold_jobs":)" << cold_jobs << R"(,"cold_bytes":)" << cold_bytes
                               << R"(,"selected_routes":[)" << selected[0] << ',' << selected[1] << ',' << selected[2] << ']'
                               << R"(,"active_routes":[)" << active[0] << ',' << active[1] << ',' << active[2] << ']'
                               << R"(,"draft_calls":)" << calls << R"(,"bypasses":)" << skipped

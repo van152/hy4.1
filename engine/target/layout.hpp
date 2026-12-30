@@ -128,7 +128,7 @@ struct Layout {
         b.gpu_reserve[1] = std::max(b.gpu_reserve[1],384*MiB+tile*192*KiB+chunk*32*KiB);
         // Wide turbo batches reuse the FP32 gate buffer after packing Q8.
         const char* gate = std::getenv("HY4_PP_GATE");
-        bool grouped = tiled && chunk >= prefill::tile_rows && (!gate || (*gate && std::string_view(gate) != "0"));
+        bool grouped = b.cold_format == ColdFormat::w4 && tiled && chunk >= prefill::tile_rows && (!gate || (*gate && std::string_view(gate) != "0"));
         // At most one tile of packed routes (96 KiB FP32 + 36 KiB Q8
         // per 16 routes); token data, routing and Engram span the chunk.
         // Two 4-panel pinned slots, short tail and metadata fit in 64 MiB.
@@ -172,7 +172,8 @@ inline KVFormat kv_format(int n, bool serving_defaults = false) {
 inline ColdFormat cold_format(const char* arg) {
     if (!arg || std::string(arg) == "w4") return ColdFormat::w4;
     if (std::string(arg) == "mixedbit") return ColdFormat::mixedbit;
-    throw std::invalid_argument("HY4_COLD_FORMAT: w4 | mixedbit");
+    if (std::string(arg) == "ggufq" || std::string(arg) == "gguf") return ColdFormat::gguf_q;
+    throw std::invalid_argument("HY4_COLD_FORMAT: w4 | mixedbit | ggufq");
 }
 
 // Leave the positional mode/ID grammar intact.

@@ -1,5 +1,6 @@
 #pragma once
 #include "../geometry.hpp"
+#include "gguf_q.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -67,6 +68,14 @@ struct ExpertView {
     const uint16_t (*down_scale)[dim/128];
 };
 
+// Compact GGUF expert tensors. Each pointer addresses the first row of the
+// selected expert's tensor slice; rows use the original GGUF block layout.
+struct QuantExpertView {
+    const uint8_t* gate = nullptr;
+    const uint8_t* up = nullptr;
+    const uint8_t* down = nullptr;
+};
+
 // One lane per logical expert in the VRAM-only screen. Input scores have
 // already had nonfinite values replaced by -inf. Each top-16 rank has one
 // writer, including misses (count=0); no stale job can survive a reroute.
@@ -94,6 +103,11 @@ struct MoE {
     float *mid, *part, *out; // out [batch,1536] before routed_expert_up_proj
     float* rounded = nullptr; // optional [batch,1536]: enables per-token E4M3 QDQ on x and mid
     const ExpertView* views = nullptr; // if supplied, replaces weights; indexed by job.expert
+    const QuantExpertView* qviews = nullptr; // native compact GGUF experts
+    uint8_t qtype[3] = {0, 0, 0}; // gate, up, down GQuant codes
+    const uint16_t* xh = nullptr; // compact path: half x [batch,1536]
+    uint16_t* midh = nullptr;     // compact path: half mid [batch*16,1536]
+    int batch = 0;                // token rows represented by xh/midh
 
 #ifdef __HIPCC__
     __host__ __device__
@@ -108,4 +122,6 @@ struct MoE {
 void cpu_moe(const Plan&, MoE);
 // jobs are consecutive subtiles of each expert; offsets delimit the experts.
 void cpu_grouped(MoE, const std::vector<int>& offsets, const uint16_t* mask, int batch);
+void cpu_moe_q(const Plan&, MoE);
+void cpu_grouped_q(MoE, const std::vector<int>& offsets, const uint16_t* mask, int batch);
 } // namespace hy4

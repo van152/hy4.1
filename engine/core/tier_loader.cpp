@@ -360,8 +360,11 @@ Placement plan_placement(const Catalog& catalog, const Budget& budget) {
     p.topology = budget.topology;
     p.cold_format = budget.cold_format;
     const bool mixed = p.cold_format == ColdFormat::mixedbit;
-    if (!mixed && p.cold_format != ColdFormat::w4)
+    const bool compact = p.cold_format == ColdFormat::gguf_q;
+    if (!mixed && !compact && p.cold_format != ColdFormat::w4)
         throw std::invalid_argument("invalid cold format");
+    if (compact != catalog.compact_experts()) throw std::invalid_argument("expert format/catalog mismatch");
+    if (compact && split) throw std::invalid_argument("compact experts require A0");
     for (auto& row : p.owner) row.fill(host);
     for (const auto& [name,t] : catalog.tensors()) {
         if (excluded(name,budget)) continue;
@@ -384,21 +387,41 @@ Placement plan_placement(const Catalog& catalog, const Budget& budget) {
         case Kind::engram: p.ssd_bytes = plus(p.ssd_bytes,t.bytes); break;
         }
     }
-    // Catalog validates packed and scale geometry. Measure one active layer,
-    // never divide a slice by the full-model slot count. Layer 0 is dense.
+    // Catalog validates packed and scale geometry. W4 stays uniform; the
+    // native compact path keeps per-layer widths from Q2_K/Q3_K/IQ4_XS/Q4_K.
     const size_t slot = active ? widths[first-1] : expert_bytes;
-    for (int l = first; l < end; ++l)
-        if (!slot || widths[l-1] != slot) throw std::runtime_error("unexpected expert payload");
-    if ((mixed || split) && slot != expert_bytes) throw std::runtime_error("unexpected expert stride");
+    if (!compact) {
+        for (int l = first; l < end; ++l)
+            if (!slot || widths[l-1] != slot) throw std::runtime_error("unexpected expert payload");
+        if ((mixed || split) && slot != expert_bytes) throw std::runtime_error("unexpected expert stride");
+    } else {
+        for (int l = first; l < end; ++l)
+            if (!widths[l-1]) throw std::runtime_error("missing compact expert payload");
+    }
     const bool ordered = !budget.expert_order.empty();
     check_policy(budget);
     std::array<size_t,2> room{};
     for (int d : {0,1}) {
         const auto info = gpu_info(d);
         size_t transient = !d && p.fp6_savings ? chunk : 0;
-        room[d] = expert_room(budget,d,hot[d]+transient,info.total,info.used,info.hip_free);
+        room[d] = compact
+            ? expert_room_bytes(budget,d,hot[d]+transient,info.total,info.used,info.hip_free)
+            : expert_room(budget,d,hot[d]+transient,info.total,info.used,info.hip_free);
     }
-    if (!budget.expert_profile.empty()) {
+    if (compact) {
+        if (!budget.expert_profile.empty()) {
+            plan_profile_variable(p,budget,room,widths);
+        } else if (ordered) {
+            std::ifstream order(budget.expert_order);
+            if (!order) throw std::runtime_error("cannot open expert order: "+budget.expert_order);
+            plan_hot_variable(order,p,budget,room,widths);
+        } else if (!budget.expert_map.empty()) {
+            read_map(budget.expert_map,p,first,end);
+            check_slots_variable(p,budget,room,widths,first,end);
+        } else if (active) {
+            plan_stripe_variable(p,budget,room,widths);
+        }
+    } else if (!budget.expert_profile.empty()) {
         if (slot != expert_bytes) throw std::runtime_error("unexpected profile expert stride");
         plan_profile(p,budget,room);
     } else if (ordered) {
@@ -435,11 +458,17 @@ Placement plan_placement(const Catalog& catalog, const Budget& budget) {
             }
         }
     }
-    if (split) check_split(p);
-    check_slots(p,room,count,slot);
-    for (int d : {0,1}) p.gpu_bytes[d] = plus(hot[d],times(p.gpu_slots[d],slot));
-    p.host_bytes = plus(p.host_bytes,times(count-p.gpu_slots[0]-p.gpu_slots[1],
-                                            mixed ? cold::example_bytes : slot));
+    if (compact) {
+        for (int d : {0,1})
+            p.gpu_bytes[d] = plus(hot[d],placement_expert_bytes(p,widths,first,end,d));
+        p.host_bytes = plus(p.host_bytes,placement_expert_bytes(p,widths,first,end,host));
+    } else {
+        if (split) check_split(p);
+        check_slots(p,room,count,slot);
+        for (int d : {0,1}) p.gpu_bytes[d] = plus(hot[d],times(p.gpu_slots[d],slot));
+        p.host_bytes = plus(p.host_bytes,times(count-p.gpu_slots[0]-p.gpu_slots[1],
+                                                mixed ? cold::example_bytes : slot));
+    }
     auto s = shape(catalog,budget,p,p.host_arena,[](const auto&...) {});
     preflight(budget,p,s);
     return p;
@@ -1219,6 +1248,8 @@ struct Model::Impl {
             !(local >= 0.f && local <= .15f && peer >= 0.f && peer <= .15f))
             throw std::invalid_argument("HY4_HOT_MARGIN: expected GPU0,VII in 0..0.15");
         if (!local && !peer) return;
+        if (layout.cold_format == ColdFormat::gguf_q)
+            throw std::invalid_argument("HY4_HOT_MARGIN is unsupported for compact experts");
         if (layout.expert_profile.empty() || layout.topology != Topology::A0)
             throw std::invalid_argument("HY4_HOT_MARGIN requires A0 and a named profile");
         HY4_HIP(hipSetDevice(0));
@@ -1374,7 +1405,8 @@ struct Model::Impl {
         Pipeline(work,budget,layout,cores).run();
         if (reclaim(budget)) map_embedding();
         prefer_resident();
-        if (!mixed && !layout.expert_profile.empty()) index_panels(budget);
+        if (!mixed && layout.cold_format != ColdFormat::gguf_q && !layout.expert_profile.empty())
+            index_panels(budget);
         start_tracking();
         check_ram(runtime,budget.host_reserve);
         for (int d : {0,1}) {
@@ -1448,6 +1480,10 @@ MorphResult Model::morph(const std::string& name, const std::function<void()>& r
     auto& live = m.layout;
     if (m.poisoned) throw ProfileFatal();
     if (live.expert_profile.empty()) throw std::invalid_argument("start with --profile first");
+    if (live.cold_format == ColdFormat::gguf_q) {
+        if (name == live.expert_profile) return {live.profile_epoch,{}};
+        throw std::invalid_argument("compact GGUF experts require a fixed profile");
+    }
     // Profile swaps require a lossless W4 source for every promoted expert.
     if (live.cold_format != ColdFormat::w4)
         throw std::invalid_argument("mixedbit requires a static profile");

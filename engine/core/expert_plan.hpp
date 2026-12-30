@@ -104,7 +104,7 @@ inline bool reclaim(const Budget& b) {
     if (!arg || std::string_view(arg) == "0") return false;
     if (std::string_view(arg) != "1") throw std::invalid_argument("HY4_RECLAIM: 0 | 1");
     return b.topology == Topology::A0 && b.omit_vision && !b.expert_profile.empty() &&
-           b.cold_format == ColdFormat::w4;
+           (b.cold_format == ColdFormat::w4 || b.cold_format == ColdFormat::gguf_q);
 }
 
 // One BF16 row (6 KiB) per input token; do not dedicate ~708 MiB of
@@ -116,8 +116,8 @@ inline int storage_device(const Budget& b, const std::string& name) {
 
 // No pooling across cards. hot is this card's fixed payload only.
 // Subtract one charge at a time to avoid wrapping on an oversized reserve.
-inline size_t expert_room(const Budget& b, int device, size_t hot,
-                          size_t total, size_t used, size_t hip_free) {
+inline size_t expert_room_bytes(const Budget& b, int device, size_t hot,
+                                size_t total, size_t used, size_t hip_free) {
     if (used > total) throw std::runtime_error("invalid physical VRAM usage");
     size_t free = std::min(hip_free,total-used);
     // For named A0 profiles, WITHHOLD unused Q8 savings before clipping
@@ -127,7 +127,7 @@ inline size_t expert_room(const Budget& b, int device, size_t hot,
     // L40 left ~100/55 MiB above the 768 MiB READY floor. Spend
     // another 48/16 MiB of driver allowance, never the physical reserve.
     size_t overhead = b.gpu_overhead;
-    if (reclaim(b) && overhead == 512*MiB) overhead -= (device ? 208 : 240)*MiB;
+    if (b.cold_format == ColdFormat::w4 && reclaim(b) && overhead == 512*MiB) overhead -= (device ? 208 : 240)*MiB;
     // Separate sketch allocations on gfx1201 exhausted the load-time
     // physical reserve at the tight W4-only cut. Keep driver headroom.
     const size_t n = sketch_slots();
@@ -138,6 +138,12 @@ inline size_t expert_room(const Budget& b, int device, size_t hot,
             throw std::runtime_error("GPU "+std::to_string(device)+" insufficient VRAM");
         free -= charge;
     }
+    return free;
+}
+
+inline size_t expert_room(const Budget& b, int device, size_t hot,
+                          size_t total, size_t used, size_t hip_free) {
+    size_t free = expert_room_bytes(b,device,hot,total,used,hip_free);
     size_t cap = b.slot_cap.at(device);
     return cap < free/expert_bytes ? cap*expert_bytes : free;
 }
@@ -285,6 +291,150 @@ inline void plan_profile(Placement& p, const Budget& b, std::array<size_t,2> roo
         plan_hot(order,p,live,room);
     }
     check_slots(p,room,moe_layers*experts);
+}
+
+// ---- Variable compact-expert planning (Q2_K/Q3_K/IQ4_XS native streams) ----
+//
+// With native compact weights every layer can have a different expert slot
+// size (down_proj/gate_proj/up_proj may use different quant types). Planning
+// therefore tracks byte budgets per device and per-layer widths instead of a
+// single slot size. Slots remain whole layer-experts; capacity is spent in
+// the same profile/order priority as the legacy W4 planner.
+inline size_t expert_cap_count(const Budget& b, int device) {
+    return std::min(b.slot_cap.at(device), b.base_slots.at(device));
+}
+
+inline size_t placement_expert_bytes(const Placement& p,
+                                     const std::array<size_t,moe_layers>& widths,
+                                     int first, int end, int device) {
+    size_t bytes = 0;
+    for (int l = first; l < end; ++l)
+        for (int e = 0; e < experts; ++e)
+            if (p.owner[l-1][e] == device)
+                bytes = (bytes > SIZE_MAX - widths[l-1]) ? SIZE_MAX : bytes + widths[l-1];
+    return bytes;
+}
+
+inline void check_slots_variable(const Placement& p, const Budget& b,
+                                 const std::array<size_t,2>& room,
+                                 const std::array<size_t,moe_layers>& widths,
+                                 int first, int end) {
+    const size_t count = size_t(std::max(0,end-first))*experts;
+    size_t total = 0;
+    for (int d : {0,1}) {
+        size_t bytes = placement_expert_bytes(p,widths,first,end,d);
+        if (bytes > room[d])
+            throw std::runtime_error("compact expert allocation exceeds GPU "+std::to_string(d)+" capacity");
+        if (p.gpu_slots[d] > expert_cap_count(b,d) || p.gpu_slots[d] > count-total)
+            throw std::runtime_error("compact expert count exceeds GPU "+std::to_string(d)+" slots");
+        size_t count_d = 0;
+        for (int l = first; l < end; ++l) {
+            size_t per_layer = 0;
+            for (int e = 0; e < experts; ++e) per_layer += p.owner[l-1][e] == d;
+            if (per_layer > b.expert_limit[d])
+                throw std::runtime_error("compact expert layer limit exceeded");
+            count_d += per_layer;
+        }
+        if (count_d != p.gpu_slots[d]) throw std::logic_error("compact expert count mismatch");
+        total += count_d;
+    }
+    if (total > count) throw std::logic_error("compact expert total overflow");
+}
+
+inline void plan_hot_variable(std::istream& in, Placement& p, const Budget& b,
+                              std::array<size_t,2> room,
+                              const std::array<size_t,moe_layers>& widths) {
+    if (b.topology != Topology::A0) throw std::invalid_argument("compact experts require A0");
+    const int first = std::max(1,b.first_layer), end = b.end_layer;
+    for (auto& row : p.owner) row.fill(host);
+    p.gpu_slots = {};
+    p.topology = b.topology;
+    const size_t cap[] = {expert_cap_count(b,0),expert_cap_count(b,1)};
+    std::array<bool,moe_layers*experts> seen{};
+    std::array<std::vector<int>,moe_layers> hot;
+    std::vector<int> order;
+    // As in allocate_hot, bound GPU0 rank rotation by a global hot prefix.
+    // This is only an upper bound: never transfer capacity between cards.
+    size_t pool = room[0] > SIZE_MAX-room[1] ? SIZE_MAX : room[0]+room[1];
+    size_t slots = std::min(cap[0],seen.size())+std::min(cap[1],seen.size());
+    for (size_t j = 0; j < seen.size(); ++j) {
+        int id;
+        if (!(in >> id) || id < 0 || size_t(id) >= seen.size() || seen[id])
+            throw std::invalid_argument("invalid expert order");
+        seen[id] = true;
+        int l = id/experts;
+        if (l+1 < first || l+1 >= end) continue;
+        order.push_back(id);
+        if (slots && widths[l] <= pool && (widths[l] <= room[0] || widths[l] <= room[1])) {
+            hot[l].push_back(id%experts);
+            pool -= widths[l];
+            --slots;
+        }
+    }
+    if (!(in >> std::ws).eof()) throw std::invalid_argument("extra expert order data");
+    auto rem = room;
+    std::array<std::array<size_t,moe_layers>,2> used{};
+    auto assign = [&](int d, int l, int e) {
+        if (p.owner[l][e] != host || widths[l] > rem[d] || p.gpu_slots[d] >= cap[d] ||
+            used[d][l] >= b.expert_limit[d]) return;
+        rem[d] -= widths[l];
+        p.owner[l][e] = d;
+        ++used[d][l];
+        ++p.gpu_slots[d];
+    };
+    for (size_t rank = 0; rank < experts && p.gpu_slots[0] < cap[0]; ++rank)
+        for (int l = first-1; l < end-1; ++l)
+            if (rank < hot[l].size()) assign(0,l,hot[l][rank]);
+    // Consume residual budgets in profile order, including holes from
+    // whole-expert rounding or per-layer ceilings on either device.
+    for (int id : order) {
+        assign(1,id/experts,id%experts);
+        assign(0,id/experts,id%experts);
+    }
+    check_slots_variable(p,b,room,widths,first,end);
+}
+
+inline void plan_profile_variable(Placement& p, const Budget& b,
+                                  std::array<size_t,2> room,
+                                  const std::array<size_t,moe_layers>& widths) {
+    check_policy(b);
+    auto order = profile_order(b.profile_file,b.expert_profile);
+    plan_hot_variable(order,p,b,room,widths);
+    p.expert_profile = b.expert_profile;
+}
+
+inline void plan_stripe_variable(Placement& p, const Budget& b,
+                                 std::array<size_t,2> room,
+                                 const std::array<size_t,moe_layers>& widths) {
+    const int first = std::max(1,b.first_layer), end = b.end_layer;
+    for (auto& row : p.owner) row.fill(host);
+    size_t rem[2] = {room[0], room[1]};
+    size_t cap[2] = {expert_cap_count(b,0), expert_cap_count(b,1)};
+    size_t counts[2]{};
+    std::array<std::array<int,experts>,moe_layers> by_rank{};
+    for (const auto& [layer,ranks] : b.expert_rank)
+        for (int e = 0; e < experts; ++e) by_rank.at(layer-1).at(ranks[e]) = e;
+    for (int d : {0,1}) {
+        std::array<size_t,moe_layers> per{};
+        for (int rank = 0; rank < experts; ++rank) {
+            if (counts[d] >= cap[d]) break;
+            for (int l = first-1; l < end-1; ++l) {
+                int e = b.expert_rank.empty() ? rank : by_rank[l][rank];
+                if (p.owner[l][e] != host) continue;
+                if (counts[d] >= cap[d] || per[l] >= b.expert_limit[d]) continue;
+                size_t cost = widths[l];
+                if (cost > rem[d]) continue;
+                p.owner[l][e] = d;
+                rem[d] -= cost;
+                ++per[l];
+                ++counts[d];
+            }
+        }
+    }
+    p.gpu_slots = {counts[0], counts[1]};
+    if (b.expert_rank.empty() && end > first)
+        for (int d : {0,1}) p.gpu_experts[d] = counts[d]/size_t(end-first);
+    check_slots_variable(p,b,room,widths,first,end);
 }
 
 } // namespace hy4

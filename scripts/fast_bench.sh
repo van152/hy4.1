@@ -30,5 +30,12 @@ capacity=${3:-${HY4_MAX_CTX:-${HY4_CAPACITY:-4096}}}
 model=${HY4_MODEL:-${MODEL:-/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4}}
 [[ $target == /* ]] || target="$PWD/$target"
 [[ $model == /* ]] || model="$PWD/$model"
+# Compact expert views have a fixed placement for the life of the process.
+if [[ -f $model/gguf_experts.json && -z ${HY4_EXPERT_PROFILE:-} ]]; then
+    case $profile in
+        all|hard|code) export HY4_EXPERT_PROFILE=code_zh ;;
+        *) export HY4_EXPERT_PROFILE="$profile" ;;
+    esac
+fi
 number "$capacity" "$max_context" && (( capacity >= 2 )) || usage_error 'bad capacity'
 run_worker "$python" -m engine.server.bench "$target" "$model" "$profile" "$capacity"

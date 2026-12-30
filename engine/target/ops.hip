@@ -5,6 +5,8 @@
 #include "decode.hpp"
 #include <cfloat>
 #include "../kernels/unpack.hpp"
+#include <hip/hip_fp16.h>
+#include <cstring>
 
 namespace hy4::target {
 namespace {
@@ -825,3 +827,369 @@ void lora_add(const float* a, const float* b, float* mid, const float* x, float*
     lora_project_b<<<dim3((rows + 255) / 256, k), 256, 0, s>>>(b, mid, y, rows, rank);
 }
 } // namespace hy4::target
+
+// ---- Native compact GGUF expert kernels (Q2_K / Q3_K / IQ4_XS / Q4_K) ----
+namespace hy4 {
+namespace {
+
+__device__ __forceinline__ __half2 qh_bits(uint32_t u) {
+    return __half2(__builtin_bit_cast(_Float16_2, u));
+}
+__device__ __forceinline__ uint32_t qh_u32(__half2 h) {
+    return __builtin_bit_cast(uint32_t, h.data);
+}
+
+__device__ __forceinline__ uint16_t q_ld16(const uint8_t* p) {
+    return uint16_t(p[0] | (p[1] << 8));
+}
+
+// A lane reads eight bytes once, then takes four two-bit planes. Its
+// columns are 32 apart. Q3 blocks are 110 bytes: memcpy allows 2-byte alignment.
+struct alignas(16) QPack { __half2 v[4]; };
+template<int T>
+__device__ __forceinline__ void q_planes(const uint8_t* bp, int lane, QPack (&w)[4]) {
+    constexpr bool q3 = T == int(GQuant::Q3_K);
+    const int h = lane/4, off = (lane&3)*8;
+    uint2 q, hm{}, sc{};
+    unsigned high = 0;
+    __builtin_memcpy(&q, bp+(q3 ? 32 : 16)+32*h+off, 8);
+    if constexpr (q3) {
+        __builtin_memcpy(&hm, bp+off, 8);
+        __builtin_memcpy(&sc, bp+96, 8);
+        __builtin_memcpy(&high, bp+104, 4);
+    }
+    // Select even or odd scale bytes; the upper half uses the high nibbles.
+    unsigned ls = __builtin_amdgcn_perm(sc.y,sc.x,(off&16) ? 0x07050301 : 0x06040200) >> (4*h);
+    unsigned hs = (high >> (8*(off/16))) >> (4*h);
+    unsigned a[] = {q.x,q.y}, b[] = {hm.x >> (4*h),hm.y >> (4*h)};
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        __half2 scale, bias;
+        if constexpr (q3) {
+            int lo = (ls >> (8*j)) & 15, hi = (hs >> (16*(j&1)+2*(j>>1))) & 3;
+            scale = __float2half2_rn(__half2float(__ushort_as_half(q_ld16(bp+108)))*(lo+16*hi-32));
+        } else {
+            int s = bp[8*h+2*j+off/16];
+            scale = __float2half2_rn(__half2float(__ushort_as_half(q_ld16(bp+80)))*(s&15));
+            bias = __float2half2_rn(-__half2float(__ushort_as_half(q_ld16(bp+82)))*(s>>4));
+        }
+        #pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            unsigned z = (a[k] >> (2*j)) & 0x03030303u;
+            if constexpr (q3) z |= ((b[k] >> j) & 0x01010101u) << 2;
+            // FP16 codes -4..3 have zero low bytes. V_PERM uses one byte
+            // per selector, indexing operand two first. Selector 12 emits zero.
+            unsigned lut = __builtin_amdgcn_perm(0x42403c00u,q3 ? 0xbcc0c2c4u : 0x42403c00u,z);
+            auto lo = qh_bits(__builtin_amdgcn_perm(lut,lut,0x010c000c));
+            auto hi = qh_bits(__builtin_amdgcn_perm(lut,lut,0x030c020c));
+            if constexpr (q3) {
+                w[j].v[2*k] = __hmul2(lo,scale);
+                w[j].v[2*k+1] = __hmul2(hi,scale);
+            } else {
+                w[j].v[2*k] = __hfma2(lo,scale,bias);
+                w[j].v[2*k+1] = __hfma2(hi,scale,bias);
+            }
+        }
+    }
+}
+template<int R, int B, bool Down, int T>
+#if defined(__gfx906__)
+__global__ __launch_bounds__(128,3)
+#else
+__global__ __launch_bounds__(128)
+#endif
+void project_planes(MoE p, int first) {
+    const Job& j = p.jobs[first+blockIdx.y];
+    if (!j.count) return;
+    const auto e = p.qviews[j.expert];
+    constexpr int BB = gq_block_bytes(GQuant(T));
+    const int lane = threadIdx.x%8, row0 = (blockIdx.x*16+threadIdx.x/8)*R;
+    unsigned route[B];
+    #pragma unroll
+    for (int b = 0; b < B; ++b) route[b] = j.route[b < j.count ? b : 0];
+    float a[R][B]{}, u[R][B]{};
+    #pragma clang loop unroll(disable)
+    for (int blk = 0; blk < gq_blocks_per_row; ++blk) {
+        QPack g[R][4], v[R][4];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            int off = ((row0+r)*gq_blocks_per_row+blk)*BB;
+            q_planes<T>((Down ? e.down : e.gate)+off,lane,g[r]);
+            if constexpr (!Down) q_planes<T>(e.up+off,lane,v[r]);
+        }
+        #if defined(__gfx906__)
+        #pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            #pragma unroll
+            for (int b = 0; b < B; ++b) {
+        #else
+        #pragma unroll
+        for (int b = 0; b < B; ++b) {
+            #pragma unroll
+            for (int k = 0; k < 16; ++k) {
+        #endif
+                auto x = Down ? p.midh+route[b]*dim : p.xh+route[b]/routes*dim;
+                int col = blk*256+(lane/4)*128+(lane%4)*8+(k/4)*32;
+                auto z = reinterpret_cast<const QPack*>(x+col)->v[k%4];
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    a[r][b] = amd_mixed_dot(g[r][k/4].v[k%4],z,a[r][b],false);
+                    if constexpr (!Down) u[r][b] = amd_mixed_dot(v[r][k/4].v[k%4],z,u[r][b],false);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        int row = row0 + r;
+        #pragma unroll
+        for (int b=0;b<B;++b) {
+            float y = sum<8>(a[r][b]);
+            if constexpr (!Down) {
+                float up = sum<8>(u[r][b]);
+                y = fminf(y, 10.f);
+                y *= sigmoid(y) * fmaxf(-10.f, fminf(10.f, up));
+            }
+            if (!lane && b < j.count) {
+                int i = route[b]*dim+row;
+                if constexpr (Down) p.part[i] = y;
+                else p.midh[i] = __half_as_ushort(__float2half_rn(y));
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ void q4_scale_min(const uint8_t* q, int j, float d, float dm, float& ds, float& mn) {
+    int sc, m;
+    if (j < 4) { sc = q[j] & 63; m = q[j+4] & 63; }
+    else { sc = (q[j+4] & 15) | ((q[j-4] >> 6) << 4);
+           m = (q[j+4] >> 4) | ((q[j] >> 6) << 4); }
+    ds = d * float(sc); mn = dm * float(m);
+}
+struct alignas(16) QH2x4 { __half2 a, b, c, d; };
+
+template<int T>
+__device__ __forceinline__ void q_dec8_h2(const uint8_t* bp, int lane, const int8_t* qlut,
+        __half2& h0, __half2& h1, __half2& h2, __half2& h3) {
+
+    int lv = lane & 15;
+    if constexpr (T == int(GQuant::IQ4_XS)) {
+        int ib = lane >> 2;
+        int qtr = lv & 3;
+        int high = qtr >= 2, boff = (qtr & 1)*8;
+        float d = __half2float(__ushort_as_half(q_ld16(bp)));
+        uint16_t shh = q_ld16(bp + 2);
+        int ls = ((bp[4 + ib/2] >> (4*(ib&1))) & 15) | (((shh >> (2*ib)) & 3) << 4);
+        float dl = d * float(ls - 32);
+        const uint32_t* qp = reinterpret_cast<const uint32_t*>(bp + 8 + ib*16 + boff);
+        uint32_t qa = qp[0], qb = qp[1];
+        int ns = high ? 4 : 0;
+        float w0 = dl * float(int(qlut[(qa >> (ns + 0)) & 15]));
+        float w1 = dl * float(int(qlut[(qa >> (ns + 8)) & 15]));
+        float w2 = dl * float(int(qlut[(qa >> (ns + 16)) & 15]));
+        float w3 = dl * float(int(qlut[(qa >> (ns + 24)) & 15]));
+        float w4 = dl * float(int(qlut[(qb >> (ns + 0)) & 15]));
+        float w5 = dl * float(int(qlut[(qb >> (ns + 8)) & 15]));
+        float w6 = dl * float(int(qlut[(qb >> (ns + 16)) & 15]));
+        float w7 = dl * float(int(qlut[(qb >> (ns + 24)) & 15]));
+        h0 = __floats2half2_rn(w0, w1); h1 = __floats2half2_rn(w2, w3);
+        h2 = __floats2half2_rn(w4, w5); h3 = __floats2half2_rn(w6, w7);
+    } else if constexpr (T == int(GQuant::Q4_K)) {
+        int g = lane >> 2;
+        int step = g >> 1, high = g & 1, boff = (lv & 3)*8;
+        float d = __half2float(__ushort_as_half(q_ld16(bp)));
+        float dm = __half2float(__ushort_as_half(q_ld16(bp + 2)));
+        float ds, mn; q4_scale_min(bp + 4, g, d, dm, ds, mn);
+        const uint32_t* qp = reinterpret_cast<const uint32_t*>(bp + 16 + step*32 + boff);
+        uint32_t qa = qp[0], qb = qp[1];
+        uint32_t na = high ? ((qa >> 4) & 0x0f0f0f0fu) : (qa & 0x0f0f0f0fu);
+        uint32_t nb = high ? ((qb >> 4) & 0x0f0f0f0fu) : (qb & 0x0f0f0f0fu);
+        float w0 = ds * float((na >> 0) & 15) - mn;  float w1 = ds * float((na >> 8) & 15) - mn;
+        float w2 = ds * float((na >> 16) & 15) - mn; float w3 = ds * float((na >> 24) & 15) - mn;
+        float w4 = ds * float((nb >> 0) & 15) - mn;  float w5 = ds * float((nb >> 8) & 15) - mn;
+        float w6 = ds * float((nb >> 16) & 15) - mn; float w7 = ds * float((nb >> 24) & 15) - mn;
+        h0 = __floats2half2_rn(w0, w1); h1 = __floats2half2_rn(w2, w3);
+        h2 = __floats2half2_rn(w4, w5); h3 = __floats2half2_rn(w6, w7);
+    }
+
+}
+template<int R, int B, bool Down, int T>
+__global__ __launch_bounds__(128) void project_quant_h(MoE p, int first) {
+    __shared__ int8_t qlut[16];
+    if constexpr (T == int(GQuant::IQ4_XS)) {
+        if (threadIdx.x < 16) {
+            const int8_t t[16] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+            qlut[threadIdx.x] = t[threadIdx.x];
+        }
+        __syncthreads();
+    }
+    const Job& j = p.jobs[first + blockIdx.y];
+    if (!j.count) return;
+    const auto e = p.qviews[j.expert];
+    int group = threadIdx.x / 32, lane = threadIdx.x % 32;
+    int row0 = blockIdx.x*(4*R) + group*R;
+    int route[B];
+    #pragma unroll
+    for (int b=0;b<B;++b) route[b]=j.route[b<j.count?b:0];
+    constexpr int RB = gq_row_bytes(GQuant(T));
+    constexpr int BB = gq_block_bytes(GQuant(T));
+    float a[R][B]{}, u[R][B]{};
+    const __half* xh = reinterpret_cast<const __half*>(p.xh);
+    const __half* xmh = reinterpret_cast<const __half*>(p.midh);
+    #pragma clang loop unroll(disable)
+    for (int blk = 0; blk < gq_blocks_per_row; ++blk) {
+        __half2 gh[R][4], uh[R][4];
+
+        {
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                int row = row0 + r;
+                if constexpr (Down) {
+                    q_dec8_h2<T>(e.down + size_t(row)*RB + blk*BB, lane, qlut,
+                                      gh[r][0], gh[r][1], gh[r][2], gh[r][3]);
+                } else {
+                    q_dec8_h2<T>(e.gate + size_t(row)*RB + blk*BB, lane, qlut,
+                                      gh[r][0], gh[r][1], gh[r][2], gh[r][3]);
+                    q_dec8_h2<T>(e.up + size_t(row)*RB + blk*BB, lane, qlut,
+                                      uh[r][0], uh[r][1], uh[r][2], uh[r][3]);
+                }
+            }
+        }
+
+        int col = blk*256 + lane*8;
+        #pragma unroll
+        for (int b=0;b<B;++b) {
+            const __half* xp = Down ? xmh + route[b]*dim + col
+                                   : xh + (route[b]/routes)*dim + col;
+            const QH2x4 xv = *reinterpret_cast<const QH2x4*>(xp);
+            __half2 x0=xv.a, x1=xv.b, x2=xv.c, x3=xv.d;
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                a[r][b]=amd_mixed_dot(gh[r][0],x0,a[r][b],false);
+                a[r][b]=amd_mixed_dot(gh[r][1],x1,a[r][b],false);
+                a[r][b]=amd_mixed_dot(gh[r][2],x2,a[r][b],false);
+                a[r][b]=amd_mixed_dot(gh[r][3],x3,a[r][b],false);
+                if constexpr (!Down) {
+                    u[r][b]=amd_mixed_dot(uh[r][0],x0,u[r][b],false);
+                    u[r][b]=amd_mixed_dot(uh[r][1],x1,u[r][b],false);
+                    u[r][b]=amd_mixed_dot(uh[r][2],x2,u[r][b],false);
+                    u[r][b]=amd_mixed_dot(uh[r][3],x3,u[r][b],false);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        int row = row0 + r;
+        #pragma unroll
+        for (int b=0;b<B;++b) {
+            float y = sum<32>(a[r][b]);
+            if constexpr (!Down) {
+                float up = sum<32>(u[r][b]);
+                y = fminf(y, 10.f);
+                y *= sigmoid(y) * fmaxf(-10.f, fminf(10.f, up));
+            }
+            if (!lane && b < j.count) {
+                int i = route[b]*dim+row;
+                if constexpr (Down) p.part[i] = y;
+                else p.midh[i] = __half_as_ushort(__float2half_rn(y));
+            }
+        }
+    }
+}
+
+__global__ void q_convert_f32_half(const float* src, uint16_t* dst, int count4) {
+    int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= count4) return;
+    float4 v = *reinterpret_cast<const float4*>(src + size_t(i)*4);
+    uint2 out{qh_u32(__floats2half2_rn(v.x, v.y)), qh_u32(__floats2half2_rn(v.z, v.w))};
+    *reinterpret_cast<uint2*>(dst + size_t(i)*4) = out;
+}
+void q_convert_rows(const float* src, uint16_t* dst, size_t rows, hipStream_t stream) {
+    size_t count4 = rows*dim/4;
+    if (!count4) return;
+    q_convert_f32_half<<<(unsigned(count4)+255)/256,256,0,stream>>>(src,dst,int(count4));
+}
+void q_launch_type(int t) {
+    if (t < 1 || t > 4) throw std::invalid_argument("unsupported compact expert quant type");
+}
+
+// Reuse the FP32 mid arena: all routed half intermediates, then half input.
+// Each projection only reads the live routes written on the same stream.
+void q_prepare(MoE& p, int batch, hipStream_t stream) {
+    if (batch <= 0 || !p.mid || !p.qviews || p.qtype[0] != p.qtype[1])
+        throw std::invalid_argument("invalid compact projection");
+    for (auto t : p.qtype) q_launch_type(t);
+    static_assert(1+routes <= 2*routes);
+    p.midh = reinterpret_cast<uint16_t*>(p.mid);
+    auto xh = p.midh+size_t(batch)*routes*dim;
+    p.xh = xh;
+    q_convert_rows(p.x,xh,batch,stream);
+}
+
+template<int B, bool Down>
+void q_launch(MoE p, int first, int count, hipStream_t stream) {
+    if (!count) return;
+    constexpr int rows = Down ? 2 : 1;
+    dim3 grid(dim/(16*rows),count);
+    constexpr int wide = Down ? 4 : 2;
+    dim3 grid4(dim/(4*wide),count);
+    switch (GQuant(p.qtype[Down ? 2 : 0])) {
+    case GQuant::Q2_K: project_planes<rows,B,Down,1><<<grid,128,0,stream>>>(p,first); break;
+    case GQuant::Q3_K: project_planes<rows,B,Down,2><<<grid,128,0,stream>>>(p,first); break;
+    case GQuant::IQ4_XS: project_quant_h<wide,B,Down,3><<<grid4,128,0,stream>>>(p,first); break;
+    case GQuant::Q4_K: project_quant_h<wide,B,Down,4><<<grid4,128,0,stream>>>(p,first); break;
+    default: throw std::invalid_argument("unknown compact quant type");
+    }
+}
+
+template<bool Down>
+void q_pass(const Plan& host, MoE p, hipStream_t stream) {
+    auto& o = host.offsets;
+    q_launch<1,Down>(p,o[0],o[1]-o[0],stream);
+    q_launch<2,Down>(p,o[1],o[2]-o[1],stream);
+    q_launch<4,Down>(p,o[2],o[3]-o[2],stream);
+    q_launch<8,Down>(p,o[3],o[4]-o[3],stream);
+}
+__device__ inline void q_reduce_routes(MoE p, int i, unsigned active) {
+    int token = i / dim;
+    float acc = 0;
+    #pragma unroll
+    for (int rank = 0; rank < routes; ++rank) {
+        int r = token*routes + rank;
+        if (active & (1u << rank)) acc = fmaf(p.gains[r], p.part[r*dim + i%dim], acc);
+    }
+    p.out[i] = acc;
+}
+__global__ void q_combine(MoE p) {
+    q_reduce_routes(p, blockIdx.x*128 + threadIdx.x, ~0u);
+}
+__global__ void q_combine_local(MoE p, uint64_t lo, uint64_t hi) {
+    int i = blockIdx.x*128 + threadIdx.x, token = blockIdx.x/(dim/128);
+    uint64_t bits = token < 4 ? lo : hi;
+    q_reduce_routes(p, i, unsigned(bits >> (routes*(token%4))));
+}
+} // namespace
+
+void gpu_quant_tiles(MoE p, int count, hipStream_t stream) {
+    if (!count) return;
+    q_prepare(p,p.batch,stream);
+    q_launch<8,false>(p,0,count,stream);
+    q_launch<8,true>(p,0,count,stream);
+}
+
+void gpu_quant_moe(const Plan& host, MoE p, hipStream_t stream) {
+    q_prepare(p,host.batch,stream);
+    q_pass<false>(host,p,stream);
+    q_pass<true>(host,p,stream);
+    if (host.partial) {
+        uint64_t mask[2]{};
+        for (const Job& job : host.jobs)
+            for (int b = 0; b < job.count; ++b) {
+                int r = job.route[b];
+                mask[r/64] |= uint64_t(1) << (r%64);
+            }
+        q_combine_local<<<host.batch*dim/128,128,0,stream>>>(p,mask[0],mask[1]);
+    } else q_combine<<<host.batch*dim/128,128,0,stream>>>(p);
+}
+} // namespace hy4

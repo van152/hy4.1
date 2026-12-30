@@ -1,6 +1,7 @@
 #pragma once
 #include "../geometry.hpp"
 #include "../kernels/packed.hpp"
+#include "../kernels/gguf_q.hpp"
 
 #include <array>
 #include <atomic>
@@ -11,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <stdexcept>
 #include <vector>
 
 namespace hy4 {
@@ -42,8 +44,8 @@ private:
     size_t size_;
 };
 
-enum class DType { BF16, F32, F8_E4M3, I32, I64 };
-enum class Encoding { plain, int4_group128, fp8_block128, bf16_z0 };
+enum class DType { BF16, F32, F8_E4M3, I32, I64, GGUF_Q };
+enum class Encoding { plain, int4_group128, fp8_block128, bf16_z0, gguf_q };
 enum class Kind { hot, expert, engram };
 
 struct Tensor {
@@ -55,6 +57,7 @@ struct Tensor {
     Encoding encoding = Encoding::plain;
     std::string scale;          // paired BF16 tensor for compressed weights
     int expert_layer = 0;       // checkpoint layer 1..41 for expert values and scales
+    uint8_t gguf_type = 0;      // GQuant code for compact GGUF expert tensors
 };
 
 struct Table {
@@ -69,10 +72,23 @@ public:
     const auto& tensors() const { return tensors_; }
     const auto& tables() const { return tables_; }  // zero-based checkpoint layer
     const Tensor& at(const std::string& name) const { return tensors_.at(name); }
+    bool compact_experts() const { return compact_; }
+    std::array<uint8_t,3> expert_qtype(int layer) const {
+        if (layer < 1 || layer > moe_layers) throw std::out_of_range("expert layer");
+        return qtypes_.at(layer - 1);
+    }
+    static std::string expert_quant_name(int layer, int part) {
+        static constexpr const char* names[3] = {"gate_exps", "up_exps", "down_exps"};
+        if (layer < 1 || layer > moe_layers || part < 0 || part > 2)
+            throw std::out_of_range("compact expert tensor");
+        return "model.layers." + std::to_string(layer) + ".mlp.experts." + names[part];
+    }
 
 private:
     std::map<std::string, Tensor> tensors_;
     std::map<int, Table> tables_;
+    std::array<std::array<uint8_t,3>, moe_layers> qtypes_{};
+    bool compact_ = false;
 };
 
 struct Lookup {
@@ -116,7 +132,7 @@ struct Weight {
 };
 
 enum class Topology { A0, B25 };
-enum class ColdFormat { w4, mixedbit };
+enum class ColdFormat { w4, mixedbit, gguf_q };
 constexpr int split_layer = 25;
 constexpr int layer_device(Topology t, int layer) {
     return t == Topology::B25 && layer >= split_layer ? 1 : 0;
