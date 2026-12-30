@@ -2,7 +2,7 @@
 set -euo pipefail
 root=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 source "$root/engine/server/launch.sh"
-model=${MODEL:-/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4}
+model=${HY4_MODEL:-${MODEL:-/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4}}
 port=8080
 host=${HY4_HOST:-127.0.0.1}
 capacity=${HY4_MAX_CTX:-4096}
@@ -26,6 +26,10 @@ pass on the same load (no prefix reuse; not for benchmarking TTFT).
 HY4_AGENT=1 opts Q8 text thinking turns (>=2048 prompt tokens, any named profile)
 into matrix attention and a faster routed expert policy. Per-width graphs also
 apply to short fast-path text turns; HY4_GRAPH=0 disables graph capture.
+Native GGUF: --text-only --max-ctx 204800 --profile code with HY4_AGENT=1
+uses a calibrated Agent order and incremental KV continuation by default.
+HY4_AGENT_OPT=0 restores the previous native path; HY4_AGENT_CONTINUE=0
+keeps canonical bulk-tile history. --model overrides HY4_MODEL, then MODEL.
 HY4_SERVER_STATS=1 logs per-turn decode counters to stderr (no token IDs).
 selected_routes / active_routes: GPU0, VII, CPU after placement bias, before / after pruning.
 draft_hits / draft_rows: pure DFly acceptance excluding history splices and relaxed rounds.

@@ -168,6 +168,7 @@ struct Budget {
     std::array<size_t,2> base_slots{SIZE_MAX,SIZE_MAX};
     size_t kv_credit = 0; // GPU0 bytes already saved in gpu_reserve[0], not a second discount
     bool reinvest = true;
+    bool agent_heat = false; // separate native Agent order, never an L5 bank index
     // A0 prefix only. Library users requesting uniform columns keep them.
     bool partial_stripes = false;
     Topology topology = Topology::A0;

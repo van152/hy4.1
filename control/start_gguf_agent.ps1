@@ -1,0 +1,29 @@
+# PowerShell 7. One foreground worker on oak, one local SSH forward. No profile edits.
+[CmdletBinding()]
+param(
+    [ValidateRange(1024,65535)][int]$Port = 18941,
+    [ValidateRange(0,86400)][int]$TimeoutSeconds = 0,
+    [switch]$Canonical,
+    [switch]$Baseline
+)
+$ErrorActionPreference = "Stop"
+$forward = "127.0.0.1:${Port}:127.0.0.1:${Port}"
+$useFast = [int](-not $Baseline)
+$keepTail = [int](-not ($Canonical -or $Baseline))
+$root = "/mnt/z/aiproject/hy4-infra/wt/L82-gguf-speed"
+$python = "/mnt/z/aiproject/hy4-infra/.ref/l81/src/.venv/bin/python"
+# Run a bounded smoke under the SSH session leader instead of detaching a timeout under flock.
+if ($TimeoutSeconds) { $deadline = "timeout -k 5s $TimeoutSeconds " } else { $deadline = "" }
+$remote = @(
+    "cd $root && exec ${deadline}env PYTHON=$python HY4_TIMEOUT=0",
+    "HY4_SAFE_CORES=12 HY4_KV=q8_0 HY4_BF16_PACK=0 HY4_AGENT=1",
+    "HY4_AGENT_OPT=$useFast HY4_AGENT_CONTINUE=$keepTail HY4_SERVER_STATS=1",
+    "bash bin/hy4-server --model $root/var/Hy4.1-GSQ-RCO --text-only",
+    "--max-ctx 204800 --profile code --host 127.0.0.1 --port $Port"
+) -join " "
+Write-Host "OpenAI Chat Completions: http://127.0.0.1:$Port/v1   model: hy4.1-flash-gsq-rco"
+Write-Host "Wait for hy_v4 ready. Keep this window open. Ctrl+C stops the worker."
+# A remote PTY sends HUP to the worker group if the tunnel disappears.
+& ssh.exe -tt -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -L $forward oak-direct $remote
+if ($TimeoutSeconds -and $LASTEXITCODE -eq 124) { Write-Host "Smoke deadline reached."; return }
+if ($LASTEXITCODE -ne 0) { throw "SSH or HY4 worker exited with code $LASTEXITCODE" }

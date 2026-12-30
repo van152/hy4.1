@@ -3,7 +3,7 @@
 using namespace hy4;
 
 int main(int argc, char** argv) {
-    assert(argc == 2);
+    assert(argc == 2 || argc == 3);
     Budget b;
     b.profile_file = argv[1];
     b.expert_profile = "code_zh";
@@ -16,6 +16,26 @@ int main(int argc, char** argv) {
         plan_profile_variable(now,b,room,w);
         assert(now.owner == old.owner);
         assert(now.gpu_slots == old.gpu_slots);
+    }
+    if (argc == 3) {
+        Budget a;
+        a.expert_profile = "code";
+        a.profile_file = argv[2];
+        a.agent_heat = true;
+        a.cold_format = ColdFormat::gguf_q;
+        plan_profile_variable(now,a,{1162*expert_bytes,5456*expert_bytes},w);
+        assert(now.gpu_slots[0] == 1162 && now.gpu_slots[1] == 5456);
+        auto ids = profile_order(argv[2],"code",true);
+        int key;
+        for (int i = 0; i < 6618; ++i) {
+            assert(ids >> key);
+            assert(now.owner[key/experts][key%experts] != host);
+        }
+        // Neither the name nor the byte stream can be silently substituted.
+        try { profile_order(argv[2],"zh",true); assert(false); }
+        catch (const std::invalid_argument&) {}
+        try { profile_order(argv[1],"code",true); assert(false); }
+        catch (const std::runtime_error&) {}
     }
     // A skewed global order must not substitute colder layers for hot IDs.
     std::ostringstream text;

@@ -30,6 +30,13 @@ struct Layout {
     // an arbitrarily long generation; the rest extends the live SWA ring.
     bool prefix = false;
     static constexpr int angle_page = 4096, swa_layers = 30;
+    // Independent of the rotating device checkpoint: one host snapshot
+    // near the first Agent prompt, not a second copy of the whole KV.
+    static constexpr size_t anchor_bytes = swa_layers*runtime::window*kv_stride(KVFormat::bf16);
+    static constexpr int anchor_cut(int end) { return end < 2048 ? 0 : (end-64)/4*4; }
+    static constexpr int fallback(int keep, int saved, int anchor) {
+        return std::max(saved <= keep ? saved : 0,anchor <= keep ? anchor : 0);
+    }
     int spare_rows() const {
         if (!prefix || capacity <= angle_page) return 0;
         constexpr int bytes = swa_layers*kv_stride(KVFormat::bf16);

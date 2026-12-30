@@ -28,19 +28,22 @@ inline size_t profile_index(std::string_view name) {
     return it-std::begin(profile_names);
 }
 
-// Integrity guard for the exact L5 bank shipped by tracks/hotset/profiles.py.
+// The calibrated Agent order is separate: do not weaken or renumber the L5 bank.
 // Use the same validated permutation readers as user-supplied K1 orders.
-inline std::istringstream profile_order(const std::string& path, const std::string& name) {
+inline std::istringstream profile_order(const std::string& path, const std::string& name,
+                                        bool agent_heat = false) {
     constexpr size_t count = moe_layers*experts;
-    size_t start = profile_index(name)*count;
+    if (agent_heat && name != "code")
+        throw std::invalid_argument("Agent order requires code residency");
+    const size_t start = agent_heat ? 0 : profile_index(name)*count;
     std::ifstream in(path,std::ios::binary);
-    std::vector<unsigned char> bytes(std::size(profile_names)*count*2);
+    std::vector<unsigned char> bytes((agent_heat ? 1 : std::size(profile_names))*count*2);
     if (!in.read(reinterpret_cast<char*>(bytes.data()),bytes.size()) || in.peek() != EOF)
-        throw std::runtime_error("missing or invalid L5 profile bank: "+path);
+        throw std::runtime_error("missing or invalid expert profile bank: "+path);
     uint64_t hash = 14695981039346656037ULL;
     for (auto v : bytes) hash = (hash^v)*1099511628211ULL;
-    if (hash != 0x4419a06e99c0a201ULL)
-        throw std::runtime_error("L5 profile checksum mismatch: "+path);
+    if (hash != (agent_heat ? 0xe91106fc35c96325ULL : 0x4419a06e99c0a201ULL))
+        throw std::runtime_error("expert profile checksum mismatch: "+path);
     std::ostringstream order;
     for (size_t i = start; i < start+count; ++i)
         order << (bytes[2*i] | (bytes[2*i+1]<<8)) << ' ';
@@ -398,7 +401,9 @@ inline void plan_profile_variable(Placement& p, const Budget& b,
                                   std::array<size_t,2> room,
                                   const std::array<size_t,moe_layers>& widths) {
     check_policy(b);
-    auto order = profile_order(b.profile_file,b.expert_profile);
+    if (b.agent_heat && b.cold_format != ColdFormat::gguf_q)
+        throw std::invalid_argument("Agent order requires native GGUF experts");
+    auto order = profile_order(b.profile_file,b.expert_profile,b.agent_heat);
     plan_hot_variable(order,p,b,room,widths);
     p.expert_profile = b.expert_profile;
 }

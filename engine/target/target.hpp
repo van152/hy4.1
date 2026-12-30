@@ -38,6 +38,8 @@ struct Config {
     GreedyMode greedy = GreedyMode::host;
     bool overlap = false;
     bool prefix = false;
+    bool agent_fast = false;
+    bool agent_session = false; // retain only verified, exactly matched token history
 };
 
 class Target {

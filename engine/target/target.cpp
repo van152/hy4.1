@@ -127,13 +127,14 @@ struct Stage {
     const bool static_router = !std::getenv("HY4_PROMOTE_VII") &&
                                !std::getenv("HY4_COLD_RANK") && !std::getenv("HY4_SKETCH");
     bool matrix = false;
+    const int matrix_min;
 
     Stage(Weights weights, int n, Config cfg, int lo, int hi, Routing& routes,
           const std::shared_ptr<runtime::Engram>& io)
         : w(weights), first(lo), end(hi), queue(w.device),
           cache(w.c,n,cfg.chunk,cfg.format,lo,hi,cfg.prefix),
           ids(n > 2048 ? (hi-lo)*batch*2048 : 1),
-          memory(w,batch,lo,hi,io), routing(routes) {
+          memory(w,batch,lo,hi,io), routing(routes), matrix_min(cfg.agent_fast ? 2 : 5) {
         hipDeviceProp_t prop{};
         HY4_HIP(hipGetDeviceProperties(&prop,w.device));
         w.packed_scratch = a.splits.p;
@@ -174,7 +175,8 @@ struct Stage {
     }
 
     bool use_matrix(const Run& r) const {
-        return r.k >= 5 && !r.profile && !r.trace && matrix_decode();
+        // This must be constant across all replays of the same width graph.
+        return r.k >= matrix_min && !r.profile && !r.trace && matrix_decode();
     }
 
     void wide_linear(const Run& r, const string& path, const float* x, float* y, int rows, int cols) {
@@ -420,14 +422,14 @@ struct Target::Impl {
     std::shared_ptr<uint64_t> epoch = std::make_shared<uint64_t>(1);
     std::unique_ptr<HeadReadback> readback;
     Pinned scores{batch*sizeof(PhraseScore)};
-    bool overlap;
+    bool overlap, agent_session;
     int last = 0, chunk;
     Stage& tail() { return back ? *back : front; }
 
     Impl(Weights w, int n, PlacementFn place, RouteFn trace, Config cfg)
         : routing(w,std::move(place),std::move(trace)), io(std::make_shared<runtime::Engram>(w.c)),
           front(w,n,cfg,0,tail_device(w.m.placement().topology) ? split_layer : layers,routing,io),
-          history(front.cache.history), overlap(cfg.overlap), chunk(cfg.chunk) {
+          history(front.cache.history), overlap(cfg.overlap), agent_session(cfg.agent_session), chunk(cfg.chunk) {
         if (front.end == split_layer) {
             back = std::make_unique<Stage>(Weights{w.c,w.m,1},n,cfg,split_layer,layers,routing,io);
             bounce = std::make_unique<Pinned>(batch*4*width*sizeof(float));
@@ -559,12 +561,28 @@ vector<float> Target::prefill(const vector<int>& ids, bool final) {
     ++*impl_->epoch;
     impl_->last = 0;
     try {
-        if (impl_->bulk) {
-            if (final && front.cache.prefix_cache()) {
+        if (final && front.cache.prefix_cache()) {
+            DeviceGuard guard;
+            HY4_HIP(hipSetDevice(0));
+            front.cache.window_copy(length(),true);
+        }
+        // Keep one stable early checkpoint for retries and edits after a long
+        // tool result. The normal device snapshot follows the latest turn.
+        auto save_anchor = [&] {
+            if (!impl_->agent_session || !final || front.cache.anchor) return;
+            const int cut = Layout::anchor_cut(length());
+            if (cut && cut >= front.cache.oldest_window()) {
                 DeviceGuard guard;
                 HY4_HIP(hipSetDevice(0));
-                front.cache.window_copy(length(),true);
+                front.cache.window_copy(cut,true,true);
             }
+        };
+        // A tiny Agent suffix cannot amortize full cold prefill. The decode
+        // path already handles a causal K<=8 tail and its DFly handoff.
+        auto scope = DecodeScope::current;
+        const bool tip_decode = impl_->agent_session && final && length() >= 2048 &&
+                                ids.size() <= 128 && scope && scope->policy.agent;
+        if (impl_->bulk && !tip_decode) {
             prefill::LastRow row{front.a.mix.p,front.a.branch.p,{}};
             if (front.cache.capacity > 2048)
                 for (int i = 0; i < layers; ++i)
@@ -576,9 +594,10 @@ vector<float> Target::prefill(const vector<int>& ids, bool final) {
                 best(logits.data());
                 impl_->last = 1;
             }
+            save_anchor();
             return logits;
         }
-        // B25 keeps every layer on its owner. Only the terminal tile runs
+        // Each layer runs on its owner. Only the terminal tile runs
         // the head; its last physical row supplies the capture on the tail.
         front.cache.validate(ids);
         DeviceGuard guard;
@@ -598,9 +617,10 @@ vector<float> Target::prefill(const vector<int>& ids, bool final) {
             }
         }
         front.cache.high_water = std::max(front.cache.high_water,length());
+        save_anchor();
         return logits;
     } catch (...) {
-        if (impl_->back) impl_->drain();
+        impl_->drain();
         rewind(0);
         throw;
     }
@@ -658,7 +678,7 @@ bool Target::reusable(int n) const {
     if (!n || cache.capacity <= 4096 || n >= cache.high_water-max_batch) return true;
     // Only a group-aligned cut can discard the 12-row IndexPool carry.
     return cache.prefix_cache() && n%4 == 0 &&
-           (n >= cache.oldest_window() || n == cache.saved);
+           (n >= cache.oldest_window() || n == cache.saved || n == cache.anchor);
 }
 
 int Target::matched_prefix(const vector<int>& prompt) const {
@@ -666,10 +686,11 @@ int Target::matched_prefix(const vector<int>& prompt) const {
     int keep = 0, limit = std::min(length(),int(prompt.size())-1);
     while (keep < limit && cache.history[keep] == prompt[keep]) ++keep;
     if (cache.prefix_cache()) {
-        // Turbo projections and expert dispatch depend on tile shape.
-        // Only reuse complete tiles from the same absolute chunk lattice.
-        keep -= keep%impl_->chunk;
-        if (!reusable(keep)) return cache.saved <= keep ? cache.saved : 0;
+        // Canonical replay uses whole bulk tiles. Agent continuation keeps
+        // only the common, verified prefix, cut on a sealed IndexPool group.
+        // Beyond the rolling ring, use the newest valid checkpoint.
+        keep -= keep%(impl_->agent_session ? 4 : impl_->chunk);
+        if (!reusable(keep)) return Layout::fallback(keep,cache.saved,cache.anchor);
     }
     return reusable(keep) ? keep : 0;
 }
@@ -682,12 +703,13 @@ void Target::rewind(int n) {
         else if (n < cache.oldest_window()) {
             DeviceGuard guard;
             HY4_HIP(hipSetDevice(0));
-            cache.window_copy(n,false);
+            cache.window_copy(n,false,n == cache.anchor && n != cache.saved);
         } else if (n < cache.high_water-max_batch) {
             cache.ring_floor = cache.oldest_window();
             cache.high_water = n+max_batch;
         }
         if (n < cache.saved) cache.saved = 0;
+        if (n < cache.anchor) cache.anchor = 0;
     }
     ++*impl_->epoch;
     impl_->last = std::max(0,impl_->last-(length()-n));

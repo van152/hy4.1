@@ -8,6 +8,7 @@ post_first_tok_s includes all native blocks after token one, including EOS;
 selected_routes and active_routes are [GPU0, VII, CPU] before/after pruning.
 """
 import argparse
+import ast
 import asyncio
 import json
 import os
@@ -124,6 +125,17 @@ async def turn(worker, codec, messages, name, limit, reuse):
         messages.append(dict(role="tool", tool_call_id=call["id"], content="Tool execution skipped (replay)."))
     han = sum("\u4e00" <= c <= "\u9fff" for c in message.get("reasoning_content", ""))
     ok = ok and thinking > 1
+    if name == "python" and ok:
+        # Never execute model output. A nonempty but malformed program is a failure.
+        try:
+            tree = ast.parse(message["content"])
+            compile(tree, "<agent answer>", "exec")
+            ok = (len(tree.body) == 1 and isinstance(tree.body[0], ast.FunctionDef)
+                  and tree.body[0].name == "unique" and len(tree.body[0].args.args) == 1
+                  and tree.body[0].args.args[0].arg == "items"
+                  and any(isinstance(n, ast.Return) for n in ast.walk(tree.body[0])))
+        except (SyntaxError, ValueError):
+            ok = False
     print(json.dumps(dict(case=name, profile=worker.profile, prompt=len(prompt), cached=cached,
                           output=count, thinking=thinking, thinking_han=han, finish=reason, ok=ok,
                           ttft_s=round(first-start, 3), decode_s=round(end-first, 3),

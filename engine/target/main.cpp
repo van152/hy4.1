@@ -7,6 +7,7 @@
 #include "../server/worker.hpp"
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <numeric>
@@ -619,14 +620,28 @@ int main(int argc, char** argv) try {
     if (agent && string(agent) != "0" && string(agent) != "1")
         throw std::invalid_argument("HY4_AGENT: 0 | 1");
     const bool agent_mode = agent && string(agent) == "1";
+    const char* opt_agent = std::getenv("HY4_AGENT_OPT");
+    if (opt_agent && string(opt_agent) != "0" && string(opt_agent) != "1")
+        throw std::invalid_argument("HY4_AGENT_OPT: 0 | 1");
+    // A long native code worker can use the Agent-specific heat order. An
+    // explicit bank, other profiles, K1 checks and W4 keep their old policy.
+    const bool agent_fast = agent_mode && catalog.compact_experts() && stack && text_worker &&
+                            cap > 128*1024 && cfg.format == KVFormat::q8_0_v1 && threads == 12 &&
+                            budget.expert_profile == "code" && !std::getenv("HY4_PROFILE_FILE") &&
+                            (!opt_agent || string(opt_agent) == "1");
+    if (agent_fast) {
+        budget.agent_heat = cfg.agent_fast = true;
+        budget.profile_file = (std::filesystem::path(budget.profile_file).parent_path()/
+                               "agent.bin").string();
+    }
     const char* backbone = std::getenv("HY4_BACKBONE");
+    if (!backbone && agent_fast) backbone = "fp6";
     if (backbone && string(backbone) != "off" && string(backbone) != "fp6")
         throw std::invalid_argument("HY4_BACKBONE: off | fp6");
-    // Placement is fixed at load time. Long tool turns regressed under FP6;
-    // keep the original projections for the entire Agent session.
-    if (backbone && string(backbone) == "fp6" && agent_mode)
+    // Only the calibrated compact Agent profile opts in to FP6.
+    if (backbone && string(backbone) == "fp6" && agent_mode && !agent_fast)
         std::cerr << "hy4 agent: keeping native backbone\n";
-    if (backbone && string(backbone) == "fp6" && !agent_mode) {
+    if (backbone && string(backbone) == "fp6" && (!agent_mode || agent_fast)) {
         hipDeviceProp_t prop{};
         HY4_HIP(hipGetDeviceProperties(&prop,0));
         if (std::strncmp(prop.gcnArchName,"gfx1201",7))
@@ -653,7 +668,9 @@ int main(int argc, char** argv) try {
     budget.partial_stripes = true;
     budget.omit_vision = true;
     budget.omit_draft = !speculative;
-    budget.gpu_overhead = 512*MiB;
+    // The 2K pipe borrows 128 MiB of the lazy driver allowance on oak.
+    // Both physical per-device and READY reserves still apply.
+    budget.gpu_overhead = agent_fast ? 384*MiB : 512*MiB;
     if (const char* path = std::getenv("HY4_RANKS")) {
         std::ifstream file(path);
         for (int l = 1; l < layers; ++l)
@@ -679,7 +696,7 @@ int main(int argc, char** argv) try {
     if (long_text && cap > 128*1024 && stack && !std::getenv("HY4_CHUNK") &&
         (!turbo || string(turbo) == "1")) {
         const bool grouped = cfg.policy != prefill::Policy::stream && cold::prefill_policy().up_rows;
-        if (auto_slots && catalog.compact_experts()) cfg.chunk = prefill::device_rows;
+        if (auto_slots && catalog.compact_experts()) cfg.chunk = (agent_fast ? 2 : 1)*prefill::device_rows;
         else if (auto_slots) cfg.chunk = grouped ? 2*prefill::device_rows : 512;
         // Fixed residency need not force 128-row prefill. Stay below the
         // wide-batch DSA and route-trimming threshold for agent prompts.
@@ -691,6 +708,16 @@ int main(int argc, char** argv) try {
     layout.prefix = text_worker && !check_worker && topo == Topology::A0 &&
                     cfg.format == KVFormat::q8_0_v1 && cfg.chunk && cfg.chunk%4 == 0;
     cfg.prefix = layout.prefix = layout.spare_rows() >= runtime::window;
+    // Incremental Agent mode keeps the accepted KV tail. Do not advertise
+    // canonical bulk history tiles (or accept cache commands) in this mode.
+    cfg.agent_session = agent_fast && cfg.prefix;
+    if (auto arg = std::getenv("HY4_AGENT_CONTINUE")) {
+        if (string(arg) == "0") cfg.agent_session = false;
+        else if (string(arg) != "1" || !cfg.agent_session)
+            throw std::invalid_argument("HY4_AGENT_CONTINUE=1 requires a prefix-capable native agent session");
+    }
+    if (cfg.agent_session) budget.extra_host_bytes += Layout::anchor_bytes;
+    const bool canonical = cfg.prefix && !cfg.agent_session;
     if (auto_slots && budget.cold_format != ColdFormat::gguf_q) {
         if (oak_text && cap == 4096) budget.base_slots = {budget.pack_fp6 ? 1460u : 1250u,4150};
         if (oak_text && cap == 32768) budget.base_slots = {1280,4150};
@@ -746,7 +773,9 @@ int main(int argc, char** argv) try {
          << R"(,"load_jobs":)" << p.load.jobs << R"(,"load_spans":)" << p.load.spans
          << R"(,"cores":)" << threads << R"(,"load_cores":)" << cores.count << R"(,"lc_beam":)" << beam
          << R"(,"leaf_swap":)" << leaf << R"(,"capacity":)" << cap << R"(,"chunk":)" << cfg.chunk
-         << R"(,"prefix_chunk":)" << (cfg.prefix ? cfg.chunk : 0)
+         << R"(,"prefix_chunk":)" << (canonical ? cfg.chunk : 0)
+         << R"(,"agent_heat":)" << budget.agent_heat
+         << R"(,"agent_continue":)" << cfg.agent_session
          << R"(,"cache_bytes":)" << layout.cache()
          << R"(,"full_prefill":true,"vision":)" << (worker && !text_worker ? "true" : "false")
          << R"(,"veff":")" << (online ? (span ? "span" : "online") : "legacy") << '"'
@@ -808,6 +837,7 @@ int main(int argc, char** argv) try {
                     const bool thinking = agent_mode && oak_text && ids.size() >= 2048 && ids.back() == 120029;
                     workload = thinking ? "agent" : hints.classify(ids,words);
                     opt.policy = policy_for(workload,oak_text,p.gpu_slots[0] < 1024 && !lora0.active);
+                    opt.policy.agent_heat = agent_fast && thinking;
                     // Let the VII carry more routes on expanded Z0 placements.
                     // Keep the local bias on cached Agent follow-ups.
                     const bool expanded = oak_text && cap == 4096 && p.z0_savings && p.fp6_savings &&
@@ -911,7 +941,7 @@ int main(int argc, char** argv) try {
                 }
                 return result;
             },std::cin,cout,[&](const string& name) { return target.morph(model,name); },
-               !text_worker,reference,cfg.prefix);
+               !text_worker,reference,canonical);
             return 0;
         }
         // CLI only: advance a long prompt across watchdog windows. Never

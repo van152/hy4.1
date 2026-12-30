@@ -8,7 +8,7 @@ CPU := $(FLAGS) -mavx2 -mfma -fopenmp -D__HIP_PLATFORM_AMD__ -isystem $(ROCM)/in
 kernels := $(addprefix ../kernels/build/,fp8.o ihc.o indexer.o mla.o moe.o moe_avx2.o moe_q_avx2.o cold_mixedbit.o)
 objects := build/target.o build/spec.o build/routing.o build/memory.o build/ops.o build/prefill.o build/dispatch.o build/turbo.o
 
-.PHONY: all deps cpu-check
+.PHONY: all deps cpu-check agent-check
 all: build/target build/safe
 
 # Must run before the exec of libgomp-linked binaries.
@@ -21,6 +21,13 @@ cpu-check: build/test_profiles build/profiles.bin build/test_decode build/test_k
 	./build/test_greedy
 	./build/test_overlap
 	./build/test_profiles build/profiles.bin
+
+agent-check: build/check_agent build/check_compact build/profiles.bin build/agent.bin
+	./build/check_agent
+	./build/check_compact build/profiles.bin build/agent.bin
+
+build/check_agent: check_agent.cpp decode.hpp layout.hpp | build
+	$(CXX) $(FLAGS) -MMD -MP $< -o $@
 
 # Simulate delayed DMA only for this host test; never expose the mock
 # include path to the HIP build.
@@ -74,6 +81,9 @@ build/ops.o: ops.hip ops.hpp greedy.hpp state.hpp ../runtime/proposal.hpp ../run
 build/libtarget.a: $(objects)
 	$(AR) rcs $@ $^
 
+build/agent.bin: ../../tracks/hotset/agent.bin | build
+	cp $< $@
+
 build/profiles.bin: ../../tracks/hotset/profiles.bin | build
 	cp $< $@
 
@@ -89,7 +99,7 @@ build/check_compact: ../core/check_compact.cpp ../core/expert_plan.hpp ../core/t
 build/check_quant: build/check_quant.o build/ops.o deps
 	hipcc $(ARCH) build/check_quant.o build/ops.o $(kernels) ../runtime/build/libhy4_runtime.a ../core/build/libhy4_tier.a -lgomp -l:libjansson.so.4 -pthread -o $@
 
-build/target: build/main.o build/libtarget.a build/profiles.bin deps
+build/target: build/main.o build/libtarget.a build/profiles.bin build/agent.bin deps
 	hipcc $(ARCH) build/main.o build/libtarget.a $(kernels) ../runtime/build/libhy4_runtime.a ../core/build/libhy4_tier.a \
 	    -lgomp -l:libjansson.so.4 -pthread -o $@
 

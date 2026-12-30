@@ -3,6 +3,7 @@
 #include "state.hpp"
 #include "../kernels/moe.hpp"
 #include "../runtime/hybrid.hpp"
+#include <algorithm>
 #include <chrono>
 #include <functional>
 
@@ -70,6 +71,17 @@ struct DecodePolicy {
     float auto_prune = 0;
     runtime::DraftMode draft_mode = runtime::DraftMode::standard;
     int wide_warmup = 6;
+    bool agent_heat = false;
+
+    // A turn may end reasoning in the middle of a verified block. Adjust
+    // subsequent routing only, never on a rejected draft or the prompt.
+    void committed(const int* ids, int n) {
+        constexpr int end_think = 120030;
+        if (!agent_heat || std::find(ids,ids+n,end_think) == ids+n) return;
+        local = .11f; peer = .05f; cold = .28f; tail = .32f;
+        unrestricted = 12; reuse = 0;
+        agent_heat = false;
+    }
 };
 
 // The launcher owns one synchronous decode at a time. Routing and score
@@ -360,6 +372,7 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         if (end == prompt.size()) output.push_back(ids.back());
         if (!publish(int(output.size()))) return result;
     }
+    scope.policy.committed(output.data(),int(output.size()));
     runtime::SuffixIndex history;
     history.reset(prompt.data(),int(prompt.size()));
     result.prefill_us = us(started);
@@ -508,6 +521,7 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         output.push_back(r.predictions[r.committed-1]);
         if (target.length() != int(prompt.size()+output.size()-1) || target.length() != history.size())
             throw std::logic_error("broken speculative prefix");
+        scope.policy.committed(output.data()+output.size()-r.committed,r.committed);
         r.wall_us = us(begin);
         forecast.observe(r,opt.online_width);
         if (opt.wall_width) {

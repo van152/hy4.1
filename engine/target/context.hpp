@@ -80,7 +80,8 @@ struct Context {
     vector<int> history;
     int high_water = 0;
     int angle_rows, angle_base = 0, window_rows;
-    int saved = 0, ring_floor = 0;
+    int saved = 0, ring_floor = 0, anchor = 0;
+    vector<std::byte> anchor_window;
     Image image;
 
     bool prefix_cache() const { return angle_rows < capacity; }
@@ -91,24 +92,38 @@ struct Context {
 
     // A checkpoint is always a group boundary, so no projected-key carry
     // is needed. Pooled groups and MLA before it are immutable and linear.
-    void window_copy(int end, bool save) {
+    void window_copy(int end, bool save, bool host_anchor = false) {
+        if (host_anchor) {
+            if (format != KVFormat::q8_0_v1 || end < runtime::window || end%4 ||
+                (save ? end < oldest_window() : end != anchor))
+                throw std::logic_error("invalid Agent window checkpoint");
+            if (save) anchor_window.resize(Layout::anchor_bytes);
+        }
+        size_t offset = 0;
         int count = std::min(end,runtime::window);
         for (const auto& l : layer) {
             if (l->dsa) continue;
             size_t stride = kv_stride(l->format);
+            if (host_anchor && offset + count*stride > anchor_window.size())
+                throw std::logic_error("invalid Agent window size");
             int slot = (end-count)%l->rows;
             auto copy = [&](int from, int to, int n) {
                 if (!n) return;
                 auto ring = l->data.p+from*stride;
-                auto backup = l->data.p+(l->rows+to)*stride;
-                HY4_HIP(hipMemcpy(save ? backup : ring,save ? ring : backup,
-                                  n*stride,hipMemcpyDeviceToDevice));
+                auto backup = host_anchor ? anchor_window.data()+offset+to*stride :
+                                            l->data.p+(l->rows+to)*stride;
+                auto kind = !host_anchor ? hipMemcpyDeviceToDevice :
+                            save ? hipMemcpyDeviceToHost : hipMemcpyHostToDevice;
+                HY4_HIP(hipMemcpy(save ? backup : ring,save ? ring : backup,n*stride,kind));
             };
             int first = std::min(count,l->rows-slot);
             copy(slot,0,first);
             copy(0,first,count-first);
+            offset += count*stride;
         }
-        if (save) saved = end;
+        if (host_anchor && offset != anchor_window.size())
+            throw std::logic_error("incomplete Agent window");
+        if (save) (host_anchor ? anchor : saved) = end;
         else {
             ring_floor = end;
             high_water = end+max_batch; // no projected keys preceding the cut
