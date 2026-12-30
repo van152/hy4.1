@@ -22,12 +22,18 @@ cpu-check: build/test_profiles build/profiles.bin build/test_decode build/test_k
 	./build/test_overlap
 	./build/test_profiles build/profiles.bin
 
-agent-check: build/check_agent build/check_compact build/profiles.bin build/agent.bin
+agent-check: build/check_agent build/check_agent_cold build/check_compact build/profiles.bin build/agent.bin
 	./build/check_agent
+	OMP_NUM_THREADS=4 ./build/check_agent_cold
 	./build/check_compact build/profiles.bin build/agent.bin
 
 build/check_agent: check_agent.cpp decode.hpp layout.hpp | build
 	$(CXX) $(FLAGS) -MMD -MP $< -o $@
+
+# Standalone CPU check: do not depend on the HIP library or the recursive
+# build/target make, which may run concurrently with agent-check.
+build/check_agent_cold: check_agent_cold.cpp ../kernels/moe_q_avx2.cpp ../kernels/moe.hpp ../kernels/gguf_q.hpp ../geometry.hpp | build
+	$(CXX) $(FLAGS) -mavx2 -mfma -mf16c -mtune=znver2 -fopenmp $< ../kernels/moe_q_avx2.cpp -o $@
 
 # Simulate delayed DMA only for this host test; never expose the mock
 # include path to the HIP build.

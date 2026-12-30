@@ -11,6 +11,9 @@
 namespace hy4 {
 namespace {
 inline float half_to_float(uint16_t h) {
+#ifdef __F16C__
+    return _cvtsh_ss(h);
+#else
     uint32_t s = uint32_t(h & 0x8000u) << 16;
     uint32_t e = (h >> 10) & 31u, m = h & 1023u;
     if (e == 0) {
@@ -22,6 +25,7 @@ inline float half_to_float(uint16_t h) {
         float f; uint32_t u = s | 0x7f800000u | (m << 13); std::memcpy(&f,&u,4); return f;
     }
     float f; uint32_t u = s | ((e + 112u) << 23) | (m << 13); std::memcpy(&f,&u,4); return f;
+#endif
 }
 
 inline void deq_q2(const uint8_t* blk, float* w) {
@@ -172,28 +176,36 @@ inline float hsum(__m256 a) {
     return _mm_cvtss_f32(_mm_add_ss(b,_mm_shuffle_ps(b,b,0x55)));
 }
 
-template<int B>
-inline void dot_row(const float* w, const float* const* xs, float* out) {
-    #pragma GCC unroll 8
-    for (int b0 = 0; b0 < B; b0 += 2) {
-        __m256 a0[4]{}, a1[4]{};
-        for (int k = 0; k < dim; k += 32) {
-            #pragma GCC unroll 4
-            for (int u = 0; u < 4; ++u) {
-                __m256 wv = _mm256_loadu_ps(w + k + u*8);
-                a0[u] = _mm256_fmadd_ps(wv, _mm256_loadu_ps(xs[b0] + k + u*8), a0[u]);
-                if (b0 + 1 < B)
-                    a1[u] = _mm256_fmadd_ps(wv, _mm256_loadu_ps(xs[b0+1] + k + u*8), a1[u]);
-            }
-        }
-        __m256 s0 = _mm256_add_ps(_mm256_add_ps(a0[0], a0[1]), _mm256_add_ps(a0[2], a0[3]));
-        out[b0] = hsum(s0);
-        if (b0 + 1 < B) {
-            __m256 s1 = _mm256_add_ps(_mm256_add_ps(a1[0], a1[1]), _mm256_add_ps(a1[2], a1[3]));
-            out[b0+1] = hsum(s1);
+// Three simultaneous dots use 12 YMM accumulators. Preserve the four-way
+// reduction used by the fused K1/K2 kernels, including the order of adds.
+template<int N>
+inline void dot_strip(const float* w, const float* const* xs, float* out) {
+    static_assert(N >= 1 && N <= 3);
+    __m256 acc[N][4]{};
+    for (int k = 0; k < dim; k += 32) {
+        #pragma GCC unroll 4
+        for (int u = 0; u < 4; ++u) {
+            const __m256 v = _mm256_load_ps(w+k+8*u);
+            #pragma GCC unroll 3
+            for (int b = 0; b < N; ++b)
+                acc[b][u] = _mm256_fmadd_ps(v,_mm256_loadu_ps(xs[b]+k+8*u),acc[b][u]);
         }
     }
+    #pragma GCC unroll 3
+    for (int b = 0; b < N; ++b) {
+        auto s0 = _mm256_add_ps(acc[b][0],acc[b][1]);
+        auto s1 = _mm256_add_ps(acc[b][2],acc[b][3]);
+        out[b] = hsum(_mm256_add_ps(s0,s1));
+    }
 }
+
+inline void dot_rows(const float* w, const float* const* xs, float* out, int n) {
+    int b = 0;
+    for (; b+3 <= n; b += 3) dot_strip<3>(w,xs+b,out+b);
+    if (n-b == 2) dot_strip<2>(w,xs+b,out+b);
+    if (n-b == 1) dot_strip<1>(w,xs+b,out+b);
+}
+
 template<int T, int B>
 inline void row_dot_fused(const uint8_t* row, const float* const* xs, float* out) {
     constexpr int BB = T == int(GQuant::Q2_K) ? 84 : 110;
@@ -423,7 +435,7 @@ void panel_q(MoE p, const Job& j, int start, int stop) {
             if (t == uint8_t(GQuant::Q3_K)) return row_dot_fused<int(GQuant::Q3_K),B>(src,xs,dst);
         }
         deq_row(src,t,w);
-        dot_row<B>(w,xs,dst);
+        dot_rows(w,xs,dst,B);
     };
     for (int row = start; row < stop; ++row) {
         float a[B], u[B];
@@ -447,6 +459,66 @@ void panel_q(MoE p, const Job& j, int start, int stop) {
                 p.mid[j.route[b]*dim + row] = gate/(1.f+std::exp(-gate))*std::clamp(u[b],-10.f,10.f);
             }
         }
+    }
+}
+
+// Jobs belonging to one expert are consecutive. Instead of unpacking the
+// same row once per eight routes, share it across a bounded run of jobs.
+// No expanded matrix or repacked expert. Inputs and stores retain the
+// original token/rank addressing, including partial jobs and sparse masks.
+template<bool Down>
+void grouped_panel(MoE p, int first, int end, int row0, int row1) {
+    constexpr int jobs_per_strip = 12, cap = jobs_per_strip*max_batch;
+    alignas(32) float w[dim];
+    float gate[cap], up[cap];
+    const float* xs[cap];
+    float* dest[cap];
+    const auto e = p.qviews[p.jobs[first].expert];
+    const auto t = Down ? p.qtype[2] : p.qtype[0];
+    const int stride = gq_row_bytes(GQuant(t));
+    const int up_stride = gq_row_bytes(GQuant(p.qtype[1]));
+    for (int base = first; base < end; base += jobs_per_strip) {
+        int count = 0;
+        for (int j = base; j < std::min(base+jobs_per_strip,end); ++j) {
+            const auto& job = p.jobs[j];
+            for (int k = 0; k < job.count; ++k) {
+                const int r = job.route[k];
+                xs[count] = Down ? p.mid+r*dim : p.x+(r/routes)*dim;
+                dest[count++] = (Down ? p.part : p.mid)+r*dim;
+            }
+        }
+        for (int row = row0; row < row1; ++row) {
+            deq_row((Down ? e.down : e.gate)+size_t(row)*stride,t,w);
+            dot_rows(w,xs,gate,count);
+            if constexpr (!Down) {
+                deq_row(e.up+size_t(row)*up_stride,p.qtype[1],w);
+                dot_rows(w,xs,up,count);
+            }
+            for (int b = 0; b < count; ++b) {
+                float v = gate[b];
+                if constexpr (!Down) {
+                    v = std::min(10.f,v);
+                    v = v/(1.f+std::exp(-v))*std::clamp(up[b],-10.f,10.f);
+                }
+                dest[b][row] = v;
+            }
+        }
+    }
+}
+
+template<bool Down>
+void grouped_pass(MoE p, const std::vector<int>& offsets) {
+    constexpr int block = 64, per_expert = dim/block;
+    const int tasks = (int(offsets.size())-1)*per_expert;
+    #pragma omp for schedule(dynamic,2)
+    for (int i = 0; i < tasks; ++i) {
+        const int e = i/per_expert, row = i%per_expert*block;
+        const int first = offsets[e], end = offsets[e+1];
+        if (first == end) continue;
+        const Job& j = p.jobs[first];
+        if (first+1 == end && j.count == 1) panel_q<1,Down>(p,j,row,row+block);
+        else if (first+1 == end && j.count == 2) panel_q<2,Down>(p,j,row,row+block);
+        else grouped_panel<Down>(p,first,end,row,row+block);
     }
 }
 
@@ -510,34 +582,10 @@ void cpu_moe_q(const Plan& plan, MoE p) {
 }
 
 void cpu_grouped_q(MoE p, const std::vector<int>& offsets, const uint16_t* mask, int batch) {
-    constexpr int block = 64;
-    int tasks = (int(offsets.size())-1)*(dim/block);
     #pragma omp parallel
     {
-        for (bool down : {false,true}) {
-            #pragma omp for schedule(dynamic,2)
-            for (int i = 0; i < tasks; ++i) {
-                int e = i/(dim/block), row = i%(dim/block)*block;
-                for (int j = offsets[e]; j < offsets[e+1]; ++j) {
-                    const Job& job = p.jobs[j];
-                    auto run = [&](auto size) {
-                        constexpr int b = decltype(size)::value;
-                        if (down) panel_q<b,true>(p,job,row,row+block);
-                        else panel_q<b,false>(p,job,row,row+block);
-                    };
-                    switch (job.count) {
-                        case 1: run(std::integral_constant<int,1>{}); break;
-                        case 2: run(std::integral_constant<int,2>{}); break;
-                        case 3: run(std::integral_constant<int,3>{}); break;
-                        case 4: run(std::integral_constant<int,4>{}); break;
-                        case 5: run(std::integral_constant<int,5>{}); break;
-                        case 6: run(std::integral_constant<int,6>{}); break;
-                        case 7: run(std::integral_constant<int,7>{}); break;
-                        default: run(std::integral_constant<int,8>{});
-                    }
-                }
-            }
-        }
+        grouped_pass<false>(p,offsets);
+        grouped_pass<true>(p,offsets);
         #pragma omp for nowait
         for (int t = 0; t < batch; ++t) {
             auto y = p.out+t*dim;

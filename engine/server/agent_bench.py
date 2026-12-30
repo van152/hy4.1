@@ -4,6 +4,8 @@ The default is one cold bash turn (including thinking). Use --cases hello,
 --cases python or --cases read for independent measurements. For a conversation,
 use --cases hello bash python read; a cache miss may exceed the launcher's 120 s.
 Set HY4_BASE_SLOTS='' for auto placement. Tool commands are never executed.
+ttft_s includes reasoning. first_text_s excludes reasoning and whitespace;
+tool_ready_s starts at dispatch and stops only after envelope validation.
 post_first_tok_s includes all native blocks after token one, including EOS;
 selected_routes and active_routes are [GPU0, VII, CPU] before/after pruning.
 """
@@ -94,11 +96,11 @@ async def turn(worker, codec, messages, name, limit, reuse):
         raise ValueError("prompt + output exceeds capacity")
     parser = Parser(chat)
     count = cached = thinking = 0
-    first = None
+    first = first_text = None
     finish = "length"
 
     async def consume(hit, ids):
-        nonlocal cached, first, count, thinking, finish
+        nonlocal cached, first, first_text, count, thinking, finish
         cached = hit
         if ids and first is None:
             first = perf_counter()
@@ -108,13 +110,19 @@ async def turn(worker, codec, messages, name, limit, reuse):
                 finish = "stop"
                 break
             thinking += parser.state == "reasoning_content"
-            parser.feed(codec.piece(token))
+            for delta in parser.feed(codec.piece(token)):
+                if first_text is None and delta.get("content", "").strip():
+                    first_text = perf_counter()
         return True
 
     start = perf_counter()
     await worker.run(prompt, limit, reuse, consume)
     end = perf_counter()
     _, reason, message = parser.finish(finish)
+    ready = perf_counter()
+    # The UTF-8 decoder can buffer the first displayable character until finish.
+    if first_text is None and (message.get("content") or "").strip():
+        first_text = ready
     calls = [c["function"] for c in message.get("tool_calls", [])]
     expected = {"bash": {"command": "git status -sb"}, "read": {"path": "engine/server/parser.py"}}
     ok = (reason == "stop" and bool(message["content"].strip()) if name not in expected
@@ -139,6 +147,8 @@ async def turn(worker, codec, messages, name, limit, reuse):
     print(json.dumps(dict(case=name, profile=worker.profile, prompt=len(prompt), cached=cached,
                           output=count, thinking=thinking, thinking_han=han, finish=reason, ok=ok,
                           ttft_s=round(first-start, 3), decode_s=round(end-first, 3),
+                          first_text_s=None if first_text is None else round(first_text-start, 3),
+                          tool_ready_s=round(ready-start, 3) if reason == "tool_calls" else None,
                           post_first_tok_s=round((count-1)/(end-first), 2),
                           total_s=round(end-start, 3), text=message["content"], calls=calls),
                      ensure_ascii=False), flush=True)
