@@ -2,6 +2,7 @@
 #include "cold.hpp"
 #include "decode.hpp"
 #include "telemetry.hpp"
+#include "../core/cpu_affinity.hpp"
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -67,7 +68,9 @@ struct Device {
     bool mixed_grid = false;
     Buffer<ExpertView> table;
     Buffer<QuantExpertView> qtable;
-    Buffer<std::byte> packet{packet_bytes};
+    // The final word is private to the VII gap marker, never part of a
+    // routed packet, an activation or an expert result.
+    Buffer<std::byte> packet{packet_bytes+sizeof(uint32_t)};
     Floats mid{n*routes}, part{n*routes}, out{n};
     hipEvent_t begin{}, end{};
     explicit Device(int d) : id(d), table(layers*experts), qtable(layers*experts) {
@@ -87,6 +90,7 @@ struct Device {
         int inputs = local_x && !residual ? 0 : r.k*dim;
         int floats = inputs+r.k*routes;
         size_t job_bytes = plan.jobs.size()*sizeof(Job);
+        if (floats*sizeof(float)+job_bytes > packet_bytes) throw std::logic_error("oversized route packet");
         std::memcpy(staging+floats,plan.jobs.data(),job_bytes);
         size_t bytes = floats*sizeof(float)+job_bytes;
         if (mapped_input) {
@@ -286,6 +290,7 @@ struct Routing::Impl {
     Queue remote{1};
     Fence peer_done, tail_latent, tail_plans;
     Device second{1};
+    bool paced = false;
     bool peer_write = false;
     float* peer_x = nullptr;
 
@@ -328,6 +333,35 @@ struct Routing::Impl {
                 mapped[d] = static_cast<float*>(alias)+max_batch*experts+2*packet_bytes/sizeof(float);
             }
         }
+    }
+
+    ~Impl() {
+        // DecodeScope has joined its worker. Retire any final async marker
+        // before second.packet is released (it precedes stream destruction).
+        if (paced) {
+            (void)hipSetDevice(1);
+            (void)hipStreamSynchronize(remote.s);
+        }
+    }
+
+    void note_peer(DecodeScope& scope) {
+        if (!scope.peer_gap) {
+            auto stream = remote.s;
+            auto word = second.packet.p+packet_bytes;
+            scope.peer_gap = std::make_unique<PeerGap>([] {
+                affinity::bind(affinity::twelve & ~affinity::bit(0));
+                HY4_HIP(hipSetDevice(1));
+            }, [stream,word] {
+                // Do not build a queue of markers behind real work.
+                auto state = hipStreamQuery(stream);
+                if (state == hipErrorNotReady) return false;
+                HY4_HIP(state);
+                HY4_HIP(hipMemsetAsync(word,0,sizeof(uint32_t),stream));
+                return true;
+            });
+            paced = true;
+        }
+        scope.peer_gap->submitted();
     }
 
     void bind(const PlacementFn& place) {
@@ -537,6 +571,7 @@ struct Routing::Impl {
                           compact ? qtypes[layer].data() : nullptr);
             peer_done.record(remote.s);
             HY4_HIP(hipSetDevice(0));
+            if (compact && scope->policy.pace_vii && r.stats) note_peer(*scope);
         }
         if (!split && home) {
             std::copy_n(gains,r.k*routes,local);
@@ -636,6 +671,7 @@ void Routing::screen(const Run& r, int layer, const float* packet, float* merged
     impl_->screen(r,layer,packet,merged);
 }
 void Routing::drain(Stream compute, Stream tail) noexcept {
+    if (auto scope = DecodeScope::current) scope->peer_gap.reset();
     (void)hipSetDevice(1);
     (void)hipStreamSynchronize(impl_->remote.s);
     if (tail) (void)hipStreamSynchronize(tail);

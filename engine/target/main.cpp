@@ -629,7 +629,14 @@ int main(int argc, char** argv) try {
                             cap > 128*1024 && cfg.format == KVFormat::q8_0_v1 && threads == 12 &&
                             budget.expert_profile == "code" && !std::getenv("HY4_PROFILE_FILE") &&
                             (!opt_agent || string(opt_agent) == "1");
+    bool pace_vii = false;
     if (agent_fast) {
+        const char* pace = std::getenv("HY4_AGENT_VII_PACE");
+        if (pace && string(pace) != "0" && string(pace) != "1")
+            throw std::invalid_argument("HY4_AGENT_VII_PACE: 0 | 1");
+        hipDeviceProp_t peer{};
+        HY4_HIP(hipGetDeviceProperties(&peer,1));
+        pace_vii = (!pace || string(pace) == "1") && !std::strncmp(peer.gcnArchName,"gfx906",6);
         budget.agent_heat = cfg.agent_fast = true;
         const char* tile = std::getenv("HY4_AGENT_MLA_TILE");
         if (tile && string(tile) != "0" && string(tile) != "1")
@@ -780,6 +787,7 @@ int main(int argc, char** argv) try {
          << R"(,"prefix_chunk":)" << (canonical ? cfg.chunk : 0)
          << R"(,"agent_heat":)" << budget.agent_heat
          << R"(,"agent_mla_tile":)" << budget.tile_mla
+         << R"(,"agent_vii_pace":)" << pace_vii
          << R"(,"agent_continue":)" << cfg.agent_session
          << R"(,"cache_bytes":)" << layout.cache()
          << R"(,"full_prefill":true,"vision":)" << (worker && !text_worker ? "true" : "false")
@@ -843,6 +851,7 @@ int main(int argc, char** argv) try {
                     workload = thinking ? "agent" : hints.classify(ids,words);
                     opt.policy = policy_for(workload,oak_text,p.gpu_slots[0] < 1024 && !lora0.active);
                     opt.policy.agent_heat = agent_fast && thinking;
+                    opt.policy.pace_vii = pace_vii && thinking;
                     // Let the VII carry more routes on expanded Z0 placements.
                     // Keep the local bias on cached Agent follow-ups.
                     const bool expanded = oak_text && cap == 4096 && p.z0_savings && p.fp6_savings &&
@@ -930,6 +939,7 @@ int main(int argc, char** argv) try {
                               << R"(,"graph_launches":)" << launches << R"(,"graph_build_us":)" << build
                               << R"(,"router_us":)" << result.router_us
                               << R"(,"peer_us":)" << result.peer_us
+                              << R"(,"vii_markers":)" << result.vii_markers
                               << R"(,"aio_wait_us":)" << aio << R"(,"draft_us":)" << draft_time
                               << R"(,"decode_us":)" << result.decode_us
                               << R"(,"residency":")" << p.expert_profile << '"'

@@ -27,8 +27,8 @@ agent-check: build/check_agent build/check_agent_cold build/check_compact build/
 	OMP_NUM_THREADS=4 ./build/check_agent_cold
 	./build/check_compact build/profiles.bin build/agent.bin
 
-build/check_agent: check_agent.cpp decode.hpp layout.hpp ../kernels/mla_tile.hpp | build
-	$(CXX) $(FLAGS) -MMD -MP $< -o $@
+build/check_agent: check_agent.cpp decode.hpp peer_gap.hpp layout.hpp ../kernels/mla_tile.hpp | build
+	$(CXX) $(FLAGS) -pthread -MMD -MP $< -o $@
 
 # Standalone CPU check: do not depend on the HIP library or the recursive
 # build/target make, which may run concurrently with agent-check.

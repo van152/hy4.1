@@ -19,18 +19,25 @@ async def check(target, model):
         if not worker.info.get("agent_continue") or worker.chunk != 2048:
             raise RuntimeError("requires native 2048-row Agent continuation")
 
-        async def turn(name, ids, cancel=False):
+        async def turn(name, ids, cancel=None):
             events = []
+            generated = 0
 
             async def take(hit, tokens):
+                nonlocal generated
                 events.append((hit, list(tokens)))
-                return not cancel
+                generated += len(tokens)
+                # The first native token belongs to prefill. Wait for a
+                # verified block so the per-turn VII worker is live.
+                return cancel != "prefill" and not (cancel == "decode" and generated > 1)
 
             start = perf_counter()
-            await worker.run(ids, 1, True, take)
+            await worker.run(ids, 16 if cancel == "decode" else 1, True, take)
             hit, tokens = events[-1]
             assert worker.ready and 0 <= hit < len(ids) and hit % 4 == 0
             assert cancel or len(tokens) == 1
+            if cancel == "decode":
+                assert generated > 1, "did not reach a verified block"
             print(json.dumps(dict(case=name, prompt=len(ids), cached=hit,
                                   ms=round(1000*(perf_counter()-start), 2))), flush=True)
             return hit, tokens
@@ -52,9 +59,10 @@ async def check(target, model):
         # Replay the same fork again, now entirely from the restored window.
         again, predicted = await turn("branch-replay", branch)
         assert again == cut and predicted == reference, "restored fork changed the next token"
-        before, _ = await turn("cancel", longer, cancel=True)
-        after, _ = await turn("after-cancel", prompt, cancel=True)
-        assert before > 0 and after == 0
+        before, _ = await turn("cancel-prefill", longer, cancel="prefill")
+        after, _ = await turn("cancel-decode", prompt, cancel="decode")
+        last, _ = await turn("after-cancel", prompt, cancel="prefill")
+        assert before > 0 and after == last == 0
         assert restored == cut, "lost initial prompt anchor"
     finally:
         await worker.close()

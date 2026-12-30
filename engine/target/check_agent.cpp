@@ -30,7 +30,42 @@ static void check_tiles() {
     catch (const std::invalid_argument&) {}
 }
 
+static void check_peer_deadline() {
+    using Time = PeerDeadline::Time;
+    using Us = PeerDeadline::Us;
+    PeerDeadline timer;
+    const auto start = Time{}+Us(100);
+    assert(!timer.active(start));
+    timer.submitted(start);
+    assert(!timer.due(start+Us(849)));
+    // Another layer arrived before the gap: no mark at the old deadline.
+    timer.submitted(start+Us(800));
+    assert(!timer.due(start+Us(850)));
+    assert(timer.due(start+Us(1650)));
+    assert(!timer.due(start+Us(2299)));
+    assert(timer.due(start+Us(2300)));
+    assert(timer.due(start+Us(8700)));
+    assert(!timer.due(start+Us(8701)));
+    assert(!timer.due(start+Us(12800)));
+    assert(!timer.active(start+Us(12800)));
+    timer.submitted(start+Us(50000));
+    assert(timer.due(start+Us(50850)));
+    // A dormant worker terminates without a tick; a turn may exit immediately.
+    bool initialized = false, ticked = false;
+    {
+        PeerGap idle([&] { initialized = true; },[&] { ticked = true; return true; });
+        auto posts = idle.finish();
+        assert(!posts);
+    }
+    assert(initialized && !ticked);
+    { PeerGap short_turn([] {},[] { return false; }); short_turn.submitted(); }
+    PeerGap failed([] { throw std::runtime_error("init"); },[] { return false; });
+    try { failed.finish(); assert(false); }
+    catch (const std::runtime_error&) {}
+}
+
 int main() {
+    check_peer_deadline();
     check_tiles();
     static_assert(Layout::anchor_bytes == 30*512*1152);
     static_assert(Layout::anchor_cut(2047) == 0);
