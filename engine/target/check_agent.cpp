@@ -2,6 +2,7 @@
 #include "layout.hpp"
 #include "../kernels/mla_tile.hpp"
 #include <cassert>
+#include <numeric>
 #include <random>
 
 using namespace hy4::target;
@@ -103,7 +104,55 @@ static void check_resident_tiles() {
     for (int r = 0; r < n*routes; ++r) assert(seen[r] == int(gains[r]));
 }
 
+// Compare sparse bucket enumeration to an independent dense scan, including
+// unused route fields (packets are copied to the other device as bytes).
+static void check_plans() {
+    using namespace hy4;
+    std::mt19937 rng(289);
+    int ids[max_batch*routes], slots[experts], order[experts];
+    float gains[max_batch*routes];
+    for (int k = 1; k <= max_batch; ++k) for (int trial = 0; trial < 128; ++trial) {
+        std::iota(order,order+experts,0);
+        for (int e = 0; e < experts; ++e)
+            slots[e] = (trial && rng()%3) ? experts-1-e : -1;
+        for (int t = 0; t < k; ++t) {
+            std::shuffle(order,order+(trial%2 ? experts : routes),rng);
+            for (int j = 0; j < routes; ++j) {
+                int r = t*routes+j;
+                ids[r] = order[j];
+                gains[r] = trial && rng()%3 ? 1.f : 0.f;
+            }
+        }
+        for (int flags = 0; flags < 4; ++flags) {
+            Plan p(k,ids,flags&1 ? slots : nullptr,flags&2 ? gains : nullptr);
+            Job ref[experts]{};
+            bool partial = false;
+            for (int r = 0; r < k*routes; ++r) {
+                int e = flags&1 ? slots[ids[r]] : ids[r];
+                if (e < 0 || ((flags&2) && !gains[r])) { partial = true; continue; }
+                ref[e].expert = e;
+                ref[e].route[ref[e].count++] = r;
+            }
+            assert(p.partial == partial && p.batch == k && p.offsets[0] == 0);
+            int n = 0;
+            for (int b = 0; b < 4; ++b) {
+                for (const auto& j : ref) if (j.count > (1<<b)/2 && j.count <= (1<<b)) {
+                    const auto& job = p.jobs.at(n++);
+                    assert(job.expert == j.expert && job.count == j.count);
+                    assert(std::equal(j.route,j.route+max_batch,job.route));
+                }
+                assert(p.offsets[b+1] == n);
+            }
+            assert(int(p.jobs.size()) == n);
+        }
+    }
+    std::iota(ids,ids+routes,0);
+    ids[routes-1] = 0;
+    try { Plan bad(1,ids); assert(false); } catch (const std::invalid_argument&) {}
+}
+
 int main() {
+    check_plans();
     check_resident_tiles();
     check_peer_deadline();
     check_tiles();

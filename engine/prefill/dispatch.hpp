@@ -22,6 +22,8 @@ public:
     // On the owner stream, pre-stage the other 1024-row half. Its D2H is
     // complete when the current run() retires. staged = -1 uses synchronous
     // preparation; otherwise it is the row offset passed to stage().
+    // Consume merged only on the owner stream. A steady-state merge can
+    // still be in flight when run() returns and retires before shard reuse.
     void stage(const Run&, const float* router, const float* x, int row);
     void run(const Run&, int layer, const float* router, const float* x, float* merged, bool sweep,
              const std::function<void()>& shared, bool wide,

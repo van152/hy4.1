@@ -171,6 +171,8 @@ async def main():
     cli.add_argument("--limit", type=int, default=1200)
     cli.add_argument("--fresh", action="store_true", help="independent cold prompts instead of a conversation")
     cli.add_argument("--digest", action="store_true", help="hash all committed token IDs for fixed-placement A/B")
+    cli.add_argument("--dsh-fixture", action="store_true",
+                     help="emit the Desktop replay input as JSON; do not launch the target")
     args = cli.parse_args()
     if args.profile not in PROFILES:
         cli.error("invalid HY4_EXPERT_PROFILE")
@@ -178,6 +180,11 @@ async def main():
         cli.error("--limit must be between 2 and 204799")
     codec = HyCodec(args.model)
     messages = [dict(role="system", content=context(codec, args.context))]
+    if args.dsh_fixture:
+        # ASCII JSON also survives PowerShell piping across code pages.
+        print(json.dumps(dict(systemPrompt=messages[0]["content"], tasks=TASKS,
+                              tools=[t["function"] for t in TOOLS]), ensure_ascii=True))
+        return
     worker = await Worker.launch([args.target, args.model, "serve-text", "204800",
                                   "--profile", args.profile], 204800)
     try:

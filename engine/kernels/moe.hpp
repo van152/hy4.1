@@ -35,7 +35,12 @@ struct Plan {
     Plan(int k, const int* ids, const int* slots = nullptr, const float* gains = nullptr)
         : batch(k) {
         if (k < 1 || k > max_batch) throw std::invalid_argument("batch");
-        std::array<Job, experts> groups{};
+        // At most k*routes live jobs. A set bit owns one initialized Job;
+        // on first touch zero its entire packet, including the unused lanes.
+        std::array<Job,experts> groups;
+        static_assert(experts%64 == 0 && max_batch == 8);
+        uint64_t used[experts/64]{};
+        int unique = 0;
         for (int i = 0; i < k * routes; ++i) {
             int e = ids[i];
             if (e < 0 || e >= experts) throw std::invalid_argument("expert");
@@ -46,15 +51,41 @@ struct Plan {
             }
             if (gains && gains[i] == 0.f) { partial = true; continue; }
             auto& g = groups[e];
-            if (g.count && g.route[g.count - 1] / routes == i / routes)
+            const uint64_t bit = uint64_t(1) << (e%64);
+            if (!(used[e/64]&bit)) {
+                used[e/64] |= bit;
+                ++unique;
+                g = Job{e,0,{}};
+            }
+            if (g.count && g.route[g.count-1]/routes == i/routes)
                 throw std::invalid_argument("repeated expert within token");
-            g.expert = e;
             g.route[g.count++] = i;
         }
+        jobs.reserve(unique);
+        // Preserve increasing local slot order in each width bucket. No
+        // dependence on the order in which experts first appear in a batch.
+        auto first_bit = [](uint64_t bits) {
+#if defined(__GNUC__) || defined(__clang__)
+            return __builtin_ctzll(bits);
+#else
+            int n = 0;
+            while (!(bits&1)) { bits >>= 1; ++n; }
+            return n;
+#endif
+        };
+        uint64_t buckets[4][experts/64]{};
+        for (int w = 0; w < experts/64; ++w) {
+            for (uint64_t bits = used[w]; bits; bits &= bits-1) {
+                const int j = first_bit(bits);
+                int m = groups[w*64+j].count;
+                int b = (m > 1) + (m > 2) + (m > 4);
+                buckets[b][w] |= bits & -bits;
+            }
+        }
         for (int b = 0; b < 4; ++b) {
-            int tile = 1 << b;
-            for (const auto& g : groups)
-                if (g.count > tile / 2 && g.count <= tile) jobs.push_back(g);
+            for (int w = 0; w < experts/64; ++w)
+                for (uint64_t bits = buckets[b][w]; bits; bits &= bits-1)
+                    jobs.push_back(groups[w*64+first_bit(bits)]);
             offsets[b+1] = int(jobs.size());
         }
     }
@@ -123,5 +154,7 @@ void cpu_moe(const Plan&, MoE);
 // jobs are consecutive subtiles of each expert; offsets delimit the experts.
 void cpu_grouped(MoE, const std::vector<int>& offsets, const uint16_t* mask, int batch);
 void cpu_moe_q(const Plan&, MoE);
+// mid and part are scratch: for >2 routes grouped mid stores four contiguous
+// 8-lane K stripes. The per-route down results and merged output are row-major.
 void cpu_grouped_q(MoE, const std::vector<int>& offsets, const uint16_t* mask, int batch);
 } // namespace hy4

@@ -246,7 +246,8 @@ struct Dispatch::Impl {
     Pinned host_data;
     float *router, *input, *gains, *peer;
     Gpu local;
-    Fence partials_ready, consumed;
+    Fence partials_ready, consumed, merged_ready;
+    bool outstanding = false;
     Gpu vii;
     Fence peer_ready;
     Queue dma{1};
@@ -317,7 +318,14 @@ struct Dispatch::Impl {
             if (!placement.expert_profile.empty()) verify_views(g->views.p,table);
         }
     }
-    ~Impl() { (void)hipSetDevice(1); }
+    ~Impl() {
+        // A failed lookahead may have left the final host read in flight.
+        if (outstanding) {
+            (void)hipSetDevice(0);
+            (void)hipEventSynchronize(merged_ready.event);
+        }
+        (void)hipSetDevice(1);
+    }
 
     void stream(const Schedule& a, int l, int k, const float* inputs, bool async = false) {
         // Only resident turbo batches can bypass the host readback. The
@@ -506,6 +514,13 @@ struct Dispatch::Impl {
             else gpu_tiles(m,int(a.local.jobs.size()),local.queue.s);
             gpu_reduce(m,k,local.queue.s);
         }
+        // The next VII pass may overwrite local.x, and the next CPU pass
+        // may overwrite peer. Both are inputs to the previous merge. Routing
+        // and submission of local work above touch neither of those buffers.
+        if (outstanding) {
+            HY4_HIP(hipEventSynchronize(merged_ready.event));
+            outstanding = false;
+        }
         // With no panel DMA to feed, queue the entire VII pass including
         // readback before entering OpenMP. No extra thread on core zero.
         std::future<void> feeder;
@@ -540,8 +555,15 @@ struct Dispatch::Impl {
             stats.peer_us += elapsed(begin)-cold_us;
         }
         begin = Clock::now();
+        // Only on the steady-state, equal-half pipeline: acquire the next
+        // D2H and peer writes BEFORE the merge. partials_ready already
+        // ordered local work before ahead() on r.s. The routed projection
+        // follows the merge on r.s; consumed prevents early output reuse.
+        const bool defer = direct && local.compact && ahead && k == device_rows &&
+                           staged >= 0 && !trace;
         if (direct) {
-            sync(local.queue.s);
+            if (defer) sync(r.s);
+            else sync(local.queue.s);
             merge_shards(merged,local.x.p,mapped_cpu,true,k,r.s);
         } else {
             #pragma omp parallel for if(turbo)
@@ -550,7 +572,10 @@ struct Dispatch::Impl {
             sync(local.queue.s);
             add_shard(local.x.p,merged,k,r.s);
         }
-        sync(r.s);
+        if (defer) {
+            merged_ready.record(r.s);
+            outstanding = true;
+        } else sync(r.s);
         stats.moe_us += elapsed(start);
         if (trace) stats.merge_us += elapsed(begin);
         if (paired && !a.streamed && local.profile) {

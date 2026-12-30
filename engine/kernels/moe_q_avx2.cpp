@@ -483,37 +483,41 @@ void panel_q(MoE p, const Job& j, int start, int stop) {
 
 // The four independent K stripes reduce in the same order as dot_strip.
 // Each pass uses 12 YMM accumulators (4 weight rows x 3 token rows).
-// K stripes of the shared input and decoded weights are contiguous. Leave
-// the per-route mid in its original order so no conversion pass is needed.
+// Interleave the token groups within one K stripe. Four rows of
+// decoded weights for the stripe fit in 6 KiB instead of 24 KiB.
+// Save pairwise partials in bounded chunks to keep them in L1 too.
 constexpr int strip_jobs = 12, strip_routes = strip_jobs*max_batch;
-template<int B, bool Down>
+constexpr int stripe_groups = 8;
+template<int B>
 inline void panel_dots(const float (&weights)[4][dim], const float* const* xs,
-                       float (&out)[4][strip_routes], int base) {
+                       float (&out)[4][strip_routes], int base, int groups = 1) {
     static_assert(B >= 1 && B <= 3);
-    __m256 partial[2][4][B];
+    __m256 partial[2][B == 3 ? stripe_groups : 1][4][B];
     #pragma GCC unroll 1
     for (int s = 0; s < 4; ++s) {
-        __m256 acc[4][B]{};
-        for (int i = s*8; i < dim; i += 32) {
-            __m256 x[B];
-            #pragma GCC unroll 3
-            for (int b = 0; b < B; ++b)
-                x[b] = _mm256_loadu_ps(xs[b]+(Down ? i : stripe<true>(i)));
-            #pragma GCC unroll 4
-            for (int r = 0; r < 4; ++r) {
-                auto v = _mm256_load_ps(weights[r]+stripe<true>(i));
+        for (int g = 0; g < groups; ++g) {
+            const int col = base+g*B;
+            __m256 acc[4][B]{};
+            #pragma GCC unroll 2
+            for (int i = s*(dim/4); i < (s+1)*(dim/4); i += 8) {
+                __m256 x[B];
                 #pragma GCC unroll 3
-                for (int b = 0; b < B; ++b)
-                    acc[r][b] = _mm256_fmadd_ps(v,x[b],acc[r][b]);
+                for (int b = 0; b < B; ++b) x[b] = _mm256_loadu_ps(xs[col+b]+i);
+                #pragma GCC unroll 4
+                for (int r = 0; r < 4; ++r) {
+                    auto v = _mm256_load_ps(weights[r]+i);
+                    #pragma GCC unroll 3
+                    for (int b = 0; b < B; ++b)
+                        acc[r][b] = _mm256_fmadd_ps(v,x[b],acc[r][b]);
+                }
+            }
+            for (int r = 0; r < 4; ++r) for (int b = 0; b < B; ++b) {
+                auto& sum = partial[s/2][g][r][b];
+                sum = (s&1) ? _mm256_add_ps(sum,acc[r][b]) : acc[r][b];
+                if (s == 3) out[r][col+b] = hsum(_mm256_add_ps(partial[0][g][r][b],sum));
             }
         }
-        for (int r = 0; r < 4; ++r) for (int b = 0; b < B; ++b) {
-            auto& sum = partial[s/2][r][b];
-            sum = (s&1) ? _mm256_add_ps(sum,acc[r][b]) : acc[r][b];
-        }
     }
-    for (int r = 0; r < 4; ++r) for (int b = 0; b < B; ++b)
-        out[r][base+b] = hsum(_mm256_add_ps(partial[0][r][b],partial[1][r][b]));
 }
 
 // Consecutive jobs share one expert. Process two gate/up pairs or four
@@ -542,16 +546,20 @@ void grouped_panel(MoE p, int first, int end, int row0, int row1) {
                 deq_row<true>(src+offset,type,weights[i]);
             }
             int b = 0;
-            for (; b+3 <= count; b += 3) panel_dots<3,Down>(weights,xs+b,y,b);
-            if (count-b == 2) panel_dots<2,Down>(weights,xs+b,y,b);
-            if (count-b == 1) panel_dots<1,Down>(weights,xs+b,y,b);
+            while (b+3 <= count) {
+                const int n = std::min(stripe_groups,(count-b)/3);
+                panel_dots<3>(weights,xs,y,b,n);
+                b += 3*n;
+            }
+            if (count-b == 2) panel_dots<2>(weights,xs,y,b);
+            if (count-b == 1) panel_dots<1>(weights,xs,y,b);
             for (int j = 0; j < count; ++j) {
                 if constexpr (Down) {
                     for (int i = 0; i < 4; ++i) dest[j][row+i] = y[i][j];
                 } else {
                     for (int i = 0; i < 2; ++i) {
                         float v = std::min(10.f,y[2*i][j]);
-                        dest[j][row+i] = v/(1.f+std::exp(-v))*std::clamp(y[2*i+1][j],-10.f,10.f);
+                        dest[j][stripe<true>(row+i)] = v/(1.f+std::exp(-v))*std::clamp(y[2*i+1][j],-10.f,10.f);
                     }
                 }
             }
@@ -566,10 +574,22 @@ void grouped_pass(MoE p, const std::vector<int>& offsets) {
     const int tasks = (int(offsets.size())-1)*per_expert;
     #pragma omp for schedule(dynamic,2)
     for (int i = 0; i < tasks; ++i) {
-        const int e = i/per_expert, row = i%per_expert*block;
+        // Spread the first wave across independent inputs, not twelve
+        // simultaneous readers of one freshly produced high-fanout mid.
+        // Keep adjacent 64-row pairs together and retain longest-first
+        // priority between small groups of experts.
+        constexpr int group = 6;
+        static_assert(per_expert%2 == 0);
+        const int base = i/(group*per_expert)*group;
+        const int count = std::min(group,int(offsets.size())-1-base);
+        const int pair = (i-base*per_expert)/2;
+        const int e = base+pair%count;
+        const int row = (pair/count*2+i%2)*block;
         const int first = offsets[e], end = offsets[e+1];
         if (first == end) continue;
         const Job& j = p.jobs[first];
+        // Use the same test in both passes: fused jobs use plain mid,
+        // grouped jobs emit and consume striped mid even for a short tail.
         if (first+1 == end && j.count == 1) panel_q<1,Down>(p,j,row,row+block);
         else if (first+1 == end && j.count == 2) panel_q<2,Down>(p,j,row,row+block);
         else grouped_panel<Down>(p,first,end,row,row+block);

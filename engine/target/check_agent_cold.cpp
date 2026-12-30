@@ -8,8 +8,9 @@
 using namespace hy4;
 
 namespace {
-constexpr int batch = 103;
-constexpr int hits[] = {103,97,17,16,9,8,7,6,5,4,3,2,1};
+bool stress = false;
+constexpr int batch = 113;
+constexpr int hits[] = {113,97,25,24,23,17,16,9,8,7,6,5,4,3,2,1};
 constexpr int count = sizeof(hits)/sizeof(hits[0]);
 using Bytes = std::vector<uint8_t>;
 
@@ -59,6 +60,7 @@ void check(GQuant gt, GQuant dt) {
         }
         offsets.push_back(int(jobs.size()));
     }
+    offsets.push_back(int(jobs.size())); // empty group in the final partial wave
     std::vector<float> mid(batch*routes*dim), part(mid.size()), out(batch*dim);
     MoE m{nullptr,jobs.data(),x.data(),gains.data(),mid.data(),part.data(),out.data()};
     m.qviews = views;
@@ -78,14 +80,37 @@ void check(GQuant gt, GQuant dt) {
         assert(!std::memcmp(out.data()+t*dim,yy.data(),n*dim*sizeof(float)));
         for (int i = 0; i < n*routes; ++i) if (small.gains[i]) {
             int offset = (t*routes+i)*dim;
-            assert(!std::memcmp(mid.data()+offset,mm.data()+i*dim,dim*sizeof(float)));
+            // Only the grouped path with >2 activations stores striped mid.
+            // Check all eight lanes of every vector against ordinary decode.
+            const bool striped = hits[ids[t*routes+i]] > 2;
+            for (int col = 0; col < dim; col += 8) {
+                int src = striped ? (col/8%4)*(dim/4)+(col/32)*8 : col;
+                assert(!std::memcmp(mid.data()+offset+src,mm.data()+i*dim+col,8*sizeof(float)));
+            }
             assert(!std::memcmp(part.data()+offset,pp.data()+i*dim,dim*sizeof(float)));
+        }
+    }
+    if (stress) {
+        // Repeat the exact buffer handoff, not just the final argmax. Keep
+        // the first buffers immutable after their independent decode check.
+        std::vector<float> m2(mid.size()), p2(part.size()), y2(out.size());
+        m.mid = m2.data(); m.part = p2.data(); m.out = y2.data();
+        for (int run = 0; run < 150; ++run) {
+            cpu_grouped_q(m,offsets,mask,batch);
+            assert(!std::memcmp(out.data(),y2.data(),out.size()*sizeof(float)));
+            for (auto& job : jobs) for (int b = 0; b < job.count; ++b) {
+                int off = job.route[b]*dim;
+                assert(!std::memcmp(mid.data()+off,m2.data()+off,dim*sizeof(float)));
+                assert(!std::memcmp(part.data()+off,p2.data()+off,dim*sizeof(float)));
+            }
         }
     }
 }
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    stress = argc == 2 && !std::strcmp(argv[1],"--stress");
+    if (argc > 1 && !stress) return 2;
     using Q = GQuant;
     check(Q::Q2_K,Q::Q2_K);
     check(Q::Q2_K,Q::Q3_K);
