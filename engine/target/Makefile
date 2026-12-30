@@ -112,6 +112,9 @@ build/bench_packed: build/bench_packed.o build/ops.o deps
 build/check_compact: ../core/check_compact.cpp ../core/expert_plan.hpp ../core/tier_loader.hpp ../kernels/gguf_q.hpp | build
 	$(CXX) $(FLAGS) -I../core $< -o $@
 
+build/check_draft_norm: check_draft_norm.hip $(wildcard ../runtime/*.hpp) ../geometry.hpp | build
+	hipcc $(FLAGS) $(ARCH) $< -o $@
+
 build/check_mla_tile: build/check_mla_tile.o build/turbo.o deps
 	hipcc $(ARCH) build/check_mla_tile.o build/turbo.o $(kernels) -lgomp -o $@
 

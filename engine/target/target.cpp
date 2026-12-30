@@ -16,8 +16,8 @@ constexpr int batch = max_batch, wide = 64*256, dense_width = 13824;
 string prefix(int i) { return "model.layers."+to_string(i)+"."; }
 string tag(int i) { return "L"+to_string(i)+"."; }
 
-// Only replay work with stage-owned addresses. MLA, sparse indexing and
-// all host dispatch decisions are made with the current positions.
+// Only replay work with stage-owned addresses. Full SWA reads its position
+// on device. Sparse indexing and host dispatch stay outside the graph.
 struct Segment {
     int eager_runs = 0;
     int device = 0;
@@ -121,7 +121,7 @@ struct Stage {
     Routing& routing;
     bool graphs = false;
     struct Tile { Segment input, output; };
-    struct Full : Tile { Segment shared, finish; };
+    struct Full : Tile { Segment shared, finish, swa_round; };
     Tile swa[layers][batch];
     Full full[layers][batch];
     // RouterTap can update its frame and owner map between launches.
@@ -285,7 +285,7 @@ struct Stage {
         }
     }
 
-    void attend(const Run& r, int i) {
+    void attend(const Run& r, int i, bool rolling = false) {
         auto& state = *cache.layer[i];
         bool sparse = state.dsa;
         int h = sparse ? 32 : 64, size = h*256;
@@ -321,7 +321,8 @@ struct Stage {
                     // Matrix attention takes the FIRST length, not the last.
                     // The head's scratch is idle and fits all probability rows.
                     static_assert(vocab >= 32*2048 && vocab >= 64*576);
-                    job.length = r.pos+b+1;
+                    job.length = rolling ? 512 : r.pos+b+1;
+                    if (rolling) job.position = a.position.p;
                     job.context = a.logits.p;
                     prefill::matrix_attention(job,group,r.s,r.agent_verify);
                 } else mla(job,r.s,group);
@@ -436,7 +437,10 @@ struct Stage {
         Tile* tile = fused;
         if (dynamic && graphs && !accelerated)
             tile = &swa[i][r.k-1];
-        auto attn = attention(r,i,dynamic,tile);
+        // Never mix the rolling graph with short, sparse or non-Agent captures.
+        const bool rolling = fused && static_router && r.agent_verify &&
+                             DecodeScope::current->policy.agent && r.pos >= 2048 &&
+                             !cache.layer[i]->dsa && cache.layer[i]->format == KVFormat::bf16;
         auto route = [&] {
             if (i) r.timed(Profile::router_latent,[&] {
                 auto p = prefix(i);
@@ -447,12 +451,24 @@ struct Stage {
                 }
             });
         };
-        auto output = [&] {
-            auto hc = post_attention(r,i,attn);
-            if (fused && static_router) route();
-            return hc;
-        };
-        auto hc = tile ? tile->output.run(r,output) : output();
+        HC hc{};
+        if (rolling) {
+            hc = fused->swa_round.run(r,[&] {
+                auto before = pre_attention(r,i,true);
+                attend(r,i,true);
+                auto post = post_attention(r,i,before);
+                route();
+                return post;
+            });
+        } else {
+            auto attn = attention(r,i,dynamic,tile);
+            auto output = [&] {
+                auto post = post_attention(r,i,attn);
+                if (fused && static_router) route();
+                return post;
+            };
+            hc = tile ? tile->output.run(r,output) : output();
+        }
         if (!fused || !static_router) route();
         ffn(r,i,!history,hc,fused);
         if (r.trace && i < 3) r.dump(tag(i)+"streams",a.streams.p,width*4);

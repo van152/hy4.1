@@ -130,5 +130,61 @@ int main() try {
             ++tests;
         }
     }
+    // Capture once per width. Change only device data on wrap, a jump and
+    // a rewind, and compare with a fresh, absolute-position gather each time.
+    constexpr int ring = 557;
+    Buffer<int> position(1);
+    int replays = 0;
+    for (int n = 1; n <= max_batch; ++n) {
+        MLA p{tiled.p,{cache.p,KVFormat::bf16,ring},x.p,x.p+size,x.p+2*size,
+              nullptr,heads,512,absorbed.p,parts.p,context.p,result.p,512};
+        p.tiled = true;
+        p.position = position.p;
+        auto reject = [&](MLA invalid) {
+            try { prefill::matrix_attention(invalid,n,q.s,true); }
+            catch (const std::invalid_argument&) { return; }
+            throw std::runtime_error("accepted invalid SWA replay shape");
+        };
+        auto bad = p;
+        bad.length = 511;
+        reject(bad);
+        bad = p;
+        bad.cache.capacity = 512+n-2;
+        reject(bad);
+        int start = 555;
+        upload(position.p,&start,sizeof(start));
+        prefill::matrix_attention(p,n,q.s,true);
+        sync(q.s);
+        hipGraph_t graph;
+        hipGraphExec_t exec;
+        HY4_HIP(hipStreamBeginCapture(q.s,hipStreamCaptureModeThreadLocal));
+        prefill::matrix_attention(p,n,q.s,true);
+        HY4_HIP(hipStreamEndCapture(q.s,&graph));
+        HY4_HIP(hipGraphInstantiate(&exec,graph,nullptr,nullptr,0));
+        HY4_HIP(hipGraphDestroy(graph));
+        std::vector<float> before(n*heads*channels), after(before.size());
+        size_t bytes = before.size()*sizeof(float);
+        for (int j : {511,512,554,556,557,613,2048,6144,6376,6352,6382,182010}) {
+            upload(position.p,&j,sizeof(j));
+            auto reference = p;
+            reference.position = nullptr;
+            reference.length = j+1;
+            prefill::matrix_attention(reference,n,q.s,true);
+            sync(q.s);
+            download(before.data(),result.p,bytes);
+            HY4_HIP(hipMemsetAsync(result.p,0xff,bytes,q.s));
+            HY4_HIP(hipGraphLaunch(exec,q.s));
+            sync(q.s);
+            download(after.data(),result.p,bytes);
+            for (float v : after) if (!std::isfinite(v)) throw std::runtime_error("invalid SWA output");
+            if (std::memcmp(before.data(),after.data(),bytes)) {
+                std::fprintf(stderr,"SWA replay mismatch k=%d pos=%d\n",n,j);
+                return 1;
+            }
+            ++replays;
+        }
+        HY4_HIP(hipGraphExecDestroy(exec));
+    }
+    std::printf("SWA: %d bitwise graph replays passed\n",replays);
     std::printf("MLA: %d bitwise layout checks, %d score/selection checks passed\n",tests,check_scores(q.s));
 } catch (const std::exception& e) { std::fprintf(stderr,"%s\n",e.what()); return 1; }

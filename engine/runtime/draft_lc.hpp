@@ -1,5 +1,6 @@
 #pragma once
 #include "quant.hpp"
+#include "draft_norm.hpp"
 #include "lc_beam.hpp"
 
 namespace hy4::runtime::ops {
@@ -49,20 +50,21 @@ __global__ void pack_mid(const BF* x, _Float16* q, float* scale, int* invalid) {
     pack_token<K,Threads>(x+blockIdx.x*K,q,scale,invalid);
 }
 
-__global__ void pack_lc(const BF* h, const BF* embedding, const BF* gamma,
+__global__ __launch_bounds__(256) void pack_lc(const BF* h, const BF* embedding, const BF* gamma,
                         int anchor, DraftResult* result, int slot, _Float16* q, float* scale,
                         const BeamPath* parents) {
     // Last lane tracks greedy even when the beam has pruned its prefix.
     int id = !slot ? anchor : blockIdx.x+1 == gridDim.x ? result->proposals.ids[slot-1]
                                                         : parents[blockIdx.x].ids[slot-1];
     const auto* e = embedding+id*width;
-    float inv = inv_rms(e,width,1.e-5f);
+    float values[width/256];
+    float inv = draft_rms<width>(e,values);
     __shared__ BF input[2*width];
     #pragma unroll
     for (int j = 0; j < width; j += 256) {
         int d = j+threadIdx.x;
         input[d] = h[d];
-        input[width+d] = bf(fp(e[d])*inv*fp(gamma[d]));
+        input[width+d] = bf(values[j/256]*inv*fp(gamma[d]));
     }
     // pack_token reads the same stride and lane that wrote each entry.
     pack_token<2*width,256>(input,q,scale,&result->invalid);

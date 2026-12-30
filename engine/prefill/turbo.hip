@@ -277,6 +277,48 @@ __global__ void gather_scores(MLA p, int keys, H* v) {
     }
 }
 
+// With a full 512-key sliding window the causal mask depends only on the
+// relative offset within this append. The first physical ring slot still
+// moves after every accept or rewind: load the position inside the graph.
+template<int Queries>
+__global__ void window_scores(MLA p, int keys, H* values, int count) {
+    static_assert(Queries == 1 || Queries == 2);
+    __shared__ _Float16 sm[16][584];
+    int base = blockIdx.x*16, first = blockIdx.y*Queries, t = threadIdx.x;
+    int row = t/16, key = base+row;
+    int slot = (*p.position+1-512+key)%p.cache.capacity;
+    auto src = static_cast<const uint16_t*>(p.cache.data)+slot*576;
+    #pragma unroll
+    for (int g = t%16; g < 72; g += 16) {
+        H x{};
+        if (key < 512+count-1) x = bf8(src+g*8);
+        *reinterpret_cast<H*>(sm[row]+g*8) = x;
+    }
+    __syncthreads();
+    // One writer for the transposed V tile shared by all query rows.
+    if (!first) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int col = i*256+t;
+            H x;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) x[j] = sm[col/512*8+j][col%512];
+            values[base*64+col] = x;
+        }
+    }
+    int q = first+t/128, lane = t%16, half = t/16%2, head = t%128/32*16;
+    if (q >= count || q >= first+Queries) return;
+    auto a = reinterpret_cast<const H*>(p.absorbed)+q*64*72+head+lane;
+    auto b = reinterpret_cast<const H*>(sm[lane]);
+    F acc{};
+    #pragma unroll 6
+    for (int i = 0; i < 72; i += 2) acc = mm(a[(i+half)*64],b[i+half],acc);
+    bool valid = base+lane >= q && base+lane < 512+q;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i)
+        p.context[(q*64+head+8*half+i)*keys+base+lane] = valid ? acc[i]*(1.f/16.f) : -INFINITY;
+}
+
 __global__ void scores(MLA p, int keys) {
     int t = threadIdx.x, lane = t%16, part = t/16%2;
     if (int(blockIdx.x)*64 >= keys) return;
@@ -711,6 +753,10 @@ void verify_index(const float* q, const float* heads, const float* pooled, int t
 }
 
 void matrix_attention(MLA p, int queries, hipStream_t s, bool fuse) {
+    if (p.position && (queries < 1 || queries > max_batch || p.ids || p.heads != 64 ||
+                       p.window != 512 || p.length != 512 || p.cache.format != KVFormat::bf16 ||
+                       p.cache.capacity < 512+queries-1))
+        throw std::invalid_argument("SWA replay shape");
     // SWA shares a single 576-key packed window across all 32 queries.
     // Sparse attention still bounds per-query K/V scratch at 16 slices.
     const int tile = p.heads == 64 && !p.ids && p.window == 512 ? 32 : 16;
@@ -725,7 +771,10 @@ void matrix_attention(MLA p, int queries, hipStream_t s, bool fuse) {
         else if (p.tiled) project<false,false,true><<<dim3(9,p.heads,kg.z),128,0,s>>>(p,n);
         else project<false><<<kg,128,0,s>>>(p,n);
         dim3 grid(keys/16,slices);
-        if (fuse && p.tiled && p.ids && p.heads == 32 && p.cache.format == KVFormat::q8_0_v1 &&
+        if (p.position) {
+            if (n <= 5) window_scores<1><<<dim3(keys/16,n),256,0,s>>>(p,keys,value,n);
+            else window_scores<2><<<dim3(keys/16,(n+1)/2),256,0,s>>>(p,keys,value,n);
+        } else if (fuse && p.tiled && p.ids && p.heads == 32 && p.cache.format == KVFormat::q8_0_v1 &&
             keys == valid && (keys == 512 || keys == 1024 || keys == 2048)) {
             gather_scores<<<grid,256,0,s>>>(p,keys,value);
         } else {

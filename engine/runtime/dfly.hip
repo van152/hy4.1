@@ -25,37 +25,27 @@ const std::string prefix = "model.dfly_layers.";
 using Output = DraftResult;
 using Views = std::array<mla::History,shared_layers.size()>;
 
-__device__ void norm_row(const BF* x, const BF* gamma, BF* out, int n) {
-    float inv = inv_rms(x,n,1.e-5f);
-    for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = bf(fp(x[i])*inv*fp(gamma[i]));
-}
-
 __global__ void normalize(const BF* x, const BF* gamma, BF* out) {
     int offset = blockIdx.x*width;
-    norm_row(x+offset,gamma,out+offset,width);
+    draft_norm<width>(x+offset,gamma,out+offset);
 }
 
-// Two independent input rows. Round the live FP32 tap before the RMS,
-// exactly like the standalone BF16 path, without a separate cast launch.
+// The FP32 tap crosses the same BF16 boundary as an already stored target.
 __global__ void fusion_norm(const BF* embed, const BF* en, const BF* target,
                             const float* tap, const BF* hn, BF* out) {
-    if (!blockIdx.x) {
-        norm_row(embed,en,out,width);
-        return;
-    }
-    if (tap) {
-        for (int i = threadIdx.x; i < width; i += blockDim.x)
-            out[width+i] = bf(tap[i]);
-        target = out+width;  // same lane reads its own elements
-    }
-    norm_row(target,hn,out+width,width);
+    if (!blockIdx.x) draft_norm<width>(embed,en,out);
+    else draft_norm<width>(target,hn,out+width,tap);
 }
 
 __global__ void qkv_norm(BF* q, const BF* qn, BF* kv, const BF* kn) {
     int i = blockIdx.x;
-    bool key = i >= queries;
-    auto row = key ? kv+(i-queries)*kv_dim : q+i*1024;
-    norm_row(row,key ? kn : qn,row,key ? 512 : 1024);
+    if (i < queries) {
+        auto row = q+i*1024;
+        draft_norm<1024>(row,qn,row);
+    } else {
+        auto row = kv+(i-queries)*kv_dim;
+        draft_norm<512>(row,kn,row);
+    }
 }
 
 // BF16 boundaries between the two norms and the residual are part of
