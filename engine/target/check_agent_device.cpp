@@ -124,10 +124,12 @@ static void check_peer(GQuant gt, GQuant dt, std::mt19937& rng) {
     pull_packet(mapped,gu.p,result,q.s);
     Fence done;
     done.record(q.s);
+    int issued = 0;
     cpu_grouped_q(p,offsets,mask,k,prefix,[&] {
+        if (issued != 1) throw std::runtime_error("owner issue order");
         HY4_HIP(hipEventSynchronize(done.event));
         return reinterpret_cast<const float*>(stage.data());
-    });
+    },[&] { ++issued; });
     for (auto& j : jobs) for (int b = 0; b < j.count; ++b) {
         int off = j.route[b]*dim;
         if (std::memcmp(mid.data()+off,ref_mid.data()+off,dim*sizeof(float)) ||

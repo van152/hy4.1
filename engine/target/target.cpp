@@ -94,7 +94,8 @@ void linear_impl(const Weights& w, const Run& r, const string& path, const float
     } else {
         bool packed = false;
         auto weight = w.bf(name,rows*cols,&packed);
-        bf_linear(weight,x,y,rows,cols,r.k,r.s,bias ? w.bf(path+".bias",rows) : nullptr,packed);
+        bf_linear(weight,x,y,rows,cols,r.k,r.s,bias ? w.bf(path+".bias",rows) : nullptr,
+                  packed,r.agent_bulk || r.agent_verify);
     }
     LoraBank::instance(w.device).apply(path,x,y,rows,cols,r.k,r.s);
 }

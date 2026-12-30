@@ -159,6 +159,9 @@ void cpu_moe_q(const Plan&, MoE);
 // 8-lane K stripes. The per-route down results and merged output are row-major.
 // Optional prefix of high-reuse groups: fetch returns raw FP32 gate and up
 // as [job, max_batch, 2, dim]. Activation and down stay on the CPU.
+// Optional issue runs once on the caller, after input packing, alongside the
+// first dynamic pass. It must not touch any CPU projection inputs or outputs.
 void cpu_grouped_q(MoE, const std::vector<int>& offsets, const uint16_t* mask, int batch,
-                   int prefix = 0, const std::function<const float*()>& fetch = {});
+                   int prefix = 0, const std::function<const float*()>& fetch = {},
+                   const std::function<void()>& issue = {});
 } // namespace hy4

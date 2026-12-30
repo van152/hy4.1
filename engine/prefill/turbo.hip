@@ -1,4 +1,5 @@
 #include "turbo.hpp"
+#include <type_traits>
 #include "../kernels/device.hpp"
 #include "../kernels/mla_tile.hpp"
 #include "../kernels/unpack.hpp"
@@ -553,41 +554,46 @@ __device__ inline Pair fragment(FP6Linear w, int n, int g, int k, int t) {
 }
 #endif
 
-// Each wave computes 32 activations x 32 outputs. An FP8 weight scale
-// applies to the entire tile, while the activation scale varies by row.
-template<class Matrix>
+// A wave computes M x N tiles of 16 tokens by 16 output channels.
+// Keep the group loop and WMMA chain unchanged. Four M tiles reuse
+// each decoded FP6 fragment across 64 tokens, with one weight scale.
+template<class Matrix, int M = 2, int N = 2, int Waves = 4, bool Flip = false>
 __global__ void linear8(Matrix w, const Pair* a, const float* scales, float* y, int rows) {
 #if defined(__gfx1201__)
     int t = threadIdx.x, lane = t%16, part = t/16%2;
-    int m = blockIdx.y*32, n = blockIdx.x*128+t/32*32+lane;
+    static_assert(8%N == 0); // a wave never crosses a 128-row scale boundary
+    int m = (Flip ? blockIdx.x : blockIdx.y)*16*M;
+    int n = ((Flip ? blockIdx.y : blockIdx.x)*Waves+t/32)*16*N+lane;
     int groups = w.cols/128;
-    F result[2][2]{};
+    F result[M][N]{};
     for (int g = 0; g < groups; ++g) {
-        F dot[2][2]{};
+        F dot[M][N]{};
         #pragma unroll
         for (int k = 0; k < 16; k += 2) {
             int off = g*16+k+part;
-            Pair b[2] = {fragment(w,n,g,k/2,t),fragment(w,n+16,g,k/2,t)};
+            Pair b[N];
             #pragma unroll
-            for (int i = 0; i < 2; ++i) {
+            for (int j = 0; j < N; ++j) b[j] = fragment(w,n+16*j,g,k/2,t);
+            #pragma unroll
+            for (int i = 0; i < M; ++i) {
                 Pair u = a[off*rows+m+i*16+lane];
                 #pragma unroll
-                for (int j = 0; j < 2; ++j)
+                for (int j = 0; j < N; ++j)
                     dot[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(u,b[j],dot[i][j]);
             }
         }
         float s = bf(w.scale[n/128*groups+g]);
         #pragma unroll
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < M; ++i) {
             F v = *reinterpret_cast<const F*>(scales+g*rows+m+i*16+part*8)*s;
             #pragma unroll
-            for (int j = 0; j < 2; ++j) result[i][j] += v*dot[i][j];
+            for (int j = 0; j < N; ++j) result[i][j] += v*dot[i][j];
         }
     }
     #pragma unroll
-    for (int i = 0; i < 2; ++i)
+    for (int i = 0; i < M; ++i)
         #pragma unroll
-        for (int j = 0; j < 2; ++j)
+        for (int j = 0; j < N; ++j)
             #pragma unroll
             for (int k = 0; k < 8; ++k)
                 y[(m+i*16+part*8+k)*w.rows+n+j*16] = result[i][j][k];
@@ -596,25 +602,30 @@ __global__ void linear8(Matrix w, const Pair* a, const float* scales, float* y, 
 #endif
 }
 
+// Sequential K iterations match the original 32x32 shape exactly.
+template<int M = 2, int N = 2, int Unroll = 4, bool Flip = false>
 __global__ void linear16(const uint16_t* w, const float* x, float* y, int n, int k) {
     int t = threadIdx.x, l = t%16, part = t/16%2;
-    int m = blockIdx.y*32, col = blockIdx.x*128+t/32*32+l;
-    F acc[2][2]{};
-    #pragma unroll 4
+    int m = (Flip ? blockIdx.x : blockIdx.y)*16*M;
+    int col = ((Flip ? blockIdx.y : blockIdx.x)*4+t/32)*16*N+l;
+    F acc[M][N]{};
+    #pragma clang loop unroll_count(Unroll)
     for (int c = 0; c < k; c += 16) {
         int d = c+part*8;
-        H right[2] = {bf8(w+col*k+d),bf8(w+(col+16)*k+d)};
+        H right[N];
         #pragma unroll
-        for (int i = 0; i < 2; ++i) {
+        for (int j = 0; j < N; ++j) right[j] = bf8(w+(col+16*j)*k+d);
+        #pragma unroll
+        for (int i = 0; i < M; ++i) {
             auto u = half8(x+(m+16*i+l)*k+d);
             #pragma unroll
-            for (int j = 0; j < 2; ++j) acc[i][j] = mm(u,right[j],acc[i][j]);
+            for (int j = 0; j < N; ++j) acc[i][j] = mm(u,right[j],acc[i][j]);
         }
     }
     #pragma unroll
-    for (int i = 0; i < 2; ++i)
+    for (int i = 0; i < M; ++i)
         #pragma unroll
-        for (int j = 0; j < 2; ++j)
+        for (int j = 0; j < N; ++j)
             #pragma unroll
             for (int z = 0; z < 8; ++z)
                 y[(m+i*16+part*8+z)*n+col+j*16] = acc[i][j][z];
@@ -622,20 +633,43 @@ __global__ void linear16(const uint16_t* w, const float* x, float* y, int n, int
 } // namespace
 
 template<class Matrix>
-static void matrix8(Matrix w, const float* x, float* y, int rows, float* scratch, hipStream_t s) {
+static void matrix8(Matrix w, const float* x, float* y, int rows, float* scratch, hipStream_t s, bool agent) {
     auto packed = reinterpret_cast<Pair*>(scratch);
     auto scales = scratch+rows*w.cols/4;
     pack_fp8<<<dim3(w.cols/128,rows/16),256,0,s>>>(x,packed,scales,rows);
+    if constexpr (std::is_same_v<Matrix,FP6Linear>) {
+        if (agent && rows%64 == 0) {
+            if (w.cols == 3072 && w.rows == 16384) {
+                linear8<Matrix,4,2,4,true><<<dim3(rows/64,w.rows/128),128,0,s>>>(w,packed,scales,y,rows);
+                return;
+            }
+            if (w.cols == 3072 && w.rows == 8192) {
+                linear8<Matrix,4,1,4,true><<<dim3(rows/64,w.rows/64),128,0,s>>>(w,packed,scales,y,rows);
+                return;
+            }
+            if (w.rows == 3072 && (w.cols == 8192 || w.cols == 16384)) {
+                linear8<Matrix,4,1,2><<<dim3(w.rows/32,rows/64),64,0,s>>>(w,packed,scales,y,rows);
+                return;
+            }
+        }
+    }
     linear8<<<dim3(w.rows/128,rows/32),128,0,s>>>(w,packed,scales,y,rows);
 }
 
-void matrix_linear(FP6Linear w, const float* x, float* y, int rows, float* scratch, hipStream_t s) {
-    matrix8(w,x,y,rows,scratch,s);
+void matrix_linear(FP6Linear w, const float* x, float* y, int rows, float* scratch, hipStream_t s, bool agent) {
+    matrix8(w,x,y,rows,scratch,s,agent);
 }
 
-void matrix_linear(Linear w, const float* x, float* y, int rows, float* scratch, hipStream_t s) {
-    if (w.scale) return matrix8(w,x,y,rows,scratch,s);
-    linear16<<<dim3(w.rows/128,rows/32),128,0,s>>>(reinterpret_cast<const uint16_t*>(w.weight),x,y,w.rows,w.cols);
+void matrix_linear(Linear w, const float* x, float* y, int rows, float* scratch, hipStream_t s, bool agent) {
+    if (w.scale) return matrix8(w,x,y,rows,scratch,s,agent);
+    auto src = reinterpret_cast<const uint16_t*>(w.weight);
+    if (agent && rows == 1024 && w.rows == 3072 && w.cols == 1536) {
+        linear16<4,4><<<dim3(w.rows/256,rows/64),128,0,s>>>(src,x,y,w.rows,w.cols);
+    } else if (agent && rows == 1024 && w.rows == 1536 && w.cols == 3072) {
+        linear16<4,2,4,true><<<dim3(rows/64,w.rows/128),128,0,s>>>(src,x,y,w.rows,w.cols);
+    } else if (agent && rows == 256 && w.rows <= 3072 && w.cols <= 3072) {
+        linear16<2,2,2,true><<<dim3(rows/32,w.rows/128),128,0,s>>>(src,x,y,w.rows,w.cols);
+    } else linear16<><<<dim3(w.rows/128,rows/32),128,0,s>>>(src,x,y,w.rows,w.cols);
 }
 
 void owner_tiles(MoE p, int pairs, hipStream_t s) {

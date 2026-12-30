@@ -68,7 +68,7 @@ void verify_fp8(Linear, const float*, float*, float* scratch, int k, Stream s);
 void bf_pair(BF w0, BF w1, const float* x, float* y0, float* y1,
              int rows0, int rows1, int k, Stream s);
 void bf_linear(BF weight, const float* x, float* y, int rows, int cols, int k,
-               Stream s, BF bias = nullptr, bool packed = false);
+               Stream s, BF bias = nullptr, bool packed = false, bool agent = false);
 void restore_bf(BF, uint16_t*, int count, bool kv, Stream);
 void rms(float* data, BF weight, int cols, int stride, int k, Stream s,
          float eps = 1.e-5f, const float* residual = nullptr);

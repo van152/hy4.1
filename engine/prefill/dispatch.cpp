@@ -457,7 +457,8 @@ struct Dispatch::Impl {
     }
 
     void residual(const Schedule& a, int l, int k, const float* inputs, float* result,
-                  cold::GatePolicy gate = {}, int offset = 0, int submitted = 0) {
+                  cold::GatePolicy gate = {}, int offset = 0, int submitted = 0,
+                  const std::function<void()>& issue = {}) {
         // The grouped gate pass consumes FP32 mid into Q8 before Down writes
         // any part. The reference path needs both arrays simultaneously.
         bool grouped = gate.up_rows != 0 && placement.cold_format == ColdFormat::w4;
@@ -480,11 +481,11 @@ struct Dispatch::Impl {
             m.qviews = qtable.data()+l*experts;
             m.qtype[0] = qtypes[l][0]; m.qtype[1] = qtypes[l][1]; m.qtype[2] = qtypes[l][2];
         }
-        if (submitted) {
+        if (submitted || issue) {
             cpu_grouped_q(m,a.offsets,a.mask.data(),k,submitted,[&] {
                 gate_ready.finish();
                 return reinterpret_cast<const float*>(slots[0].stage.data());
-            });
+            },issue);
         } else if (grouped)
             cold::gate_grouped(m,a.offsets,a.mask.data(),k,gate);
         else cold[l].grouped(a.cpu.jobs,k,m,a.offsets,a.mask.data());
@@ -640,13 +641,23 @@ struct Dispatch::Impl {
             bind_feeder();
             stream(a,l,k,inputs);
         });
+        std::function<void()> issue;
         if (ahead) {
             // The next attention tile may recycle local mid/part, but not
             // this half's shared result or its reduced expert output.
             HY4_HIP(hipSetDevice(0));
             partials_ready.record(local.queue.s);
             partials_ready.join(r.s);
-            ahead();
+            if (r.agent_bulk && r.agent_pair && local.compact && mapped_cpu &&
+                turbo && !a.streamed && !trace && !a.cpu.jobs.empty()) {
+                // The next D2H writes the other half of host_data. Submit
+                // it on the same thread and stream as the serial path.
+                issue = [&] {
+                    DeviceGuard restore;
+                    HY4_HIP(hipSetDevice(0));
+                    ahead();
+                };
+            } else ahead();
             HY4_HIP(hipSetDevice(1));
         }
         auto begin = Clock::now();
@@ -654,7 +665,7 @@ struct Dispatch::Impl {
         // remain live through the merge on r.s, including recursive tiles.
         bool direct = turbo && !a.streamed && mapped_cpu;
         residual(a,l,k,inputs,direct ? peer : out.data(),turbo ? limits.gate : cold::GatePolicy{},
-                 0,pick.groups);
+                 0,pick.groups,issue);
         auto cold_us = elapsed(begin);
         if (feeder.valid()) feeder.get();
         else {

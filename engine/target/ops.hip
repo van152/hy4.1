@@ -587,6 +587,60 @@ void launch_pair(BF w0, BF w1, const float* x, float* y0, float* y1, int n, int 
         project_pair<K,unroll,64,false><<<(n+m)/2,64,0,s>>>(w0,w1,x,y0,y1,n,m);
 }
 
+// Only lane zero writes a dot. Exchange the two halves, then use row
+// shifts for the lower four levels of the original sum<32> reduction.
+__device__ __forceinline__ float first_sum(float v) {
+    v += __shfl_xor(v,16,32);
+#if defined(__HIP_DEVICE_COMPILE__)
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v),0x108,15,15,true));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v),0x104,15,15,true));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v),0x102,15,15,true));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v),0x101,15,15,true));
+#endif
+    return v;
+}
+
+// Keep the original FP32 FMA chain even for bulk shapes that cannot use
+// the half-input WMMA path. A wave shares input across Rows independent
+// outputs and weights across B tokens. Pad reads only, never tail stores.
+template<int B, int Rows, int Unroll = 1, bool Bulk = true>
+__global__ void register_tile(BF __restrict__ w, const float* __restrict__ x, float* __restrict__ y,
+                              int rows, int cols, int k, BF bias) {
+    int lane = threadIdx.x%32, base = Bulk ? blockIdx.x*B : 0;
+    int row = ((Bulk ? blockIdx.y : blockIdx.x)*(blockDim.x/32)+threadIdx.x/32)*Rows;
+    float sums[Rows][B]{};
+    #pragma clang loop unroll_count(Unroll)
+    for (int i = lane; i < cols/4; i += 32) {
+        uint2 weight[Rows];
+        #pragma unroll
+        for (int j = 0; j < Rows; ++j)
+            weight[j] = reinterpret_cast<const uint2*>(w+(row+j)*cols)[i];
+        #pragma unroll
+        for (int t = 0; t < B; ++t) {
+            int src = Bulk ? min(k-1,base+t) : t;
+            auto a = reinterpret_cast<const float4*>(x+src*cols)[i];
+            #pragma unroll
+            for (int j = 0; j < Rows; ++j) sums[j][t] = bf_dot4(weight[j],a,sums[j][t]);
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < Rows; ++j) {
+        #pragma unroll
+        for (int t = 0; t < B; ++t) {
+            float v = first_sum(sums[j][t]);
+            if (!lane && (!Bulk || base+t < k))
+                y[(base+t)*rows+row+j] = Bulk && bias ? v+bf(bias[row+j]) : v;
+        }
+    }
+}
+
+template<int K>
+void launch_latent(BF w, const float* x, float* y, hipStream_t s) {
+    constexpr int threads = K <= 6 ? 64 : 128;
+    constexpr int unroll = K <= 6 ? 4 : K == 7 ? 2 : 1;
+    register_tile<K,1,unroll,false><<<width/(threads/32),threads,0,s>>>(w,x,y,width,dim,K,nullptr);
+}
+
 // Each subwave loads a full 128-channel stripe. Reuse it across verify slots.
 // Adjacent BF16 output rows share one activation load for short proposals.
 template<int B, bool Exact = true, int Rows = 1>
@@ -989,7 +1043,8 @@ void bf_pair(BF w0, BF w1, const float* x, float* y0, float* y1, int n, int m, i
     launch[k-1](w0,w1,x,y0,y1,n,m,s);
 }
 
-void bf_linear(BF w, const float* x, float* y, int rows, int cols, int k, Stream s, BF bias, bool packed) {
+void bf_linear(BF w, const float* x, float* y, int rows, int cols, int k, Stream s,
+               BF bias, bool packed, bool agent) {
     if (rows%8 || cols%128) throw std::invalid_argument("BF16 projection shape");
     // Gate, routed down and routed up are identified by exact allocation.
     // Bulk tiles wider than the decode scratch take the normal W4 path.
@@ -1021,7 +1076,17 @@ void bf_linear(BF w, const float* x, float* y, int rows, int cols, int k, Stream
     // Decode verification is never wider than eight. Specialize the
     // live width so short proposals do not reserve eight accumulators
     // and test the tail inside every 128-channel stripe.
-    if (rows == width && k >= 2 && k <= 4) {
+    if (agent && k >= 32 && rows%16 == 0) {
+        if (k >= 320 && rows%32 == 0)
+            register_tile<6,8><<<dim3((k+5)/6,rows/32),128,0,s>>>(w,x,y,rows,cols,k,bias);
+        else register_tile<8,4><<<dim3((k+7)/8,rows/16),128,0,s>>>(w,x,y,rows,cols,k,bias);
+    } else if (agent && k >= 1 && k <= max_batch && !bias && rows == width && cols == dim) {
+        using Launch = decltype(&launch_latent<1>);
+        static constexpr Launch launch[]{launch_latent<1>,launch_latent<2>,launch_latent<3>,launch_latent<4>,
+                                         launch_latent<5>,launch_latent<6>,launch_latent<7>,launch_latent<8>};
+        static_assert(sizeof(launch)/sizeof(launch[0]) == max_batch);
+        launch[k-1](w,x,y,s);
+    } else if (rows == width && k >= 2 && k <= 4) {
         if (k == 2) project<2,true,2><<<rows/16,256,0,s>>>(w,x,y,rows,cols,k,bias);
         if (k == 3) project<3,true,2><<<rows/16,256,0,s>>>(w,x,y,rows,cols,k,bias);
         if (k == 4) project<4,true,2><<<rows/16,256,0,s>>>(w,x,y,rows,cols,k,bias);

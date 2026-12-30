@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cstring>
 #include <random>
+#include <thread>
 
 using namespace hy4;
 
@@ -66,7 +67,20 @@ void check(GQuant gt, GQuant dt) {
     m.qviews = views;
     m.qtype[0] = m.qtype[1] = uint8_t(gt);
     m.qtype[2] = uint8_t(dt);
-    cpu_grouped_q(m,offsets,mask,batch);
+    // An issue failure must return through the caller, never escape an
+    // OpenMP worker or consume the peer buffer. The next run must work.
+    auto owner = std::this_thread::get_id();
+    int calls = 0;
+    auto issued = [&] { assert(owner == std::this_thread::get_id()); ++calls; };
+    try {
+        cpu_grouped_q(m,offsets,mask,batch,1,[]() -> const float* {
+            assert(false); return nullptr;
+        },[&] { issued(); throw std::runtime_error("issue"); });
+        assert(false);
+    } catch (const std::runtime_error&) {}
+    assert(calls == 1);
+    cpu_grouped_q(m,offsets,mask,batch,0,{},issued);
+    assert(calls == 2);
     std::vector<float> mm(max_batch*routes*dim), pp(mm.size()), yy(max_batch*dim);
     for (int t = 0; t < batch; t += max_batch) {
         int n = std::min(max_batch,batch-t);

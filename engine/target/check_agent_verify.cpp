@@ -1,5 +1,6 @@
 // Bitwise checks for the fused Agent verifier; no checkpoint or server.
 #include "runtime.hpp"
+#include "../prefill/turbo.hpp"
 #include <cmath>
 #include <cfloat>
 #include <cstdio>
@@ -202,6 +203,70 @@ void check_sparse(Stream s) {
     }
 }
 
+// Include exact register tails, one-token decode, the full shared MLP
+// versus four previous subtiles, both FP6 directions and a masked guard.
+int check_bulk(Stream s) {
+    constexpr int max_n = 16384, guard = 64, live = 2048*width;
+    Floats input(live), result(live+guard), scratch(live/4+live/128);
+    Buffer<uint16_t> weight(width*width), bias(width);
+    fill(input,live); fill(weight,width*width); fill(bias,width);
+    int tests = 0;
+    auto compare = [&](int count, auto launch) {
+        if (count > live) throw std::logic_error("bulk fixture size");
+        auto run = [&](bool fast) {
+            HY4_HIP(hipMemsetAsync(result.p,255,(count+guard)*sizeof(float),s));
+            launch(fast);
+            sync(s);
+            Check c;
+            c.read(result.p,count+guard);
+            for (int i = 0; i < count; ++i)
+                if (!std::isfinite(c.value[i])) throw std::runtime_error("nonfinite bulk result");
+            return c;
+        };
+        auto ref = run(false);
+        run(true).compare(ref,"Agent bulk projection");
+        ++tests;
+    };
+    for (int n : {16,128,512,576,1024,1536,3072}) {
+        int d = n == width ? dim : width;
+        for (int k : {31,32,33,106,118,256,319,320,322,362,374,1024,2048}) {
+            compare(k*n,[&](bool fast) {
+                bf_linear(weight.p,input.p,result.p,n,d,k,s,n == width ? bias.p : nullptr,false,fast);
+            });
+        }
+    }
+    for (int k = 1; k <= max_batch; ++k) {
+        compare(k*width,[&](bool fast) {
+            bf_linear(weight.p,input.p,result.p,width,dim,k,s,nullptr,false,fast);
+        });
+    }
+    for (int n : {1024,1536,2048,3072}) {
+        int d = n == width ? dim : n == 2048 ? 1024 : width;
+        Linear w{reinterpret_cast<const uint8_t*>(weight.p),nullptr,n,d};
+        for (int k : {256,1024}) for (bool split : {false,true}) {
+            if (split && k == 256) continue;
+            compare(k*n,[&](bool fast) {
+                int step = split && !fast ? 256 : k;
+                for (int i = 0; i < k; i += step)
+                    prefill::matrix_linear(w,input.p+i*d,result.p+i*n,step,scratch.p,s,fast);
+            });
+        }
+    }
+    constexpr int max_w = max_n*width;
+    Buffer<uint8_t> raw(max_w), packed(max_w/128*fp6_bytes);
+    Buffer<uint16_t> scales(max_w/16384);
+    fill(raw,max_w); fill(scales,max_w/16384);
+    for (int wide : {8192,max_n}) for (bool down : {false,true}) {
+        int n = down ? width : wide, d = down ? wide : width;
+        pack_fp6(raw.p,packed.p,d,0,n*d,s);
+        FP6Linear w{packed.p,scales.p,n,d};
+        for (int k : {32,64,192,256}) compare(k*n,[&](bool fast) {
+            prefill::matrix_linear(w,input.p,result.p,k,scratch.p,s,fast);
+        });
+    }
+    return tests;
+}
+
 void check_peer(Stream s) {
     constexpr int count = K*(experts+dim);
     DeviceGuard restore;
@@ -253,5 +318,6 @@ int main(int argc, char** argv) try {
     check_sparse(q.s);
     check_memory(q.s);
     if (peer) check_peer(q.s);
+    std::printf("Agent: %d bitwise dense and bulk projections passed\n",check_bulk(q.s));
     std::printf("Verify: 16 HC, 16 projections, 8 Engram, 96 DSA and %d peer checks passed\n",peer ? 8 : 0);
 } catch (const std::exception& e) { std::fprintf(stderr,"%s\n",e.what()); return 1; }

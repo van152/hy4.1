@@ -88,6 +88,7 @@ struct Run {
     StepStats* stats = nullptr;
     bool overlap = false;
     int image_start = 0, image_end = 0;
+    bool agent_bulk = false; // native Agent matrix prefill, including uneven follow-ups
     bool agent_pair = false; // full, equal halves in native Agent bulk only
     bool agent_verify = false; // fixed for every replay of the same width graph
 

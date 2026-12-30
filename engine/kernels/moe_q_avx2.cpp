@@ -1,4 +1,5 @@
 #include "moe.hpp"
+#include <exception>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -664,7 +665,8 @@ void cpu_moe_q(const Plan& plan, MoE p) {
 }
 
 void cpu_grouped_q(MoE p, const std::vector<int>& offsets, const uint16_t* mask, int batch,
-                   int prefix, const std::function<const float*()>& fetch) {
+                   int prefix, const std::function<const float*()>& fetch,
+                   const std::function<void()>& issue) {
     if (prefix < 0 || prefix >= int(offsets.size()) || (prefix && !fetch))
         throw std::invalid_argument("invalid gate prefix");
     for (int i = 0; i < prefix; ++i) {
@@ -672,6 +674,7 @@ void cpu_grouped_q(MoE p, const std::vector<int>& offsets, const uint16_t* mask,
         if (begin >= end || (begin+1 == end && p.jobs[begin].count <= 2))
             throw std::invalid_argument("unstriped gate prefix");
     }
+    std::exception_ptr failure;
     auto up = [&] {
         // p.part is unused until the down pass. One striped input per
         // active token suffices, regardless of how many experts use it.
@@ -681,6 +684,16 @@ void cpu_grouped_q(MoE p, const std::vector<int>& offsets, const uint16_t* mask,
             if (!mask[i]) continue;
             for (int j = 0; j < dim; j += 8)
                 _mm256_storeu_ps(p.part+i*dim+stripe<true>(j),_mm256_loadu_ps(p.x+i*dim+j));
+        }
+        // No implicit barrier at master exit. The team can start the
+        // first dynamic tasks while the caller submits the next GPU tile.
+        // Never let an exception escape the OpenMP structured block.
+        #pragma omp master
+        {
+            if (issue) {
+                try { issue(); }
+                catch (...) { failure = std::current_exception(); }
+            }
         }
         grouped_pass<false>(p,offsets,prefix);
     };
@@ -699,11 +712,13 @@ void cpu_grouped_q(MoE p, const std::vector<int>& offsets, const uint16_t* mask,
     if (!prefix) {
         #pragma omp parallel
         { up(); down(); }
+        if (failure) std::rethrow_exception(failure);
         return;
     }
     // Wait outside OpenMP: errors must propagate on the submitting thread.
     #pragma omp parallel
     { up(); }
+    if (failure) std::rethrow_exception(failure);
     const float* gu = fetch();
     if (!gu) throw std::invalid_argument("missing gate results");
     const int count = offsets[prefix]*max_batch;

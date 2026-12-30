@@ -146,14 +146,14 @@ struct Engine::Impl {
                 throw std::runtime_error("projection shape: "+path);
             auto packed = t.encoding == Encoding::fp8_block128 ? w.m.fp6(name,w.device) : FP6Linear{};
             if (packed.data) {
-                matrix_linear(packed,x,y,r.k,splits.p,r.s);
+                matrix_linear(packed,x,y,r.k,splits.p,r.s,r.agent_bulk);
             } else {
                 Linear matrix{nullptr,nullptr,rows,cols};
                 if (t.encoding == Encoding::fp8_block128) {
                     matrix.weight = w.get<uint8_t>(name,DType::F8_E4M3,rows*cols);
                     matrix.scale = w.bf(t.scale,(rows/128)*(cols/128));
                 } else matrix.weight = reinterpret_cast<const uint8_t*>(projection(name,rows*cols,r.s));
-                matrix_linear(matrix,x,y,r.k,splits.p,r.s);
+                matrix_linear(matrix,x,y,r.k,splits.p,r.s,r.agent_bulk);
             }
             target::LoraBank::instance(w.device).apply(path,x,y,rows,cols,r.k,r.s);
             return;
@@ -370,9 +370,17 @@ struct Engine::Impl {
             // branch is dead until the routed up-projection. The dense first
             // layer has no dispatch and can borrow the larger attention space.
             static_assert(2*dim <= width);
-            for (int off = 0; off < r.k; off += tile_rows_max) {
+            // For a full Agent half the two 1536-wide projections fit
+            // exactly in this half of branch. Keep the dense first layer
+            // and all other cases on the bounded attention scratch policy.
+            const bool full = i && r.agent_bulk && r.agent_pair && r.k == device_rows &&
+                              w.c.at(base+"gate_proj.weight").dtype == DType::BF16 &&
+                              w.c.at(base+"up_proj.weight").dtype == DType::BF16 &&
+                              w.c.at(base+"down_proj.weight").dtype == DType::BF16;
+            const int step = full ? r.k : tile_rows_max;
+            for (int off = 0; off < r.k; off += step) {
                 Run tile = r;
-                tile.k = std::min(tile_rows_max,r.k-off);
+                tile.k = std::min(step,r.k-off);
                 tile.pos += off;
                 float* g = i ? branch_out : dispatch.scratch();
                 float* up = g+tile.k*size;
@@ -427,9 +435,11 @@ struct Engine::Impl {
         auto site = w.c.tables().lower_bound(first);
         auto scope = DecodeScope::current;
         auto ticket = scope ? &scope->tile : nullptr;
-        const bool full = ticket && ticket->prompt && turbo && !profile && !audit && !sweep &&
-                          !input && !output && !last && !rows && !first && end == layers &&
-                          k == 2*device_rows && w.c.compact_experts() && !cache.image.height &&
+        const bool native = ticket && ticket->prompt && turbo && !profile && !audit && !sweep &&
+                            !input && !output && !first && end == layers &&
+                            w.c.compact_experts() && !cache.image.height;
+        r.agent_bulk = native && !target::LoraBank::instance(w.device).active;
+        const bool full = native && !last && !rows && k == 2*device_rows &&
                           site != w.c.tables().end() && site->first == 1 &&
                           ticket->prompt->size() <= size_t(capacity) && ticket->matches(history,r.pos);
         bool prepared = ticket && ticket->take(this,r.pos) && full;
