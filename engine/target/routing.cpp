@@ -64,6 +64,7 @@ namespace {
 constexpr size_t packet_bytes = (n+nr)*sizeof(float)+nr*sizeof(Job);
 struct Device {
     int id;
+    bool mixed_grid = false;
     Buffer<ExpertView> table;
     Buffer<QuantExpertView> qtable;
     Buffer<std::byte> packet{packet_bytes};
@@ -105,7 +106,7 @@ struct Device {
         if (qt) {
             m.qviews = qtable.p+layer*experts;
             m.qtype[0] = qt[0]; m.qtype[1] = qt[1]; m.qtype[2] = qt[2];
-            gpu_quant_moe(plan,m,s);
+            gpu_quant_moe(plan,m,s,mixed_grid);
         } else gpu_moe(plan,m,s);
         if (r.profile) HY4_HIP(hipEventRecord(end,s));
     }
@@ -297,6 +298,12 @@ struct Routing::Impl {
             throw std::invalid_argument("mixedbit requires frozen model placement");
         if (compact) {
             if (place) throw std::invalid_argument("compact experts require frozen model placement");
+            const char* grid = std::getenv("HY4_GGUF_GRID");
+            if (!grid) grid = "both";
+            if (std::strcmp(grid,"split") && std::strcmp(grid,"vii") && std::strcmp(grid,"both"))
+                throw std::invalid_argument("HY4_GGUF_GRID: split | vii | both");
+            first.mixed_grid = !std::strcmp(grid,"both");
+            second.mixed_grid = first.mixed_grid || !std::strcmp(grid,"vii");
             for (int l = 1; l < layers; ++l) qtypes[l] = w.c.expert_qtype(l);
         }
         HY4_HIP(hipSetDevice(0));

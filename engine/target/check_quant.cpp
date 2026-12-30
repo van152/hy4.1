@@ -6,6 +6,56 @@
 #include <vector>
 using namespace hy4;
 using namespace hy4::target;
+
+// Each job has a different number of active routes, with sparse, noncontiguous
+// positions. Compare a single mixed grid against the same jobs one width at
+// a time. No CPU rounding tolerance is needed for either projection.
+static void check_mixed(const QuantExpertView* table, const uint8_t* types, hipStream_t stream) {
+    constexpr int k = max_batch, span = k*routes*dim;
+    std::vector<int> ids(k*routes, k);
+    std::vector<float> x(k*dim), gain(k*routes);
+    for (int i = 0; i < k*dim; ++i) x[i] = std::cos(i*.00471f)*.5f;
+    int slots[experts];
+    std::fill_n(slots,experts,-1);
+    for (int e = 0; e < k; ++e) {
+        slots[e] = e;
+        for (int b = 0; b <= e; ++b) {
+            const int t = (3*b+e)%k, r = t*routes+(e+5*t)%routes;
+            ids[r] = e;
+            gain[r] = (1+e)/32.f;
+        }
+    }
+    Plan plan(k,ids.data(),slots);
+    if (!plan.partial || plan.offsets != std::array<int,5>{0,1,2,4,8})
+        throw std::logic_error("mixed plan fixture");
+    Buffer<Job> jobs(k);
+    Floats dx(k*dim), dg(k*routes), mid(span), part(span), out(k*dim);
+    upload(dx.p,x.data(),x.size()*sizeof(float));
+    upload(dg.p,gain.data(),gain.size()*sizeof(float));
+    upload(jobs.p,plan.jobs.data(),k*sizeof(Job));
+    MoE p{nullptr,jobs.p,dx.p,dg.p,mid.p,part.p,out.p,nullptr,nullptr,table,
+          {types[0],types[1],types[2]}};
+    auto run = [&](bool mixed) {
+        HY4_HIP(hipMemsetAsync(mid.p,255,span*sizeof(float),stream));
+        HY4_HIP(hipMemsetAsync(part.p,255,span*sizeof(float),stream));
+        HY4_HIP(hipMemsetAsync(out.p,255,k*dim*sizeof(float),stream));
+        gpu_quant_moe(plan,p,stream,mixed);
+        sync(stream);
+        std::vector<std::byte> values(span*(sizeof(uint16_t)+sizeof(float))+k*dim*sizeof(float));
+        download(values.data(),mid.p,span*sizeof(uint16_t));
+        download(values.data()+span*sizeof(uint16_t),part.p,span*sizeof(float));
+        download(values.data()+span*(sizeof(uint16_t)+sizeof(float)),out.p,k*dim*sizeof(float));
+        for (size_t i = span*(sizeof(uint16_t)+sizeof(float)); i < values.size(); i += sizeof(float)) {
+            float value;
+            std::memcpy(&value,values.data()+i,sizeof(value));
+            if (!std::isfinite(value)) throw std::runtime_error("nonfinite mixed-grid reduction");
+        }
+        return values;
+    };
+    auto ref = run(false);
+    if (ref != run(true)) throw std::runtime_error("mixed-grid output mismatch");
+}
+
 int main(int argc, char** argv) try {
     if (argc != 5) { std::fprintf(stderr,"usage: check_quant MODEL LAYER EXPERT DEVICE\n"); return 2; }
     Catalog c(argv[1]);
@@ -15,28 +65,34 @@ int main(int argc, char** argv) try {
     const Tensor* ts[3];
     for (int p = 0; p < 3; ++p) ts[p] = &c.at(Catalog::expert_quant_name(layer,p));
     size_t stride[3] = {ts[0]->bytes/experts, ts[1]->bytes/experts, ts[2]->bytes/experts};
+    const int base = std::min(expert,experts-max_batch);
     std::vector<std::vector<std::byte>> host(3);
     for (int p = 0; p < 3; ++p) {
-        host[p].resize(stride[p]);
-        size_t cap = ((stride[p]+page-1)/page+1)*page;
+        const size_t bytes = stride[p]*max_batch;
+        host[p].resize(bytes);
+        size_t cap = ((bytes+page-1)/page+1)*page;
         void* buf = std::aligned_alloc(page,cap);
-        auto data = ts[p]->file->read(ts[p]->offset + size_t(expert)*stride[p], stride[p], buf, cap);
-        std::memcpy(host[p].data(),data,stride[p]);
+        if (!buf) throw std::bad_alloc();
+        auto data = ts[p]->file->read(ts[p]->offset + size_t(base)*stride[p], bytes, buf, cap);
+        std::memcpy(host[p].data(),data,bytes);
         std::free(buf);
     }
     int device=std::atoi(argv[4]); HY4_HIP(hipSetDevice(device));
-    Buffer<uint8_t> dg(stride[0]), du(stride[1]), dd(stride[2]);
-    HY4_HIP(hipMemcpy(dg.p,host[0].data(),stride[0],hipMemcpyHostToDevice));
-    HY4_HIP(hipMemcpy(du.p,host[1].data(),stride[1],hipMemcpyHostToDevice));
-    HY4_HIP(hipMemcpy(dd.p,host[2].data(),stride[2],hipMemcpyHostToDevice));
-    QuantExpertView hv{reinterpret_cast<const uint8_t*>(host[0].data()),
-                       reinterpret_cast<const uint8_t*>(host[1].data()),
-                       reinterpret_cast<const uint8_t*>(host[2].data())};
-    Buffer<QuantExpertView> dv(1);
-    QuantExpertView dev{dg.p, du.p, dd.p};
-    HY4_HIP(hipMemcpy(dv.p,&dev,sizeof(dev),hipMemcpyHostToDevice));
+    Buffer<uint8_t> dg(host[0].size()), du(host[1].size()), dd(host[2].size());
+    upload(dg.p,host[0].data(),host[0].size());
+    upload(du.p,host[1].data(),host[1].size());
+    upload(dd.p,host[2].data(),host[2].size());
+    const int off = expert-base;
+    auto ptr = [&](int i) { return reinterpret_cast<const uint8_t*>(host[i].data())+off*stride[i]; };
+    QuantExpertView hv{ptr(0),ptr(1),ptr(2)}, table[max_batch];
+    for (int i = 0; i < max_batch; ++i)
+        table[i] = {dg.p+i*stride[0],du.p+i*stride[1],dd.p+i*stride[2]};
+    Buffer<QuantExpertView> dv(max_batch);
+    upload(dv.p,table,sizeof table);
     Queue q(device);
-    for (int batch : {1, 2, 3, 4, 5, 8}) {
+    check_mixed(dv.p,qt.data(),q.s);
+    std::printf("mixed-grid exact device=%d layer=%d\n",device,layer);
+    for (int batch = 1; batch <= max_batch; ++batch) {
         std::vector<int> ids(batch*routes, 1);
         for (int t=0;t<batch;t++) ids[t*routes]=0;
         int slots[experts];
@@ -52,7 +108,7 @@ int main(int argc, char** argv) try {
         HY4_HIP(hipMemcpy(dx.p,x.data(),x.size()*4,hipMemcpyHostToDevice));
         HY4_HIP(hipMemcpy(dgains.p,gains.data(),gains.size()*4,hipMemcpyHostToDevice));
         HY4_HIP(hipMemcpy(djobs.p,&job,sizeof(job),hipMemcpyHostToDevice));
-        MoE gm{nullptr,djobs.p,dx.p,dgains.p,dmid.p,dpart.p,dout.p,nullptr,nullptr,dv.p,{qt[0],qt[1],qt[2]}};
+        MoE gm{nullptr,djobs.p,dx.p,dgains.p,dmid.p,dpart.p,dout.p,nullptr,nullptr,dv.p+off,{qt[0],qt[1],qt[2]}};
         gpu_quant_moe(plan,gm,q.s);
         HY4_HIP(hipStreamSynchronize(q.s));
         HY4_HIP(hipMemcpy(out.data(),dout.p,out.size()*4,hipMemcpyDeviceToHost));

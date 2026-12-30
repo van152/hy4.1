@@ -892,15 +892,17 @@ __device__ __forceinline__ void q_planes(const uint8_t* bp, int lane, QPack (&w)
         }
     }
 }
+// B=0 is a mixed decode grid. Every workgroup owns one job, so the
+// width branch is uniform. Visit the widest jobs first to avoid ending
+// the grid with just a few long-running workgroups. No route is remapped.
+template<int B>
+__device__ __forceinline__ const Job& select_job(const MoE& p, int first) {
+    const int job = B != 0 ? blockIdx.y : gridDim.y-1-blockIdx.y;
+    return p.jobs[first+job];
+}
+
 template<int R, int B, bool Down, int T>
-#if defined(__gfx906__)
-__global__ __launch_bounds__(128,3)
-#else
-__global__ __launch_bounds__(128)
-#endif
-void project_planes(MoE p, int first) {
-    const Job& j = p.jobs[first+blockIdx.y];
-    if (!j.count) return;
+__device__ __forceinline__ void plane_job(MoE p, const Job& j) {
     const auto e = p.qviews[j.expert];
     constexpr int BB = gq_block_bytes(GQuant(T));
     const int lane = threadIdx.x%8, row0 = (blockIdx.x*16+threadIdx.x/8)*R;
@@ -959,6 +961,22 @@ void project_planes(MoE p, int first) {
     }
 }
 
+template<int R, int B, bool Down, int T>
+#if defined(__gfx906__)
+__global__ __launch_bounds__(128,3)
+#else
+__global__ __launch_bounds__(128)
+#endif
+void project_planes(MoE p, int first) {
+    const Job& j = select_job<B>(p,first);
+    if (!j.count) return;
+    if constexpr (B != 0) plane_job<R,B,Down,T>(p,j);
+    else if (j.count == 1) plane_job<R,1,Down,T>(p,j);
+    else if (j.count == 2) plane_job<R,2,Down,T>(p,j);
+    else if (j.count <= 4) plane_job<R,4,Down,T>(p,j);
+    else plane_job<R,8,Down,T>(p,j);
+}
+
 __device__ __forceinline__ void q4_scale_min(const uint8_t* q, int j, float d, float dm, float& ds, float& mn) {
     int sc, m;
     if (j < 4) { sc = q[j] & 63; m = q[j+4] & 63; }
@@ -1014,17 +1032,7 @@ __device__ __forceinline__ void q_dec8_h2(const uint8_t* bp, int lane, const int
 
 }
 template<int R, int B, bool Down, int T>
-__global__ __launch_bounds__(128) void project_quant_h(MoE p, int first) {
-    __shared__ int8_t qlut[16];
-    if constexpr (T == int(GQuant::IQ4_XS)) {
-        if (threadIdx.x < 16) {
-            const int8_t t[16] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
-            qlut[threadIdx.x] = t[threadIdx.x];
-        }
-        __syncthreads();
-    }
-    const Job& j = p.jobs[first + blockIdx.y];
-    if (!j.count) return;
+__device__ __forceinline__ void half_job(MoE p, const Job& j, const int8_t* qlut) {
     const auto e = p.qviews[j.expert];
     int group = threadIdx.x / 32, lane = threadIdx.x % 32;
     int row0 = blockIdx.x*(4*R) + group*R;
@@ -1098,6 +1106,24 @@ __global__ __launch_bounds__(128) void project_quant_h(MoE p, int first) {
     }
 }
 
+template<int R, int B, bool Down, int T>
+__global__ __launch_bounds__(128) void project_quant_h(MoE p, int first) {
+    __shared__ int8_t qlut[16];
+    if constexpr (T == int(GQuant::IQ4_XS)) {
+        if (threadIdx.x < 16) {
+            const int8_t t[16] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+            qlut[threadIdx.x] = t[threadIdx.x];
+        }
+        __syncthreads();
+    }
+    const Job& j = select_job<B>(p,first);
+    if (!j.count) return;
+    if constexpr (B != 0) half_job<R,B,Down,T>(p,j,qlut);
+    else if (j.count == 1) half_job<R,1,Down,T>(p,j,qlut);
+    else if (j.count == 2) half_job<R,2,Down,T>(p,j,qlut);
+    else if (j.count <= 4) half_job<R,4,Down,T>(p,j,qlut);
+    else half_job<R,8,Down,T>(p,j,qlut);
+}
 __global__ void q_convert_f32_half(const float* src, uint16_t* dst, int count4) {
     int i = blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= count4) return;
@@ -1130,9 +1156,10 @@ void q_prepare(MoE& p, int batch, hipStream_t stream) {
 template<int B, bool Down>
 void q_launch(MoE p, int first, int count, hipStream_t stream) {
     if (!count) return;
-    constexpr int rows = Down ? 2 : 1;
+    // Mixed grids trade adjacent rows for more independent workgroups.
+    constexpr int rows = (B != 0 && Down) ? 2 : 1;
     dim3 grid(dim/(16*rows),count);
-    constexpr int wide = Down ? 4 : 2;
+    constexpr int wide = (Down ? 2 : 1)*(B != 0 ? 2 : 1);
     dim3 grid4(dim/(4*wide),count);
     switch (GQuant(p.qtype[Down ? 2 : 0])) {
     case GQuant::Q2_K: project_planes<rows,B,Down,1><<<grid,128,0,stream>>>(p,first); break;
@@ -1178,10 +1205,18 @@ void gpu_quant_tiles(MoE p, int count, hipStream_t stream) {
     q_launch<8,true>(p,0,count,stream);
 }
 
-void gpu_quant_moe(const Plan& host, MoE p, hipStream_t stream) {
+void gpu_quant_moe(const Plan& host, MoE p, hipStream_t stream, bool mixed_grid) {
     q_prepare(p,host.batch,stream);
-    q_pass<false>(host,p,stream);
-    q_pass<true>(host,p,stream);
+    const auto& o = host.offsets;
+    auto boundary = [&](int i) { return o[i] != 0 && o[i] != o[4]; };
+    if (mixed_grid && (boundary(1) || boundary(2) || boundary(3))) {
+        q_launch<0,false>(p,0,o[4],stream);
+        q_launch<0,true>(p,0,o[4],stream);
+    } else {
+        // No launch to eliminate for a single populated bucket.
+        q_pass<false>(host,p,stream);
+        q_pass<true>(host,p,stream);
+    }
     if (host.partial) {
         uint64_t mask[2]{};
         for (const Job& job : host.jobs)

@@ -8,7 +8,9 @@ namespace hy4 {
 // All tensor pointers are 16-byte aligned device addresses in row-major order.
 // Caller owns scratch, stream synchronization and HIP launch error checks.
 void gpu_moe(const Plan& host, MoE p, hipStream_t stream);
-void gpu_quant_moe(const Plan& host, MoE p, hipStream_t stream);
+// Decode only: mixed_grid schedules several route widths together. The plan
+// and reduction order stay identical to the separate-grid reference.
+void gpu_quant_moe(const Plan& host, MoE p, hipStream_t stream, bool mixed_grid = false);
 void gpu_quant_tiles(MoE p, int count, hipStream_t stream);
 
 // Single-device approximation. Nonresident entries in views must be null.
