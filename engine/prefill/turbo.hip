@@ -1,5 +1,6 @@
 #include "turbo.hpp"
 #include "../kernels/device.hpp"
+#include "../kernels/mla_tile.hpp"
 #include "../kernels/unpack.hpp"
 #include "../kernels/bf16_z0.hpp"
 
@@ -34,21 +35,27 @@ __device__ inline H bf8(const uint16_t* x) {
 
 // Q W_K and context W_V^T share a 16-query tile. The rotated query
 // channels bypass W_K, and the output gate follows W_V, as in mla_tile.
-template<bool Value, bool Packed = false>
+template<bool Value, bool Packed = false, bool Tiled = false>
 __global__ void project(MLA p, int rows) {
+    static_assert(!(Tiled && Packed));
     int h = blockIdx.y, l = threadIdx.x%16, part = threadIdx.x/16%2;
-    int col = blockIdx.x*64+threadIdx.x/32*16+l;
+    constexpr int columns = Tiled && Value ? 32 : 64;
+    int col = blockIdx.x*columns+threadIdx.x/32*16+l;
     int base = blockIdx.z*16;
     int src = min(base+l,rows-1)*p.heads+h;
     auto w = p.kv_b+h*448*512;
     F acc{};
-    #pragma unroll 4
+    #pragma clang loop unroll_count(Tiled && !Value ? 6 : 4)
     for (int k = 0; k < (Value ? 512 : 192); k += 16) {
         int i = k+part*8;
         H x, y;
         if constexpr (Value) {
             x = half8(p.absorbed+src*512+i);
-            y = bf8(w+(192+col)*512+i);
+            if constexpr (Tiled) y = bf8(w+192*512+mla_layout::value(col,i));
+            else y = bf8(w+(192+col)*512+i);
+        } else if constexpr (Tiled) {
+            x = half8(p.query+src*256+i);
+            y = bf8(w+mla_layout::key(i,col));
         } else if constexpr (Packed) {
             x = half8(p.query+src*256+i);
             float a[16];
@@ -540,6 +547,7 @@ void matrix_attention(MLA p, int queries, hipStream_t s) {
         auto value = reinterpret_cast<H*>(p.parts)+slices*keys*72;
         dim3 kg(8,p.heads,(n+15)/16), vg(4,p.heads,(n+15)/16);
         if (p.packed) project<false,true><<<kg,128,0,s>>>(p,n);
+        else if (p.tiled) project<false,false,true><<<kg,128,0,s>>>(p,n);
         else project<false><<<kg,128,0,s>>>(p,n);
         dim3 grid(keys/16,slices);
         if (p.cache.format == KVFormat::q8_0_v1) gather<true><<<grid,256,0,s>>>(p,keys,value,valid);
@@ -548,6 +556,7 @@ void matrix_attention(MLA p, int queries, hipStream_t s) {
         softmax<<<n*p.heads,256,0,s>>>(p,keys);
         weighted<<<dim3(2,p.heads/16,n),128,0,s>>>(p,keys,value);
         if (p.packed) value_z0<<<dim3(16,p.heads),128,0,s>>>(p,n);
+        else if (p.tiled) project<true,false,true><<<dim3(8,p.heads,vg.z),64,0,s>>>(p,n);
         else project<true><<<vg,128,0,s>>>(p,n);
         p.length += n;
         p.query += n*p.heads*256;

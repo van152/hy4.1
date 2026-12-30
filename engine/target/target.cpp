@@ -224,8 +224,8 @@ struct Stage {
         const auto scope = DecodeScope::current;
         const bool tiled = matrix && scope && scope->policy.agent && r.pos >= 2048 &&
                            !r.profile && !r.trace && !cache.image.height;
-        bool packed = false;
-        auto kv_b = w.bf(p+"kv_b_proj.weight",448*h*512,&packed);
+        bool packed = false, tiled_weights = false;
+        auto kv_b = w.kv_b(p+"kv_b_proj.weight",448*h*512,packed,tiled_weights);
         auto sink = w.fp(p+"learnable_sink_param",h);
         // Only split a verifier at the dense/sparse boundary. Each selected
         // row retains its own causal 2048 IDs, including rows later rewound.
@@ -245,6 +245,7 @@ struct Stage {
                         a.absorbed.p,a.splits.p,a.context.p,a.attention.p+b*size,
                         sparse ? 2048 : 512};
                 job.packed = packed;
+                job.tiled = tiled_weights;
                 if (tiled) {
                     // Matrix attention takes the FIRST length, not the last.
                     // The head's scratch is idle and fits all probability rows.

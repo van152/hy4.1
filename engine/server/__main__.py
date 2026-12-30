@@ -59,7 +59,7 @@ async def main():
         fields = ("profile", "topology", "cold_format", "cores", "capacity", "chunk", "vision",
                   "greedy", "stack", "graph", "overlap", "veff", "fusion", "resident_draft",
                   "draft_policy", "check_serial",
-                  "kv", "mla_bytes", "cache_bytes", "prefix_chunk", "agent_heat", "agent_continue",
+                  "kv", "mla_bytes", "cache_bytes", "prefix_chunk", "agent_heat", "agent_continue", "agent_mla_tile",
                   "kv_credit", "reinvest", "expert_slots", "host_slack")
         print("hy4 target:", json.dumps({k: worker.info.get(k) for k in fields}),
               file=sys.stderr, flush=True)

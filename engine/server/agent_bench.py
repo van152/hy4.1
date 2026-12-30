@@ -12,6 +12,7 @@ selected_routes and active_routes are [GPU0, VII, CPU] before/after pruning.
 import argparse
 import ast
 import asyncio
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -88,13 +89,15 @@ def context(codec, size):
     return SYSTEM+body[:lo]
 
 
-async def turn(worker, codec, messages, name, limit, reuse):
+async def turn(worker, codec, messages, name, limit, reuse, *, digest=False):
     user = dict(role="user", content=TASKS[name])
     chat = request(messages + [user], limit)
     prompt = codec.encode(chat)
     if len(prompt)+limit > worker.capacity:
         raise ValueError("prompt + output exceeds capacity")
     parser = Parser(chat)
+    # Compare all committed tokens (including reasoning/EOS), not transport blocks.
+    fingerprint = hashlib.sha256() if digest else None
     count = cached = thinking = 0
     first = first_text = None
     finish = "length"
@@ -105,6 +108,8 @@ async def turn(worker, codec, messages, name, limit, reuse):
         if ids and first is None:
             first = perf_counter()
         for token in ids:
+            if fingerprint is not None:
+                fingerprint.update(token.to_bytes(4, "little"))
             count += 1
             if token == EOS:
                 finish = "stop"
@@ -150,7 +155,8 @@ async def turn(worker, codec, messages, name, limit, reuse):
                           first_text_s=None if first_text is None else round(first_text-start, 3),
                           tool_ready_s=round(ready-start, 3) if reason == "tool_calls" else None,
                           post_first_tok_s=round((count-1)/(end-first), 2),
-                          total_s=round(end-start, 3), text=message["content"], calls=calls),
+                          total_s=round(end-start, 3), text=message["content"], calls=calls,
+                          **({"token_sha256": fingerprint.hexdigest()} if digest else {})),
                      ensure_ascii=False), flush=True)
     return ok
 
@@ -164,6 +170,7 @@ async def main():
     cli.add_argument("--cases", nargs="+", choices=TASKS, default=["bash"])
     cli.add_argument("--limit", type=int, default=1200)
     cli.add_argument("--fresh", action="store_true", help="independent cold prompts instead of a conversation")
+    cli.add_argument("--digest", action="store_true", help="hash all committed token IDs for fixed-placement A/B")
     args = cli.parse_args()
     if args.profile not in PROFILES:
         cli.error("invalid HY4_EXPERT_PROFILE")
@@ -178,7 +185,8 @@ async def main():
         for i, name in enumerate(args.cases):
             if args.fresh:
                 del messages[1:]
-            if not await turn(worker, codec, messages, name, args.limit, bool(i) and not args.fresh):
+            if not await turn(worker, codec, messages, name, args.limit, bool(i) and not args.fresh,
+                              digest=args.digest):
                 raise SystemExit("missing thinking, incomplete answer or unexpected tool call")
         print(json.dumps(memory_usage(worker)), flush=True)
     finally:

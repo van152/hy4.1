@@ -45,7 +45,7 @@ private:
 };
 
 enum class DType { BF16, F32, F8_E4M3, I32, I64, GGUF_Q };
-enum class Encoding { plain, int4_group128, fp8_block128, bf16_z0, gguf_q };
+enum class Encoding { plain, int4_group128, fp8_block128, bf16_z0, gguf_q, bf16_mla };
 enum class Kind { hot, expert, engram };
 
 struct Tensor {
@@ -151,6 +151,7 @@ struct Budget {
     bool omit_vision = false;
     bool omit_draft = false;
     bool pack_bf16 = false;
+    bool tile_mla = false; // lossless BF16 kv_b panel permutation
     // Optional half-open layer slice for checkpointed, watchdog-bounded inference.
     int first_layer = 0, end_layer = 42;
     std::array<size_t,2> expert_limit{experts,experts};
@@ -235,6 +236,7 @@ public:
     Weight weight(const std::string& name, int expert_id = -1) const;
 
 private:
+    View resident(const std::string&, int expert_id, bool typed) const;
     // Only the idle, exclusive Target may invalidate borrowed expert views.
     friend class target::Target;
     const bool profiled_;

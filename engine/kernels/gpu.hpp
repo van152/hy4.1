@@ -36,7 +36,7 @@ void store_kv(void* dst, KVFormat format, int capacity, int pos, const float* ro
               int count, hipStream_t stream);
 
 struct MLA {
-    const uint16_t* kv_b;  // [H,192+256,512], untransposed BF16
+    const uint16_t* kv_b;  // logical [H,192+256,512] BF16
     KVView cache;
     const float *query, *gate, *sink; // [H,256] (last 64 rotated), [H,256], [H]
     const int* ids;        // DSA: [batch,2048], -1 pads; SWA: null
@@ -46,6 +46,7 @@ struct MLA {
     // Optional dense replay: position changes within the captured tile count.
     const int* position = nullptr;
     bool packed = false; // kv_b uses the Z0 operand order instead of row-major BF16
+    bool tiled = false;  // same bits as BF16; see mla_tile.hpp (never Z0)
 };
 // One query. S = ceil(min(length,window)/64) for SWA, 32 for DSA.
 // For both selected and dense attention, batch queries end at p.length (inclusive

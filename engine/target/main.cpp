@@ -631,6 +631,10 @@ int main(int argc, char** argv) try {
                             (!opt_agent || string(opt_agent) == "1");
     if (agent_fast) {
         budget.agent_heat = cfg.agent_fast = true;
+        const char* tile = std::getenv("HY4_AGENT_MLA_TILE");
+        if (tile && string(tile) != "0" && string(tile) != "1")
+            throw std::invalid_argument("HY4_AGENT_MLA_TILE: 0 | 1");
+        budget.tile_mla = !tile || string(tile) == "1";
         budget.profile_file = (std::filesystem::path(budget.profile_file).parent_path()/
                                "agent.bin").string();
     }
@@ -775,6 +779,7 @@ int main(int argc, char** argv) try {
          << R"(,"leaf_swap":)" << leaf << R"(,"capacity":)" << cap << R"(,"chunk":)" << cfg.chunk
          << R"(,"prefix_chunk":)" << (canonical ? cfg.chunk : 0)
          << R"(,"agent_heat":)" << budget.agent_heat
+         << R"(,"agent_mla_tile":)" << budget.tile_mla
          << R"(,"agent_continue":)" << cfg.agent_session
          << R"(,"cache_bytes":)" << layout.cache()
          << R"(,"full_prefill":true,"vision":)" << (worker && !text_worker ? "true" : "false")

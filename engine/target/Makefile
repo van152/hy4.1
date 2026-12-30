@@ -27,7 +27,7 @@ agent-check: build/check_agent build/check_agent_cold build/check_compact build/
 	OMP_NUM_THREADS=4 ./build/check_agent_cold
 	./build/check_compact build/profiles.bin build/agent.bin
 
-build/check_agent: check_agent.cpp decode.hpp layout.hpp | build
+build/check_agent: check_agent.cpp decode.hpp layout.hpp ../kernels/mla_tile.hpp | build
 	$(CXX) $(FLAGS) -MMD -MP $< -o $@
 
 # Standalone CPU check: do not depend on the HIP library or the recursive
@@ -101,6 +101,9 @@ build/bench_packed: build/bench_packed.o build/ops.o deps
 # object as the target; no extra projection instantiations.
 build/check_compact: ../core/check_compact.cpp ../core/expert_plan.hpp ../core/tier_loader.hpp ../kernels/gguf_q.hpp | build
 	$(CXX) $(FLAGS) -I../core $< -o $@
+
+build/check_mla_tile: build/check_mla_tile.o build/turbo.o deps
+	hipcc $(ARCH) build/check_mla_tile.o build/turbo.o $(kernels) -lgomp -o $@
 
 build/check_quant: build/check_quant.o build/ops.o deps
 	hipcc $(ARCH) build/check_quant.o build/ops.o $(kernels) ../runtime/build/libhy4_runtime.a ../core/build/libhy4_tier.a -lgomp -l:libjansson.so.4 -pthread -o $@

@@ -1,5 +1,6 @@
 #include "expert_morph.hpp"
 #include "bf16_pack.hpp"
+#include "../kernels/mla_tile.hpp"
 #include "mixedbit_cache.hpp"
 #include "cpu_affinity.hpp"
 #ifndef HY4_LOADER_TEST
@@ -140,7 +141,7 @@ bool use_fp6(const Budget& b, const std::string& name, const Tensor& t) {
     return true;
 }
 
-enum class Pack { raw, fp6, z0 };
+enum class Pack { raw, fp6, z0, mla };
 
 struct Run {
     int device;
@@ -153,6 +154,14 @@ struct Run {
 Run hot_run(const Budget& b, const std::string& name, const Tensor& t) {
     int d = storage_device(b,name);
     if (use_fp6(b,name,t)) return {d,0,t.bytes/128*fp6_bytes,Pack::fp6};
+    if (b.tile_mla && name.rfind("model.layers.",0) == 0 &&
+        std::string_view(name).substr(name.find('.',13)) == ".self_attn.kv_b_proj.weight") {
+        if (d != 0 || b.pack_bf16 || t.dtype != DType::BF16 || t.encoding != Encoding::plain ||
+            t.shape.size() != 2 || (t.shape[0] != 448*32 && t.shape[0] != 448*64) ||
+            t.shape[1] != 512 || t.bytes != t.shape[0]*512*2)
+            throw std::invalid_argument("invalid tiled MLA projection: "+name);
+        return {d,0,t.bytes,Pack::mla};
+    }
     if (!b.pack_bf16 || b.topology != Topology::A0 || t.dtype != DType::BF16 || t.encoding != Encoding::plain ||
         t.shape.size() != 2 || name.rfind("model.layers.",0) != 0) return {d,0,t.bytes};
     auto suffix = std::string_view(name).substr(name.find('.',13));
@@ -294,7 +303,7 @@ struct ReadJob {
     size_t offset, bytes, first, end;
     unsigned mask;
     size_t tail = 0, start = 0;
-    bool kv = false;
+    bool kv = false, tile_mla = false;
 };
 // Sidecar index and identities plus independent decode and bulk view tables.
 size_t mixed_metadata(const Budget& b) {
@@ -571,6 +580,11 @@ struct Work {
         for (size_t start = 0; start < pos;) {
             size_t bytes = std::min(chunk,pos-start);
             ReadJob j{e.tensor.file.get(),plus(e.tensor.offset,start),bytes,spans.size(),0,0};
+            if (e.tensor.encoding == Encoding::bf16_mla) {
+                static_assert(chunk%mla_layout::panel_bytes == 0);
+                j.tile_mla = true;
+                j.start = start;
+            }
             for (size_t src = 0; src < bytes;) {
                 const size_t skip = start+src-s->offset;
                 const size_t n = std::min(bytes-src,s->bytes-skip);
@@ -719,7 +733,11 @@ class Pipeline {
             auto start = Clock::now();
             s.data = j.file->read(j.offset,j.bytes,pool.data()+id*scratch_bytes,scratch_bytes);
             auto elapsed = nanos(start);
-            if (j.tail) {
+            if (j.tile_mla) {
+                auto dst = pool.data()+id*scratch_bytes;
+                mla_layout::pack(s.data,dst,j.start,j.bytes);
+                s.data = dst;
+            } else if (j.tail) {
                 auto dst = pool.data()+id*scratch_bytes;
                 z0::pack(s.data,dst,j.bytes,j.kv,j.start,j.tail,work.spans[j.first+1].bytes);
                 s.data = dst;
@@ -1362,6 +1380,7 @@ struct Model::Impl {
                 if (t.kind == Kind::hot) {
                     e.fp6 = runs.front().pack == Pack::fp6;
                     if (runs.front().pack == Pack::z0) e.tensor.encoding = Encoding::bf16_z0;
+                    if (runs.front().pack == Pack::mla) e.tensor.encoding = Encoding::bf16_mla;
                 }
                 e.slices.reserve(runs.size());
                 for (const auto& r : runs) {
@@ -1612,8 +1631,13 @@ FP6Linear Model::fp6(const std::string& name, int device) const {
 }
 
 View Model::view(const std::string& name, int id) const {
+    return resident(name,id,false);
+}
+
+View Model::resident(const std::string& name, int id, bool typed) const {
     const auto& e = impl_->entries.at(name);
-    if (e.fp6) throw std::logic_error("raw access to packed weight: "+name);
+    if (e.fp6 || (!typed && e.tensor.encoding == Encoding::bf16_mla))
+        throw std::logic_error("raw access to packed weight: "+name);
     const bool moe = e.tensor.kind == Kind::expert;
     if (moe ? id < 0 || id >= int(experts) : id != -1) throw std::out_of_range("expert ID");
     if (moe && placement().cold_format == ColdFormat::mixedbit &&
@@ -1640,7 +1664,7 @@ View Model::view(const std::string& name, int id) const {
 
 Weight Model::weight(const std::string& name, int id) const {
     const auto& t = impl_->entries.at(name).tensor;
-    auto values = view(name, id);
+    auto values = resident(name,id,true);
     auto scales = t.scale.empty() ? View{nullptr,0,host} : view(t.scale, id);
     return {t.encoding, values, scales};
 }

@@ -1,4 +1,5 @@
 #include "device.hpp"
+#include "mla_tile.hpp"
 #include "bf16_z0.hpp"
 #include <stdexcept>
 
@@ -114,7 +115,7 @@ __global__ void absorb(MLA p) {
     float a[B]{};
     #pragma unroll 8
     for (int i = 0; i < 192; ++i) {
-        float weight = bf(w[i*512+col]);
+        float weight = bf(w[p.tiled ? mla_layout::key(i,col) : i*512+col]);
         #pragma unroll
         for (int b = 0; b < B; ++b)
             a[b] = fmaf(weight,p.query[(b*p.heads+h)*256+i],a[b]);
@@ -137,7 +138,7 @@ __global__ void absorb_strip(MLA p, int queries) {
     float a[strip]{};
     #pragma unroll 4
     for (int i = 0; i < 192; ++i) {
-        float k = bf(w[i*512+col]);
+        float k = bf(w[p.tiled ? mla_layout::key(i,col) : i*512+col]);
         #pragma unroll
         for (int m = 0; m < strip; ++m)
             if (base+m < queries) a[m] = fmaf(k,q[m*p.heads*256+i],a[m]);
@@ -154,12 +155,12 @@ __global__ void absorb_strip(MLA p, int queries) {
 __global__ void expand_strip(MLA p, int queries) {
     int lane = threadIdx.x%32, row = blockIdx.x*8+threadIdx.x/32;
     int h = row/256, base = blockIdx.y*strip;
-    auto w = p.kv_b + (h*448+192+row%256)*512;
+    auto w = p.kv_b + (h*448+192)*512;
     auto x = reinterpret_cast<const float2*>(p.context)+(base*p.heads+h)*256;
     float a[strip]{};
     #pragma unroll
     for (int j = lane; j < 256; j += 32) {
-        auto v = pair(w,j);
+        auto v = pair(w,p.tiled ? mla_layout::value(row%256,2*j)/2 : row%256*256+j);
         #pragma unroll
         for (int m = 0; m < strip; ++m) {
             if (base+m >= queries) break;
@@ -287,7 +288,7 @@ __global__ void expand_value(MLA p) {
     constexpr int rows = value_rows<B>;
     int lane = threadIdx.x%32, row = (blockIdx.x*8+threadIdx.x/32)*rows;
     int h = row/256;
-    auto w = p.kv_b + (h*448+192+row%256)*512;
+    auto w = p.kv_b + (h*448+192)*512;
     float s[rows][B]{};
     // Load B context pairs once for adjacent outputs in the same head.
     // Limit unroll to avoid spilling the live accumulators on Wave64.
@@ -295,7 +296,10 @@ __global__ void expand_value(MLA p) {
     for (int j = lane; j < 256; j += 32) {
         float2 v[rows];
         #pragma unroll
-        for (int r = 0; r < rows; ++r) v[r] = pair(w+r*512,j);
+        for (int r = 0; r < rows; ++r) {
+            int col = row%256+r;
+            v[r] = pair(w,p.tiled ? mla_layout::value(col,2*j)/2 : col*256+j);
+        }
         #pragma unroll
         for (int b = 0; b < B; ++b) {
             auto x = reinterpret_cast<const float2*>(p.context+(b*p.heads+h)*512)[j];

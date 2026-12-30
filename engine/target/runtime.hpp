@@ -150,6 +150,15 @@ struct Weights {
     BF bf(const string& name, size_t n, bool* packed = nullptr) const {
         return get<uint16_t>(name,DType::BF16,n,packed);
     }
+    BF kv_b(const string& name, size_t count, bool& packed, bool& tiled) const {
+        auto w = m.weight(name);
+        tiled = w.encoding == Encoding::bf16_mla;
+        if (!tiled) return bf(name,count,&packed);
+        if (w.values.device != device || w.values.bytes != count*sizeof(uint16_t))
+            throw std::runtime_error("unexpected tiled MLA projection: "+name);
+        packed = false;
+        return reinterpret_cast<BF>(w.values.data);
+    }
     const float* fp(const string& name, size_t n) const { return get<float>(name,DType::F32,n); }
     void linear(const Run&, const string&, const float*, float*, int rows, int cols,
                 bool bias = false) const;
