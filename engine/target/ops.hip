@@ -51,9 +51,9 @@ __global__ void pack_verify(const float* x, Pair* data, float* scale, int k) {
 #endif
 }
 
-__global__ void verify_mm(Linear a, const Pair* __restrict__ x, const float* scale, float* parts) {
+__global__ void verify_mm(Linear a, const Pair* __restrict__ x, const float* scale, float* parts, int live) {
 #if !defined(__gfx1201__)
-    (void)a; (void)x; (void)scale; (void)parts;
+    (void)a; (void)x; (void)scale; (void)parts; (void)live;
 #else
     int t = threadIdx.x, wave = t/32, r = t%16, half = t/16%2;
     int row = blockIdx.x*16+r, groups = a.cols/128, g = blockIdx.y*8+wave;
@@ -72,14 +72,15 @@ __global__ void verify_mm(Linear a, const Pair* __restrict__ x, const float* sca
     __syncthreads();
     // One owner per output. Keep the two ordered sums independent until
     // the final add, without a second pass through shared memory.
-    if (t < 128) {
+    if (t < 16*live) {
         float hi = 0, lo = 0;
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             hi += tile[2*j][t];
             lo += tile[2*j+1][t];
         }
-        parts[(blockIdx.y*8+t/16)*a.rows+row] = hi+lo;
+        // Match verify_reduce starting from +0 even for a signed zero.
+        parts[(blockIdx.y*8+t/16)*a.rows+row] = live == 8 ? hi+lo : 0.f+(hi+lo);
     }
 #endif
 }
@@ -90,8 +91,9 @@ __global__ void fp6_mm(FP6Linear a, const Pair* __restrict__ x,
     (void)a; (void)x; (void)scale; (void)parts; (void)k;
 #else
     int t = threadIdx.x, wave = t/32, r = t%16, half = t/16%2;
-    int row = blockIdx.x*16+r, groups = a.cols/128, g = blockIdx.y*8+wave;
-    FP6Tile tile(a.data,blockIdx.x*groups+g,t%32);
+    // Adjacent workgroups fetch adjacent 8-stripe spans in FP6 storage.
+    int row = blockIdx.y*16+r, groups = a.cols/128, g = blockIdx.x*8+wave;
+    FP6Tile tile(a.data,blockIdx.y*groups+g,t%32);
     Acc dot{};
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
@@ -114,7 +116,7 @@ __global__ void fp6_mm(FP6Linear a, const Pair* __restrict__ x,
         float y = 0;
         #pragma unroll
         for (int j = 0; j < 8; ++j) y += partial[j][t];
-        parts[(blockIdx.y*k+t/16)*a.rows+row] = y;
+        parts[(blockIdx.x*k+t/16)*a.rows+row] = y;
     }
 #endif
 }
@@ -418,6 +420,49 @@ __global__ void restore(BF w, uint16_t* dst) {
     }
 }
 
+// Two independent rows use one physical grid. No partial sums are shared.
+// Each wave retains the original four FMAs per stripe and sum<32> tree.
+template<int K, int U, int Threads, bool Pad>
+__global__ void project_pair(BF w0, BF w1, const float* __restrict__ x, float* y0, float* y1,
+                             int rows0, int rows1) {
+    int row = blockIdx.x*(Threads/32)+threadIdx.x/32;
+    constexpr int D = width;
+    if (Pad && blockIdx.x+1 == gridDim.x) return;
+    const int lane = threadIdx.x%32;
+    const bool second = row >= rows0;
+    if (second) row -= rows0;
+    auto w = reinterpret_cast<const uint2*>((second ? w1 : w0)+row*D);
+    float acc[K]{};
+    #pragma clang loop unroll_count(U)
+    for (int i = lane; i < D/4; i += 32) {
+        const uint2 v = w[i];
+        float a = bf(v.x), b = bf(v.x>>16), c = bf(v.y), d = bf(v.y>>16);
+        #pragma unroll
+        for (int t = 0; t < K; ++t) {
+            auto z = reinterpret_cast<const float4*>(x+t*D)[i];
+            acc[t] = fmaf(a,z.x,fmaf(b,z.y,fmaf(c,z.z,fmaf(d,z.w,acc[t]))));
+        }
+    }
+    auto y = second ? y1 : y0;
+    int rows = second ? rows1 : rows0;
+    #pragma unroll
+    for (int t = 0; t < K; ++t) {
+        float z = sum<32>(acc[t]);
+        if (!lane) y[t*rows+row] = z;
+    }
+}
+
+template<int K>
+void launch_pair(BF w0, BF w1, const float* x, float* y0, float* y1, int n, int m, Stream s) {
+    // All three grids use whole workgroups. On gfx1201 ending the 2048-row
+    // router launch on a short empty block avoids a repeatable dispatch stall.
+    constexpr int unroll = K <= 3 ? 4 : K <= 5 ? 3 : K == 6 ? 2 : 1;
+    if (n == experts)
+        project_pair<K,(K == 5 ? 2 : 4),128,true><<<(n+m)/4+1,128,0,s>>>(w0,w1,x,y0,y1,n,m);
+    else
+        project_pair<K,unroll,64,false><<<(n+m)/2,64,0,s>>>(w0,w1,x,y0,y1,n,m);
+}
+
 // Each subwave loads a full 128-channel stripe. Reuse it across verify slots.
 // Adjacent BF16 output rows share one activation load for short proposals.
 template<int B, bool Exact = true, int Rows = 1>
@@ -609,10 +654,11 @@ void verify_fp8(Linear a, const float* x, float* y, float* scratch, int k, Strea
     auto scale = scratch+groups*512;
     auto parts = scale+groups*8;
     pack_verify<><<<groups,128,0,s>>>(x,data,scale,k);
-    // With one stripe and eight live rows, the partial tile is already
-    // the entire result. Narrower tiles still need to discard padding.
-    bool direct = groups == 8 && k == 8;
-    verify_mm<<<dim3(a.rows/16,groups/8),256,0,s>>>(a,data,scale,direct ? y : parts);
+    // A single stripe is already final. Suppress padded stores here rather
+    // than launching a separate reduction just to discard those rows.
+    bool direct = groups == 8;
+    verify_mm<<<dim3(a.rows/16,groups/8),256,0,s>>>(a,data,scale,direct ? y : parts,
+                                                  direct ? k : max_batch);
     if (!direct) finish_verify(parts,y,groups/8,8*a.rows,k*a.rows,s);
 #else
     (void)scratch;
@@ -642,7 +688,7 @@ void fp6_linear(FP6Linear a, const float* x, float* y, float* scratch, int k, St
     for (; k > 0; k -= 8) {
         int rows = std::min(k,8), count = rows*a.rows;
         pack_verify<><<<groups,128,0,s>>>(x,data,scale,rows);
-        fp6_mm<<<dim3(a.rows/16,groups/8),256,0,s>>>(a,data,scale,parts,rows);
+        fp6_mm<<<dim3(groups/8,a.rows/16),256,0,s>>>(a,data,scale,parts,rows);
         finish_verify(parts,y,groups/8,count,count,s);
         x += rows*a.cols;
         y += count;
@@ -706,6 +752,17 @@ void swa_rope(float* q, const float* kv, void* cache, KVFormat format, int rows,
 void restore_bf(BF w, uint16_t* dst, int count, bool kv, Stream s) {
     if (kv) restore<true><<<count/2048,128,0,s>>>(w,dst);
     else restore<false><<<count/2048,128,0,s>>>(w,dst);
+}
+
+void bf_pair(BF w0, BF w1, const float* x, float* y0, float* y1, int n, int m, int k, Stream s) {
+    const bool shape = (n == 1024 && m == 576) || (n == experts && m == dim) ||
+                       (n == dim && m == dim);
+    if (!shape || k < 1 || k > max_batch) throw std::invalid_argument("BF16 pair shape");
+    using Launch = decltype(&launch_pair<1>);
+    static constexpr Launch launch[] = {launch_pair<1>,launch_pair<2>,launch_pair<3>,launch_pair<4>,
+                                        launch_pair<5>,launch_pair<6>,launch_pair<7>,launch_pair<8>};
+    static_assert(sizeof(launch)/sizeof(launch[0]) == max_batch);
+    launch[k-1](w0,w1,x,y0,y1,n,m,s);
 }
 
 void bf_linear(BF w, const float* x, float* y, int rows, int cols, int k, Stream s, BF bias, bool packed) {

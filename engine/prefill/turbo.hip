@@ -39,7 +39,9 @@ template<bool Value, bool Packed = false, bool Tiled = false>
 __global__ void project(MLA p, int rows) {
     static_assert(!(Tiled && Packed));
     int h = blockIdx.y, l = threadIdx.x%16, part = threadIdx.x/16%2;
-    constexpr int columns = Tiled && Value ? 32 : 64;
+    constexpr int columns = 64;
+    // A final empty X group per K head balances the gfx1201 dispatch.
+    if (Tiled && !Value && blockIdx.x >= 512/columns) return;
     int col = blockIdx.x*columns+threadIdx.x/32*16+l;
     int base = blockIdx.z*16;
     int src = min(base+l,rows-1)*p.heads+h;
@@ -193,6 +195,7 @@ __global__ void gather(MLA p, int keys, H* v, int valid) {
 
 __global__ void scores(MLA p, int keys) {
     int t = threadIdx.x, lane = t%16, part = t/16%2;
+    if (int(blockIdx.x)*64 >= keys) return;
     int q = blockIdx.z, head = blockIdx.y*16;
     int key = blockIdx.x*64+t/32*16+lane;
     auto a = reinterpret_cast<const H*>(p.absorbed)+q*p.heads*72+head+lane;
@@ -234,23 +237,63 @@ __global__ void softmax(MLA p, int keys) {
     for (int i = t; i < keys; i += 256) score[i] /= mass;
 }
 
-// V^T P^T. Reuse probabilities for 64 channels in registers.
+// Fixed Agent tiles: retain the input logits and exponentials in registers.
+// Keep the same lane assignment, sequential sum and two reduction trees as
+// softmax(). At 576 keys the last 192 lanes have only two terms.
+template<int Keys>
+__global__ void tile_softmax(MLA p, int queries) {
+    static_assert(Keys == 512 || Keys == 576 || Keys == 2048);
+    constexpr int slots = (Keys+255)/256;
+    int t = threadIdx.x, row = blockIdx.x;
+    if (row >= queries*p.heads) return;
+    __shared__ float maxima[8], sums[8];
+    float* score = p.context+row*Keys;
+    float sink = p.sink[row%p.heads], hi = sink, v[slots];
+    #pragma unroll
+    for (int i = 0; i < slots; ++i) {
+        int j = t+256*i;
+        v[i] = j < Keys ? score[j] : -INFINITY;
+        hi = fmaxf(hi,v[i]);
+    }
+    hi = max32(hi);
+    if (t%32 == 0) maxima[t/32] = hi;
+    __syncthreads();
+    hi = max32(maxima[t%8]);
+    float mass = 0;
+    #pragma unroll
+    for (int i = 0; i < slots; ++i) {
+        v[i] = expf(v[i]-hi);
+        mass += v[i];
+    }
+    mass = sum<32>(mass);
+    if (t%32 == 0) sums[t/32] = mass;
+    __syncthreads();
+    mass = __shfl(sum<8>(sums[t%8]),0,32)+expf(sink-hi);
+    #pragma unroll
+    for (int i = 0; i < slots; ++i)
+        if (t+256*i < Keys) score[t+256*i] = v[i]/mass;
+}
+
+// V^T P^T. Narrow batches expose more independent channels instead of
+// splitting the reduction over keys. One wave covers Tiles*16 channels.
+template<int Tiles = 4, int Waves = 4, int Unroll = 4>
 __global__ void weighted(MLA p, int keys, const H* v) {
+    static_assert(32%(Tiles*Waves) == 0);
     int l = threadIdx.x%16, part = threadIdx.x/16%2;
     int q = blockIdx.z, h = blockIdx.y*16+l;
-    int d = blockIdx.x*256+threadIdx.x/32*64;
+    int d = (blockIdx.x*Waves+threadIdx.x/32)*Tiles*16;
     auto prob = p.context+(q*p.heads+h)*keys;
     v += (p.ids ? q*keys*64 : 0)+d+l;
-    F acc[4]{};
-    #pragma unroll 4
+    F acc[Tiles]{};
+    #pragma clang loop unroll_count(Unroll)
     for (int i = 0; i < keys; i += 16) {
         H a = half8(prob+i+part*8);
         #pragma unroll
-        for (int j = 0; j < 4; ++j)
+        for (int j = 0; j < Tiles; ++j)
             acc[j] = mm(v[(i/8+part)*512+j*16],a,acc[j]);
     }
     #pragma unroll
-    for (int j = 0; j < 4; ++j)
+    for (int j = 0; j < Tiles; ++j)
         *reinterpret_cast<F*>(p.absorbed+(q*p.heads+h)*512+d+j*16+part*8) = acc[j];
 }
 // One wave owns 16 routed tokens by 16 output rows. Adjacent 8-row
@@ -547,16 +590,27 @@ void matrix_attention(MLA p, int queries, hipStream_t s) {
         auto value = reinterpret_cast<H*>(p.parts)+slices*keys*72;
         dim3 kg(8,p.heads,(n+15)/16), vg(4,p.heads,(n+15)/16);
         if (p.packed) project<false,true><<<kg,128,0,s>>>(p,n);
-        else if (p.tiled) project<false,false,true><<<kg,128,0,s>>>(p,n);
+        else if (p.tiled) project<false,false,true><<<dim3(9,p.heads,kg.z),128,0,s>>>(p,n);
         else project<false><<<kg,128,0,s>>>(p,n);
         dim3 grid(keys/16,slices);
         if (p.cache.format == KVFormat::q8_0_v1) gather<true><<<grid,256,0,s>>>(p,keys,value,valid);
         else gather<false><<<grid,256,0,s>>>(p,keys,value,valid);
-        scores<<<dim3(keys/64,p.heads/16,n),128,0,s>>>(p,keys);
-        softmax<<<n*p.heads,256,0,s>>>(p,keys);
-        weighted<<<dim3(2,p.heads/16,n),128,0,s>>>(p,keys,value);
+        // On gfx1201 an otherwise full final group can stall these short
+        // grids. One trailing inactive block, no extra query or KV slot.
+        const bool pad = p.tiled && p.ids && n >= 8 && keys == 2048;
+        scores<<<dim3(keys/64+pad,p.heads/16,n),128,0,s>>>(p,keys);
+        const int jobs = n*p.heads+1;
+        if (p.tiled && keys == 2048) tile_softmax<2048><<<jobs,256,0,s>>>(p,n);
+        else if (p.tiled && keys == 576) tile_softmax<576><<<jobs,256,0,s>>>(p,n);
+        else if (p.tiled && keys == 512) tile_softmax<512><<<jobs,256,0,s>>>(p,n);
+        else softmax<<<n*p.heads,256,0,s>>>(p,keys);
+        if (p.tiled && p.ids && n <= 4)
+            weighted<1,4,8><<<dim3(8,p.heads/16,n),128,0,s>>>(p,keys,value);
+        else if (p.tiled && n <= 8)
+            weighted<2,2,4><<<dim3(8,p.heads/16,n),64,0,s>>>(p,keys,value);
+        else weighted<><<<dim3(2,p.heads/16,n),128,0,s>>>(p,keys,value);
         if (p.packed) value_z0<<<dim3(16,p.heads),128,0,s>>>(p,n);
-        else if (p.tiled) project<true,false,true><<<dim3(8,p.heads,vg.z),64,0,s>>>(p,n);
+        else if (p.tiled) project<true,false,true><<<vg,128,0,s>>>(p,n);
         else project<true><<<vg,128,0,s>>>(p,n);
         p.length += n;
         p.query += n*p.heads*256;

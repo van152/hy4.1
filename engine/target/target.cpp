@@ -129,6 +129,24 @@ struct Stage {
     bool matrix = false;
     const int matrix_min;
 
+    // This choice is fixed for all captures of a given stage. The raw
+    // path remains available for adapters, router taps and other formats.
+    bool paired = false;
+
+    bool try_pair(const Run& r, const string& p, const string& q,
+                  float* y0, float* y1, int n, int m) const {
+        if (!paired || r.profile || r.trace || !matrix_decode()) return false;
+        auto left = p+".weight", right = q+".weight";
+        auto valid = [&](const string& name, int rows) {
+            const auto& t = w.c.at(name);
+            return t.dtype == DType::BF16 && t.encoding == Encoding::plain &&
+                   t.shape.size() == 2 && t.shape[0] == size_t(rows) && t.shape[1] == width;
+        };
+        if (!valid(left,n) || !valid(right,m)) return false;
+        bf_pair(w.bf(left,n*width),w.bf(right,m*width),a.mix.p,y0,y1,n,m,r.k,r.s);
+        return true;
+    }
+
     Stage(Weights weights, int n, Config cfg, int lo, int hi, Routing& routes,
           const std::shared_ptr<runtime::Engram>& io)
         : w(weights), first(lo), end(hi), queue(w.device),
@@ -139,6 +157,8 @@ struct Stage {
         HY4_HIP(hipGetDeviceProperties(&prop,w.device));
         w.packed_scratch = a.splits.p;
         matrix = !w.device && end == layers && !std::strncmp(prop.gcnArchName,"gfx1201",7);
+        paired = cfg.agent_fast && matrix && static_router && !w.m.placement().z0_savings &&
+                 !LoraBank::instance(w.device).active;
     }
 
     HC hyper(const Run& r, const string& base, bool final = false) {
@@ -195,11 +215,13 @@ struct Stage {
         auto kv = dynamic ? a.kv_row.p : state.project(r,a.kv_row.p);
         auto proj = sparse ? Profile::dsa_proj : Profile::swa_proj;
         r.timed(proj,[&] {
-            w.linear(r,p+"q_a_proj",a.mix.p,a.qa.p,1024,width);
+            const bool both = i && try_pair(r,p+"q_a_proj",p+"kv_a_proj_with_mqa",
+                                            a.qa.p,kv,1024,576);
+            if (!both) w.linear(r,p+"q_a_proj",a.mix.p,a.qa.p,1024,width);
             rms(a.qa.p,w.bf(p+"q_a_layernorm.weight",1024),1024,1024,r.k,r.s);
             wide_linear(r,p+"q_b_proj",a.qa.p,a.q.p,size,1024);
             if (!dynamic) rotate(a.q.p,256,h,rot,r.k,r.s);
-            w.linear(r,p+"kv_a_proj_with_mqa",a.mix.p,kv,576,width);
+            if (!both) w.linear(r,p+"kv_a_proj_with_mqa",a.mix.p,kv,576,width);
             rms(kv,w.bf(p+"kv_a_layernorm.weight",512),512,576,r.k,r.s);
             if (dynamic && !sparse) swa_rope(a.q.p,kv,state.data.p,state.format,state.rows,
                                   cache.swa.p,a.position.p,r.k,r.s);
@@ -306,8 +328,10 @@ struct Stage {
         auto projections = [&] {
             int size = i ? dim : dense_width;
             auto base = i ? p+"shared_experts." : p;
-            w.linear(r,base+"gate_proj",a.mix.p,a.g.p,size,width);
-            w.linear(r,base+"up_proj",a.mix.p,a.up.p,size,width);
+            if (!i || !try_pair(r,base+"gate_proj",base+"up_proj",a.g.p,a.up.p,size,size)) {
+                w.linear(r,base+"gate_proj",a.mix.p,a.g.p,size,width);
+                w.linear(r,base+"up_proj",a.mix.p,a.up.p,size,width);
+            }
             swiglu(a.g.p,a.up.p,r.k*size,r.s);
             w.linear(r,base+"down_proj",a.g.p,i ? a.shared.p : a.branch.p,width,size);
             if (!i) rms(a.branch.p,w.bf(p+"post_fc2_norm.weight",width),width,width,r.k,r.s);
@@ -359,8 +383,11 @@ struct Stage {
         auto route = [&] {
             if (i) r.timed(Profile::router_latent,[&] {
                 auto p = prefix(i);
-                w.linear(r,p+"mlp.gate",a.mix.p,a.packet.p,experts,width);
-                w.linear(r,p+"mlp.routed_expert_down_proj",a.mix.p,a.packet.p+r.k*experts,dim,width);
+                auto x = a.packet.p+r.k*experts;
+                if (!try_pair(r,p+"mlp.gate",p+"mlp.routed_expert_down_proj",a.packet.p,x,experts,dim)) {
+                    w.linear(r,p+"mlp.gate",a.mix.p,a.packet.p,experts,width);
+                    w.linear(r,p+"mlp.routed_expert_down_proj",a.mix.p,x,dim,width);
+                }
             });
         };
         auto output = [&] {

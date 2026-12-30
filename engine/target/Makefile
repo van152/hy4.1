@@ -105,6 +105,9 @@ build/check_compact: ../core/check_compact.cpp ../core/expert_plan.hpp ../core/t
 build/check_mla_tile: build/check_mla_tile.o build/turbo.o deps
 	hipcc $(ARCH) build/check_mla_tile.o build/turbo.o $(kernels) -lgomp -o $@
 
+build/check_agent_device: build/check_agent_device.o build/ops.o deps
+	hipcc $(ARCH) build/check_agent_device.o build/ops.o $(kernels) ../runtime/build/libhy4_runtime.a ../core/build/libhy4_tier.a -lgomp -l:libjansson.so.4 -pthread -o $@
+
 build/check_quant: build/check_quant.o build/ops.o deps
 	hipcc $(ARCH) build/check_quant.o build/ops.o $(kernels) ../runtime/build/libhy4_runtime.a ../core/build/libhy4_tier.a -lgomp -l:libjansson.so.4 -pthread -o $@
 
