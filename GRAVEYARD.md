@@ -107,3 +107,9 @@ Record disproven hypotheses and dead ends here with exact measurements so nobody
 
 - Replacing the overlap host event wait with a wait on its recording stream did **not** recover K1 (5.87 → 6.03 tok/s vs A0 12.96). No cross-device stream joins in the trace. With the original events and `GPU_MAX_HW_QUEUES=1`, median GPU0 router wait fell from 2814 to 704 µs (14.15 tok/s). Retest that process-local workaround, not a global default.
 - Retire **B25 as a K8 speed optimization on this pair**, not as a capacity option. With global W4, no graphs and device greedy, A0/B25 delivered 37.55/28.54 pos/s. Of B25's 225.17 ms host wait over two tiles, just 1.55 ms was in explicit bridge waits; 137.61 ms was at VII routers. Fencing every VII launch moved the time out of the wait counter without improving throughput (27.90 pos/s, slightly different slot caps). See the [L31 ledger](control/ledger/L31-live-server-vit-and-b25-diag.json) for attribution, spill experiment and limits.
+
+## 2026-12-30 audit snapshot (post-L80b)
+
+- L81 N2/N4 were rejected; L81b HC-edge was reverted; L81c (FP6 P-cross + HC-edge) remained unmerged and showed an intermediate regression. Do not mix candidate arms into one lane before single-arm acceptance.
+- Offline replay of `tracks/hotset/routes.npz` at equal VRAM slots: a last-miss Foresight pool reduced cold panels only ~1–4% for K4/K8 windows; naive online expert swaps mostly regressed because a 3.65 MB H2D copy (0.15–0.30 ms) needs 2–4 future GPU hits to pay back.
+- Performance evidence boundary: 74.40 vs 64.33 tok/s and the Engram 98→660 ms wait were self-reported without raw per-round logs; `aio_wait_us` is host wait, not SSD latency. See `docs/research/AUDIT-2026-12-30.md`, `COMMUNITY-2026-12-30.md` and `WHY-NO-BREAKTHROUGH-2026-12-30.md`.

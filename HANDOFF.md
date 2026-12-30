@@ -1,5 +1,7 @@
 # HANDOFF — Hy4.1-flash-INT4 · L28 Grand Unification v3
 
+> **Historical L0–L28 handoff.** `main` is now L80b; see [README.md](README.md) and [docs/research/](docs/research/README.md) for the current state, audit and roadmap. The L28 gates below remain the recovery/verification contract.
+
 **26 Dec 2026 CST · one offline candidate, no production or main promotion.** Use
 `exp/L28-final-unification-v3` (local baseline `531c295`, L24 `4542b21`, L25 `12034ff`).
 [Unified evidence](control/ledger/L28-final-unification-v3.json) · [Scoreboard](SCOREBOARD.md) ·

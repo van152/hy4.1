@@ -1,5 +1,11 @@
 # hy4-infra Scoreboard
 
+> **Current main: L80b** (`0735185`, merged in `96d11df`). Rows below are historical L0–L28 campaigns.
+> Self-reported L80 baseline (brief values, raw per-round logs still pending audit): 4K FP6+Z0
+> `1610/4150` peak **74.40 tok/s** (second round **64.33**); five scenarios ZH 52.87 / EN 54.45 /
+> Fib 105.79 / Math 75.08 / LIS 108.91. Agent Z0 `854/4370`: Python 62.06 / Bash 49.38 / Hello 40.11,
+> cold TTFT 21.998 s. See [docs/research/AUDIT-2026-12-30.md](docs/research/AUDIT-2026-12-30.md).
+
 | Lane | Commit | Milestone | Parity | Decode tok/s | Peak VRAM (GPU0/GPU1) | Peak RAM | Notes |
 |---|---|---|---|---:|---:|---:|---|
 | `L0-oracle-and-spec` | `d3653fb` | Full 42L + DFly + ViT FP32 oracle | **max err 0** (604K target, 846K DFly, ViT) | — | CPU only | 0.64 GiB | 6/6 golden fixtures; NPZ at `/mnt/z/aiproject/hy4-infra/wt/L0-oracle-and-spec/build-gold/` |

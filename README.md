@@ -72,7 +72,26 @@ bin/hy4-engine --help
 | `scripts/` | Fast and agent benchmarks, telemetry reporting. |
 | `control/`, `deploy/` | GPU guards, launch/recovery helpers and the disabled systemd template. |
 | `docs/` | [Model specification](docs/model_spec.md) and the historical [L28 runbook](docs/MORNING-QUICKSTART.md). |
+| `docs/research/` | Current audit, community-framework comparison, deep-dive roadmap and maintenance notes (2026-12-30). |
 | `SCOREBOARD.md`, `HANDOFF.md`, `GRAVEYARD.md` | Historical measurements, handoff notes and known pitfalls. Verify claims against the current branch and hardware. |
+| `Makefile`, `scripts/check_python.py` | Offline repository checks; no GPU or model required for `make check`. |
+
+## Repository checks
+
+```bash
+make check          # Python syntax + shell syntax, no GPU/model
+make check-native   # native CPU loader/decode/KV/profile checks (Linux toolchain)
+```
+
+On Windows/NTFS checkouts the executable bit may be lost; run wrappers with `bash` or
+`chmod +x bin/hy4-engine bin/hy4-server scripts/*.sh`. If Git reports only mode changes,
+`git config core.filemode false` is appropriate for such a checkout.
+
+## Branch archive
+
+Experimental branches are kept as tags `archive/exp/<name>` once they are no longer active.
+Only `main` and the currently active experiment branch should remain as branches.
+See [docs/research/README.md](docs/research/README.md) for the research log index.
 
 ## Scope and limits
 
