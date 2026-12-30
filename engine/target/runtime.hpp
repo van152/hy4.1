@@ -89,6 +89,7 @@ struct Run {
     bool overlap = false;
     int image_start = 0, image_end = 0;
     bool agent_pair = false; // full, equal halves in native Agent bulk only
+    bool agent_verify = false; // fixed for every replay of the same width graph
 
     template<class F> void timed(Profile::Stage stage, F work, bool on_device = true) const {
         if (!profile) return work();

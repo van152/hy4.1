@@ -6,7 +6,7 @@ ARCH := --offload-arch=gfx1201 --offload-arch=gfx906:sramecc+:xnack-
 FLAGS := -O3 -std=c++17 -Wall -Wextra
 CPU := $(FLAGS) -mavx2 -mfma -fopenmp -D__HIP_PLATFORM_AMD__ -isystem $(ROCM)/include -MMD -MP
 kernels := $(addprefix ../kernels/build/,fp8.o ihc.o indexer.o mla.o moe.o moe_avx2.o moe_q_avx2.o cold_mixedbit.o)
-objects := build/target.o build/spec.o build/routing.o build/memory.o build/ops.o build/prefill.o build/dispatch.o build/turbo.o build/host_gate.o
+objects := build/target.o build/spec.o build/routing.o build/memory.o build/ops.o build/prefill.o build/dispatch.o build/turbo.o build/host_gate.o build/agent_index.o
 
 .PHONY: all deps cpu-check agent-check
 all: build/target build/safe
@@ -84,6 +84,9 @@ build/prefill.o: ../prefill/engine.cpp | build
 build/dispatch.o: ../prefill/dispatch.cpp | build
 	$(CXX) $(CPU) -c $< -o $@
 
+build/agent_index.o: agent_index.hip ops.hpp greedy.hpp ../kv.hpp ../geometry.hpp $(wildcard ../kernels/*.hpp) | build
+	hipcc $(FLAGS) $(ARCH) -c $< -o $@
+
 build/ops.o: ops.hip ops.hpp greedy.hpp state.hpp ../runtime/proposal.hpp ../runtime/cache.hpp ../kv.hpp ../geometry.hpp $(wildcard ../kernels/*.hpp) | build
 	hipcc $(FLAGS) $(ARCH) -c $< -o $@
 
@@ -108,8 +111,11 @@ build/check_compact: ../core/check_compact.cpp ../core/expert_plan.hpp ../core/t
 build/check_mla_tile: build/check_mla_tile.o build/turbo.o deps
 	hipcc $(ARCH) build/check_mla_tile.o build/turbo.o $(kernels) -lgomp -o $@
 
-build/check_agent_device: build/check_agent_device.o build/ops.o build/host_gate.o deps
-	hipcc $(ARCH) build/check_agent_device.o build/ops.o build/host_gate.o $(kernels) ../runtime/build/libhy4_runtime.a ../core/build/libhy4_tier.a -lgomp -l:libjansson.so.4 -pthread -o $@
+build/check_agent_verify: build/check_agent_verify.o build/libtarget.a deps
+	hipcc $(ARCH) build/check_agent_verify.o build/libtarget.a $(kernels) ../runtime/build/libhy4_runtime.a ../core/build/libhy4_tier.a -lgomp -l:libjansson.so.4 -pthread -o $@
+
+build/check_agent_device: build/check_agent_device.o build/ops.o build/host_gate.o build/agent_index.o deps
+	hipcc $(ARCH) build/check_agent_device.o build/ops.o build/host_gate.o build/agent_index.o $(kernels) ../runtime/build/libhy4_runtime.a ../core/build/libhy4_tier.a -lgomp -l:libjansson.so.4 -pthread -o $@
 
 build/check_quant: build/check_quant.o build/ops.o deps
 	hipcc $(ARCH) build/check_quant.o build/ops.o $(kernels) ../runtime/build/libhy4_runtime.a ../core/build/libhy4_tier.a -lgomp -l:libjansson.so.4 -pthread -o $@

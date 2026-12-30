@@ -28,6 +28,7 @@ into matrix attention and a faster routed expert policy. Per-width graphs also
 apply to short fast-path text turns; HY4_GRAPH=0 disables graph capture.
 Native GGUF: --text-only --max-ctx 204800 --profile code with HY4_AGENT=1
 uses a calibrated Agent order and incremental KV continuation by default.
+HY4_AGENT_VERIFY=0 disables paired verification fusions, not target validation.
 HY4_AGENT_PIPE=0 disables native long-tile gate assistance and Engram lookahead.
 HY4_AGENT_VII_PACE=0 disables bounded VII idle-gap markers during Agent verification.
 HY4_AGENT_OPT=0 restores the previous native path; HY4_AGENT_CONTINUE=0
@@ -42,7 +43,8 @@ A0 W4 text Q8_0 slot caps: 4K 1250,4150; 32K 1280,4150; 200K 756,4300.
 200K defaults to 2048-row turbo prefill with 256-row resident tiles.
 HY4_PP_PIPE=0 disables lookahead. HY4_PP_TRACE=1 logs chunk timings;
 HY4_PP_PROFILE=1 serializes stages for detailed timing instead of peak speed.
-HY4_BASE_SLOTS overrides automatic sizing; live VRAM/RAM checks still apply.
+HY4_BASE_SLOTS caps placement; live VRAM/RAM checks still apply.
+Native Agent uses 2048-row prefill even with slot caps unless HY4_CHUNK is set.
 HY4_SAFE_CORES=9 or 10 selects the legacy 30s launcher.
 MODEL defaults to /mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4; PYTHON to .venv/bin/python or python3.
 HELP

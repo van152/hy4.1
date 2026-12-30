@@ -86,7 +86,7 @@ struct Device {
     void launch(const Run& r, int layer, const Plan& plan, float* staging,
                 const float* local_x, float* merged, Stream s, bool residual = false,
                 const float* mapped_input = nullptr,
-                const uint8_t* qt = nullptr) {
+                const uint8_t* qt = nullptr, const uint16_t* ready = nullptr) {
         int inputs = local_x && !residual ? 0 : r.k*dim;
         int floats = inputs+r.k*routes;
         size_t job_bytes = plan.jobs.size()*sizeof(Job);
@@ -108,6 +108,7 @@ struct Device {
         MoE m{nullptr,jobs,local_x ? local_x : base,base+inputs,mid.p,part.p,merged,
               nullptr,qt ? nullptr : table.p+layer*experts};
         if (qt) {
+            m.xh = ready;
             m.qviews = qtable.p+layer*experts;
             m.qtype[0] = qt[0]; m.qtype[1] = qt[1]; m.qtype[2] = qt[2];
             gpu_quant_moe(plan,m,s,mixed_grid);
@@ -466,8 +467,15 @@ struct Routing::Impl {
             published.record(r.s);
             published.join(dma);
         }
+        // Both cards consume the same rounded verifier input. Publish it
+        // once beside the full FP32 host packet. Keep the VII receive slot
+        // separate from first.out, which holds the return from that device.
+        const bool packed = r.agent_verify && compact && fast && peer_x && !r.overlap;
+        auto xh = packed ? reinterpret_cast<uint16_t*>(first.mid.p)+r.k*routes*dim : nullptr;
+        auto x7 = packed ? reinterpret_cast<uint16_t*>(peer_x) : nullptr;
         if (fast) {
-            publish_router(packet,mapped_router,peer_x,r.k,dma);
+            if (packed) publish_half(packet,mapped_router,xh,x7,r.k,dma);
+            else publish_router(packet,mapped_router,peer_x,r.k,dma);
             if (r.stats) {
                 r.stats->bytes += r.k*(experts+dim)*sizeof(float);
                 ++r.stats->data_legs;
@@ -568,7 +576,7 @@ struct Routing::Impl {
             auto input = mapped[1]-(peer-staging);
             second.launch(r,layer,b,staging,peer_x,peer_write ? first.out.p : mapped[1],
                           remote.s,false,input,
-                          compact ? qtypes[layer].data() : nullptr);
+                          compact ? qtypes[layer].data() : nullptr,x7);
             peer_done.record(remote.s);
             HY4_HIP(hipSetDevice(0));
             if (compact && scope->policy.pace_vii && r.stats) note_peer(*scope);
@@ -578,7 +586,7 @@ struct Routing::Impl {
             auto input = fast ? mapped[0]-(peer-local) : nullptr;
             first.launch(r,layer,a,local,packet+r.k*experts,merged,r.overlap ? hot.s : r.s,
                          false,input,
-                         compact ? qtypes[layer].data() : nullptr);
+                         compact ? qtypes[layer].data() : nullptr,xh);
             if (r.overlap) hot_done.record(hot.s);
         }
         if (!fast && !r.overlap && !r.profile) shared();

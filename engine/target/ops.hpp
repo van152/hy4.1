@@ -9,10 +9,48 @@ using Stream = hipStream_t;
 
 struct Tokens { int id[max_batch]; };
 
+// Fixed decoded packet for the Agent Q-A/KV-A pair. The 8-row FP8
+// operands are private scratch. Only live rows reach either output.
+struct VerifyPair {
+    Linear query;
+    FP6Linear gate;
+    float *qa, *kv;
+    BF q_norm, kv_norm;
+    const float* mix;
+    float *q, *gates, *scratch;
+    // Optional SWA store. Position is a device pointer for graph replay.
+    uint16_t* ring = nullptr;
+    int rows = 0;
+    const float* angles = nullptr;
+    const int* position = nullptr;
+};
+void verify_pair(VerifyPair, int k, Stream);
+
+// Linear DSA Q8 storage. The rotary table points at this append only.
+void dsa_store(float* q, float* kv, Q8Row* dest, const float* angles, int k, Stream);
+struct IndexPacket {
+    BF query, token, head, norm;
+    const float *qa, *mix, *angles;
+    float *q, *keys, *factors, *recent;
+    int pos, capacity;
+};
+void project_index(IndexPacket, int k, Stream);
+
+// Shared value, then four independent Engram keys. Weights remain
+// distinct. The trace delta buffer is idle during native verification.
+struct MemoryPacket {
+    struct Projection { BF w, bias, norm; } mat[5];
+    BF q_norm[4], scale[4];
+    const float* x;
+    float *value, *keys, *streams;
+};
+void project_memory(MemoryPacket, int k, Stream);
+
 struct PhraseScore;
 void score_phrase(const float* logits, Tokens ids, PhraseScore* out, int k, Stream s);
 void merge_shards(float* merged, const float* peer, const float* cpu, bool local, int k, Stream s);
 void publish_router(const float* packet, float* host, float* peer_x, int k, Stream s);
+void publish_half(const float* packet, float* host, uint16_t* local, uint16_t* peer, int k, Stream s);
 void pull_packet(void* dst, const void* src, size_t bytes, Stream s);
 void greedy_reduce_rows(const float* logits, GreedyKey* tiles, GreedyKey* out, int k, Stream s);
 void lookup_rows(BF table, Tokens ids, uint16_t* rows, int k, Stream s, int pos, int* position);

@@ -323,6 +323,30 @@ void Memory::apply(const Run& r, int layer, float* streams, bool release, int ro
     if (release) r.wait(r.s); // Let the next chunk producer reuse stage.
     r.timed(Profile::engram_compute,[&] {
         auto p = "model.layers."+to_string(layer)+".engram_layer.";
+        if (r.agent_verify && capacity == max_batch && delta.device >= 0 && !r.image_end) {
+            // Reuse the unused trace arena for four separate key matrices.
+            // The injection CTAs write disjoint residual streams.
+            MemoryPacket task{};
+            task.x = features.p;
+            task.value = value.p;
+            task.keys = delta.p;
+            task.streams = streams;
+            for (int j = 0; j < 5; ++j) {
+                auto id = j ? to_string(j-1) : string();
+                auto name = p+(j ? "key_projs."+id : "value_proj");
+                const auto& t = w.c.at(name+".weight");
+                if (t.shape.size() != 2 || t.shape[0] != width || t.shape[1] != dim)
+                    throw std::runtime_error("Engram projection shape: "+name);
+                task.mat[j] = {w.bf(name+".weight",width*dim),w.bf(name+".bias",width),
+                               w.bf(p+(j ? "norm_key."+id+".weight" : "unified_pre_gamma"),width)};
+                if (j) {
+                    task.q_norm[j-1] = w.bf(p+"norm_query."+id+".weight",width);
+                    task.scale[j-1] = w.bf(p+"unified_per_hc_scales."+id,width);
+                }
+            }
+            project_memory(task,r.k,r.s);
+            return;
+        }
         w.linear(r,p+"value_proj",features.p,value.p,width,dim,true);
         rms(value.p,w.bf(p+"unified_pre_gamma",width),width,width,r.k,r.s,FLT_EPSILON);
         for (int i = 0; i < 4; ++i) {

@@ -40,6 +40,7 @@ struct Config {
     bool prefix = false;
     bool agent_fast = false;
     bool agent_session = false; // retain only verified, exactly matched token history
+    bool agent_verify = false; // permit fixed-shape decode fusions
 };
 
 class Target {

@@ -10,6 +10,7 @@ namespace hy4 {
 void gpu_moe(const Plan& host, MoE p, hipStream_t stream);
 // Decode only: mixed_grid schedules several route widths together. The plan
 // and reduction order stay identical to the separate-grid reference.
+// A non-null xh supplies the already converted [batch,dim] latent.
 void gpu_quant_moe(const Plan& host, MoE p, hipStream_t stream, bool mixed_grid = false);
 // Prefix of small jobs (1..4 routes), followed by eight-wide jobs.
 void gpu_quant_tiles(MoE p, int count, hipStream_t stream, int narrow = 0);
@@ -73,6 +74,11 @@ struct HC {
 };
 void hc_pre(HC p, int batch, hipStream_t stream);
 void hc_post(HC p, const float* branch, float* y, int batch, hipStream_t stream);
+// Bias-free Agent stages only. Both preserve the original two-stage
+// normalization reduction; the normalized branch need not be materialized.
+void hc_pre_norm(HC p, const uint16_t* gamma, int batch, hipStream_t stream);
+void hc_post_norm(HC p, const float* branch, const float* residual, const uint16_t* gamma,
+                  float* streams, int batch, hipStream_t stream);
 
 struct Pool {
     const float *value, *gate, *ape, *norm; // [128,128] x2, [4,128], [128]

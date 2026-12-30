@@ -6,7 +6,8 @@ param(
     [switch]$Canonical,
     [switch]$Baseline,
     [switch]$NoViiPace,
-    [switch]$NoAgentPipe
+    [switch]$NoAgentPipe,
+    [switch]$NoVerifyFusion
 )
 $ErrorActionPreference = "Stop"
 $forward = "127.0.0.1:${Port}:127.0.0.1:${Port}"
@@ -14,6 +15,7 @@ $useFast = [int](-not $Baseline)
 $keepTail = [int](-not ($Canonical -or $Baseline))
 $paceVii = [int](-not ($NoViiPace -or $Baseline))
 $agentPipe = [int](-not ($NoAgentPipe -or $Baseline))
+$verifyFusion = [int](-not ($NoVerifyFusion -or $Baseline))
 $root = "/mnt/z/aiproject/hy4-infra/wt/L82-gguf-speed"
 $python = "/mnt/z/aiproject/hy4-infra/.ref/l81/src/.venv/bin/python"
 # Run a bounded smoke under the SSH session leader instead of detaching a timeout under flock.
@@ -21,7 +23,8 @@ if ($TimeoutSeconds) { $deadline = "timeout -k 5s $TimeoutSeconds " } else { $de
 $remote = @(
     "cd $root && exec ${deadline}env PYTHON=$python HY4_TIMEOUT=0",
     "HY4_SAFE_CORES=12 HY4_KV=q8_0 HY4_BF16_PACK=0 HY4_AGENT=1",
-    "HY4_AGENT_OPT=$useFast HY4_AGENT_CONTINUE=$keepTail HY4_AGENT_VII_PACE=$paceVii HY4_AGENT_PIPE=$agentPipe HY4_SERVER_STATS=1",
+    "HY4_AGENT_OPT=$useFast HY4_AGENT_CONTINUE=$keepTail HY4_AGENT_VII_PACE=$paceVii HY4_AGENT_PIPE=$agentPipe",
+    "HY4_AGENT_VERIFY=$verifyFusion HY4_SERVER_STATS=1",
     "bash bin/hy4-server --model $root/var/Hy4.1-GSQ-RCO --text-only",
     "--max-ctx 204800 --profile code --host 127.0.0.1 --port $Port"
 ) -join " "

@@ -638,6 +638,10 @@ int main(int argc, char** argv) try {
         HY4_HIP(hipGetDeviceProperties(&peer,1));
         pace_vii = (!pace || string(pace) == "1") && !std::strncmp(peer.gcnArchName,"gfx906",6);
         budget.agent_heat = cfg.agent_fast = true;
+        const char* fuse = std::getenv("HY4_AGENT_VERIFY");
+        if (fuse && string(fuse) != "0" && string(fuse) != "1")
+            throw std::invalid_argument("HY4_AGENT_VERIFY: 0 | 1");
+        cfg.agent_verify = !fuse || string(fuse) == "1";
         const char* tile = std::getenv("HY4_AGENT_MLA_TILE");
         if (tile && string(tile) != "0" && string(tile) != "1")
             throw std::invalid_argument("HY4_AGENT_MLA_TILE: 0 | 1");
@@ -707,9 +711,13 @@ int main(int argc, char** argv) try {
     if (long_text && cap > 128*1024 && stack && !std::getenv("HY4_CHUNK") &&
         (!turbo || string(turbo) == "1")) {
         const bool grouped = cfg.policy != prefill::Policy::stream && cold::prefill_policy().up_rows;
-        if (auto_slots && catalog.compact_experts()) cfg.chunk = (agent_fast ? 2 : 1)*prefill::device_rows;
+        // Native Agent slot caps are placement limits, not a request for
+        // the legacy 512-row route policy. Charge the same two-half arena
+        // before clipping either placement. HY4_CHUNK still wins above.
+        if (agent_fast) cfg.chunk = 2*prefill::device_rows;
+        else if (auto_slots && catalog.compact_experts()) cfg.chunk = prefill::device_rows;
         else if (auto_slots) cfg.chunk = grouped ? 2*prefill::device_rows : 512;
-        // Fixed residency need not force 128-row prefill. Stay below the
+        // For the legacy fixed-residency path, stay below the
         // wide-batch DSA and route-trimming threshold for agent prompts.
         else if (worker && agent_mode && grouped) cfg.chunk = 512;
     }
@@ -788,6 +796,7 @@ int main(int argc, char** argv) try {
          << R"(,"agent_heat":)" << budget.agent_heat
          << R"(,"agent_mla_tile":)" << budget.tile_mla
          << R"(,"agent_vii_pace":)" << pace_vii
+         << R"(,"agent_verify":)" << cfg.agent_verify
          << R"(,"agent_continue":)" << cfg.agent_session
          << R"(,"cache_bytes":)" << layout.cache()
          << R"(,"full_prefill":true,"vision":)" << (worker && !text_worker ? "true" : "false")

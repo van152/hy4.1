@@ -16,6 +16,36 @@ namespace {
 using Pair = int __attribute__((ext_vector_type(2)));
 using Acc = float __attribute__((ext_vector_type(8)));
 
+#if defined(__gfx1201__)
+// Both the generic packer and the combined grid use identical 16-lane
+// groups, per-128 scales, E4M3 high bytes and rounded residuals.
+__device__ __forceinline__ void codes(Acc v, Pair& hi, Pair& lo, float& s) {
+    float peak = 1.e-12f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) peak = fmaxf(peak,fabsf(v[i]));
+    #pragma unroll
+    for (int d = 8; d; d /= 2) peak = fmaxf(peak,__shfl_xor(peak,d,16));
+    s = peak/448.f;
+    hi = Pair{}; lo = Pair{};
+    #pragma unroll
+    for (int i = 0; i < 8; i += 2) {
+        float a = v[i]/s, c = v[i+1]/s;
+        int h = __builtin_amdgcn_cvt_pk_fp8_f32(a,c,0,false);
+        auto f = __builtin_amdgcn_cvt_pk_f32_fp8(h,false);
+        int l = __builtin_amdgcn_cvt_pk_fp8_f32((a-f[0])*16.f,(c-f[1])*16.f,0,false);
+        hi[i/4] |= unsigned(h & 65535) << ((i%4)*8);
+        lo[i/4] |= unsigned(l & 65535) << ((i%4)*8);
+    }
+}
+
+__device__ __forceinline__ void write_codes(Pair* data, float* scale, int g, int b, int j,
+                                             Pair hi, Pair lo, float s) {
+    if (!j) scale[g*8+b] = s;
+    data[g*256+j*16+b] = hi;
+    data[g*256+j*16+b+8] = lo;
+}
+#endif
+
 template<bool Bulk = false>
 __global__ void pack_verify(const float* x, Pair* data, float* scale, int k) {
 #if !defined(__gfx1201__)
@@ -29,34 +59,18 @@ __global__ void pack_verify(const float* x, Pair* data, float* scale, int k) {
     }
     int g = blockIdx.x, b = threadIdx.x/16, j = threadIdx.x%16;
     auto v = *reinterpret_cast<const Acc*>(x+(min(b,k-1)*gridDim.x+g)*128+j*8);
-    float peak = 1.e-12f;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) peak = fmaxf(peak,fabsf(v[i]));
-    #pragma unroll
-    for (int d = 8; d; d /= 2) peak = fmaxf(peak,__shfl_xor(peak,d,16));
-    float s = peak/448.f;
-    if (!j) scale[g*8+b] = s;
-    Pair hi{}, lo{};
-    #pragma unroll
-    for (int i = 0; i < 8; i += 2) {
-        float a = v[i]/s, c = v[i+1]/s;
-        int h = __builtin_amdgcn_cvt_pk_fp8_f32(a,c,0,false);
-        auto f = __builtin_amdgcn_cvt_pk_f32_fp8(h,false);
-        int l = __builtin_amdgcn_cvt_pk_fp8_f32((a-f[0])*16.f,(c-f[1])*16.f,0,false);
-        hi[i/4] |= unsigned(h & 65535) << ((i%4)*8);
-        lo[i/4] |= unsigned(l & 65535) << ((i%4)*8);
-    }
-    data[g*256+j*16+b] = hi;
-    data[g*256+j*16+b+8] = lo;
+    Pair hi, lo;
+    float s;
+    codes(v,hi,lo,s);
+    write_codes(data,scale,g,b,j,hi,lo,s);
 #endif
 }
 
-__global__ void verify_mm(Linear a, const Pair* __restrict__ x, const float* scale, float* parts, int live) {
-#if !defined(__gfx1201__)
-    (void)a; (void)x; (void)scale; (void)parts; (void)live;
-#else
+#if defined(__gfx1201__)
+__device__ __forceinline__ void verify_tile(Linear a, const Pair* __restrict__ x, const float* scale,
+                                            float* parts, int live, int part, int stripe, float tile[][128]) {
     int t = threadIdx.x, wave = t/32, r = t%16, half = t/16%2;
-    int row = blockIdx.x*16+r, groups = a.cols/128, g = blockIdx.y*8+wave;
+    int row = part*16+r, groups = a.cols/128, g = stripe*8+wave;
     auto w = reinterpret_cast<const Pair*>(a.weight)+row*(a.cols/8)+16*g;
     Acc dot{};
     #pragma unroll
@@ -65,7 +79,6 @@ __global__ void verify_mm(Linear a, const Pair* __restrict__ x, const float* sca
         dot = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(u,w[j*2+half],dot);
     }
     float s = bf(a.scale[(row/128)*groups+g])*(half ? 1.f/16.f : 1.f);
-    __shared__ float tile[16][128];
     #pragma unroll
     for (int m = 0; m < 8; ++m)
         tile[t/16][m*16+r] = dot[m]*(s*scale[g*8+m]);
@@ -80,20 +93,16 @@ __global__ void verify_mm(Linear a, const Pair* __restrict__ x, const float* sca
             lo += tile[2*j+1][t];
         }
         // Match verify_reduce starting from +0 even for a signed zero.
-        parts[(blockIdx.y*8+t/16)*a.rows+row] = live == 8 ? hi+lo : 0.f+(hi+lo);
+        parts[(stripe*8+t/16)*a.rows+row] = live == 8 ? hi+lo : 0.f+(hi+lo);
     }
-#endif
 }
 
-__global__ void fp6_mm(FP6Linear a, const Pair* __restrict__ x,
-                       const float* scale, float* parts, int k) {
-#if !defined(__gfx1201__)
-    (void)a; (void)x; (void)scale; (void)parts; (void)k;
-#else
+__device__ __forceinline__ void gate_tile(FP6Linear a, const Pair* __restrict__ x, const float* scale,
+                                          float* parts, int k, int part, int stripe, float partial[][128]) {
     int t = threadIdx.x, wave = t/32, r = t%16, half = t/16%2;
     // Adjacent workgroups fetch adjacent 8-stripe spans in FP6 storage.
-    int row = blockIdx.y*16+r, groups = a.cols/128, g = blockIdx.x*8+wave;
-    FP6Tile tile(a.data,blockIdx.y*groups+g,t%32);
+    int row = part*16+r, groups = a.cols/128, g = stripe*8+wave;
+    FP6Tile tile(a.data,part*groups+g,t%32);
     Acc dot{};
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
@@ -103,7 +112,6 @@ __global__ void fp6_mm(FP6Linear a, const Pair* __restrict__ x,
     // Fold the residual into the lower half-wave before reducing eight
     // independent 128-column tiles. One LDS barrier per partial output.
     float s = bf(a.scale[(row/128)*groups+g]);
-    __shared__ float partial[8][128];
     auto sc = *reinterpret_cast<const Acc*>(scale+g*8);
     #pragma unroll
     for (int m = 0; m < 8; ++m) {
@@ -116,8 +124,107 @@ __global__ void fp6_mm(FP6Linear a, const Pair* __restrict__ x,
         float y = 0;
         #pragma unroll
         for (int j = 0; j < 8; ++j) y += partial[j][t];
-        parts[(blockIdx.x*k+t/16)*a.rows+row] = y;
+        parts[(stripe*k+t/16)*a.rows+row] = y;
     }
+}
+#endif
+
+__global__ void verify_mm(Linear a, const Pair* __restrict__ x, const float* scale, float* parts, int live) {
+#if !defined(__gfx1201__)
+    (void)a; (void)x; (void)scale; (void)parts; (void)live;
+#else
+    __shared__ float tile[16][128];
+    verify_tile(a,x,scale,parts,live,blockIdx.x,blockIdx.y,tile);
+#endif
+}
+
+__global__ void fp6_mm(FP6Linear a, const Pair* __restrict__ x,
+                       const float* scale, float* parts, int k) {
+#if !defined(__gfx1201__)
+    (void)a; (void)x; (void)scale; (void)parts; (void)k;
+#else
+    __shared__ float partial[8][128];
+    gate_tile(a,x,scale,parts,k,blockIdx.y,blockIdx.x,partial);
+#endif
+}
+
+// A tile needs 256 two-word operands plus 8 scales per input group.
+// The query and gate inputs occupy disjoint parts of the dead MLA arena.
+constexpr int query_groups = 1024/128, gate_groups = width/128;
+constexpr int gate_start = query_groups*520;
+constexpr int parts_start = (query_groups+gate_groups)*520;
+
+__global__ void prepare_pair(VerifyPair p, int k) {
+#if defined(__gfx1201__)
+    int b = blockIdx.x, t = threadIdx.x;
+    if (b >= 2*k) {
+        // Independent gate input: two 128-wide groups per CTA.
+        int g = (b-2*k)*2+t/128, m = t%128/16, j = t%16;
+        auto v = *reinterpret_cast<const Acc*>(p.mix+(min(m,k-1)*gate_groups+g)*128+8*j);
+        Pair hi, lo;
+        float s;
+        codes(v,hi,lo,s);
+        auto gate = p.scratch+gate_start;
+        write_codes(reinterpret_cast<Pair*>(gate),gate+gate_groups*512,g,m,j,hi,lo,s);
+        return;
+    }
+    if (b >= k) {
+        int i = (b-k)*576+t;
+        float a = p.kv[i], c = p.kv[i+256];
+        float ss = fmaf(c,c,fmaf(a,a,0.f));
+        float inv = rsqrtf(sum256(ss)/512+1.e-5f);
+        p.kv[i] = (a*inv)*bf(p.kv_norm[t]);
+        p.kv[i+256] = (c*inv)*bf(p.kv_norm[t+256]);
+        return;
+    }
+    // Normalize one query. Its FP32 copy is still needed by the indexer.
+    __shared__ __align__(32) float temp[1024];
+    float v[4], ss = 0;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        v[j] = p.qa[b*1024+j*256+t];
+        ss = fmaf(v[j],v[j],ss);
+    }
+    float inv = rsqrtf(sum256(ss)/1024+1.e-5f);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int d = j*256+t;
+        float y = (v[j]*inv)*bf(p.q_norm[d]);
+        p.qa[b*1024+d] = temp[d] = y;
+    }
+    __syncthreads();
+    if (t < 128) {
+        auto u = *reinterpret_cast<const Acc*>(temp+t*8);
+        Pair hi, lo;
+        float s;
+        codes(u,hi,lo,s);
+        // Only the last live row duplicates its bytes into padded slots.
+        const int end = b == k-1 ? max_batch : b+1;
+        for (int i = b; i < end; ++i)
+            write_codes(reinterpret_cast<Pair*>(p.scratch),p.scratch+query_groups*512,
+                        t/16,i,t%16,hi,lo,s);
+    }
+#else
+    (void)p; (void)k;
+#endif
+}
+
+__global__ void multiply_pair(VerifyPair p, int k) {
+#if defined(__gfx1201__)
+    __shared__ float tile[16][128];
+    // One FP8 query stripe and three FP6 gate stripes per 16 output rows.
+    int part = blockIdx.x, rows = p.query.rows/16;
+    if (part < rows) {
+        verify_tile(p.query,reinterpret_cast<const Pair*>(p.scratch),p.scratch+query_groups*512,
+                    p.q,k,part,0,tile);
+    } else {
+        auto gate = p.scratch+gate_start;
+        part -= rows;
+        gate_tile(p.gate,reinterpret_cast<const Pair*>(gate),gate+gate_groups*512,
+                  p.scratch+parts_start,k,part/3,part%3,tile);
+    }
+#else
+    (void)p; (void)k;
 #endif
 }
 
@@ -185,6 +292,24 @@ __global__ void route_packet(const float* packet, float* host, float* peer_x, in
     float v = packet[i];
     host[i] = i < scores && isfinite(v) ? sigmoid(v) : v;
     if (peer_x && i >= scores) peer_x[i-scores] = v;
+}
+
+// Publish the unchanged FP32 host packet, but give both native expert
+// consumers the same rounded latent. One 128-thread block per 512 floats.
+__global__ void route_half(const float* packet, float* host, uint16_t* local, uint16_t* peer, int scores) {
+    int i = blockIdx.x*128+threadIdx.x;
+    if (i < scores) {
+        float v = packet[i];
+        host[i] = isfinite(v) ? sigmoid(v) : v;
+        return;
+    }
+    i -= scores;
+    auto v = reinterpret_cast<const float4*>(packet+scores)[i];
+    reinterpret_cast<float4*>(host+scores)[i] = v;
+    uint2 h{__builtin_bit_cast(uint32_t,__floats2half2_rn(v.x,v.y).data),
+            __builtin_bit_cast(uint32_t,__floats2half2_rn(v.z,v.w).data)};
+    reinterpret_cast<uint2*>(local)[i] = h;
+    reinterpret_cast<uint2*>(peer)[i] = h;
 }
 
 __global__ void merge_residual(float* merged, const float* peer, const float* cpu, bool local) {
@@ -436,11 +561,10 @@ __global__ void project_pair(BF w0, BF w1, const float* __restrict__ x, float* y
     #pragma clang loop unroll_count(U)
     for (int i = lane; i < D/4; i += 32) {
         const uint2 v = w[i];
-        float a = bf(v.x), b = bf(v.x>>16), c = bf(v.y), d = bf(v.y>>16);
         #pragma unroll
         for (int t = 0; t < K; ++t) {
             auto z = reinterpret_cast<const float4*>(x+t*D)[i];
-            acc[t] = fmaf(a,z.x,fmaf(b,z.y,fmaf(c,z.z,fmaf(d,z.w,acc[t]))));
+            acc[t] = bf_dot4(v,z,acc[t]);
         }
     }
     auto y = second ? y1 : y0;
@@ -501,17 +625,6 @@ __global__ void project(BF w, const float* x, float* y, int rows, int cols, int 
     }
 }
 
-__device__ float reduce(float x) {
-    __shared__ float part[8];
-    int lane = threadIdx.x%32;
-    float a = sum<32>(x);
-    if (!lane) part[threadIdx.x/32] = a;
-    __syncthreads();
-    float total = sum<32>(lane < 8 ? part[lane] : 0.f);
-    __syncthreads();
-    return __shfl(total,0,32);
-}
-
 // Score the proposed continuation under its own causal prefix. Normalize
 // relative to that candidate. Clipping only affects already-ineligible gaps.
 __global__ void phrase_rows(const float* logits, Tokens ids, PhraseScore* out) {
@@ -530,15 +643,15 @@ __global__ void phrase_rows(const float* logits, Tokens ids, PhraseScore* out) {
     if (!(t%32)) peaks[t/32] = peak;
     __syncthreads();
     peak = max32(t%32 < 8 ? peaks[t%32] : 0.f);
-    mass = reduce(mass);
-    above = reduce(above);
+    mass = sum256(mass);
+    above = sum256(above);
     if (!t) out[b] = {peak,logf(mass),1+int(above)};
 }
 
 // The 3072-wide branch fits in twelve registers per lane. Keep the
 // same 256-thread reduction tree, including when adding a residual.
 template<int Cols>
-__global__ void normalize_width(float* x, BF w, int stride, float eps, const float* residual) {
+__device__ __forceinline__ void normalize_body(float* x, BF w, int stride, float eps, const float* residual) {
     int base = blockIdx.x*stride+threadIdx.x;
     float v[Cols/256], ss = 0;
     #pragma unroll
@@ -548,10 +661,15 @@ __global__ void normalize_width(float* x, BF w, int stride, float eps, const flo
         if (residual) v[j] += residual[i];
         ss = fmaf(v[j],v[j],ss);
     }
-    float inv = rsqrtf(reduce(ss)/Cols+eps);
+    float inv = rsqrtf(sum256(ss)/Cols+eps);
     #pragma unroll
     for (int j = 0; j < Cols/256; ++j)
         x[base+256*j] = (v[j]*inv)*bf(w[threadIdx.x+256*j]);
+}
+
+template<int Cols>
+__global__ void normalize_width(float* x, BF w, int stride, float eps, const float* residual) {
+    normalize_body<Cols>(x,w,stride,eps,residual);
 }
 
 template<bool Copy = false>
@@ -566,7 +684,7 @@ __global__ void normalize(float* data, BF w, int cols, int stride, float eps, co
         if (!Copy && residual) x[i] = v += residual[base+i];
         ss = fmaf(v,v,ss);
     }
-    float inv = rsqrtf(reduce(ss)/cols+eps);
+    float inv = rsqrtf(sum256(ss)/cols+eps);
     for (int i = threadIdx.x; i < cols; i += 256) x[i] = (input[i]*inv)*bf(w[i]);
 }
 
@@ -582,9 +700,9 @@ __global__ void rotary(float* x, int channels, const float* table) {
 // Q8_0 sessions keep SWA in BF16. Read the current tile base from embed,
 // not the capture-time offset. Only the KV destination wraps.
 template<class T>
-__global__ void stage_swa(float* q, const float* kv, T* cache, int rows,
-                          const float* angles, const int* position) {
-    int b = blockIdx.y, pos = *position+b, h = blockIdx.x, t = threadIdx.x;
+__device__ __forceinline__ void stage_lane(float* q, const float* kv, T* cache, int rows,
+                                             const float* angles, const int* position, int b, int h, int t) {
+    int pos = *position+b;
     if (h < 64) {
         auto x = q+(b*64+h)*256+192+2*t;
         auto rot = angles+pos*64+t;
@@ -612,14 +730,39 @@ __global__ void stage_swa(float* q, const float* kv, T* cache, int rows,
     }
 }
 
+template<class T>
+__global__ void stage_swa(float* q, const float* kv, T* cache, int rows,
+                          const float* angles, const int* position) {
+    stage_lane(q,kv,cache,rows,angles,position,blockIdx.y,blockIdx.x,threadIdx.x);
+}
+
+#if defined(__gfx1201__) || !defined(__HIP_DEVICE_COMPILE__)
+// Finish the FP6 gates while independent waves publish SWA keys.
+__global__ void finish_pair(VerifyPair p, int k, int groups) {
+    if (int(blockIdx.x) < groups) {
+        using Vec = float __attribute__((ext_vector_type(4)));
+        auto parts = reinterpret_cast<const Vec*>(p.scratch+parts_start);
+        int i = blockIdx.x*256+threadIdx.x;
+        Vec v{};
+        #pragma unroll
+        for (int j = 0; j < 3; ++j) v += parts[j*groups*256+i];
+        reinterpret_cast<Vec*>(p.gates)[i] = v;
+        return;
+    }
+    constexpr int tasks = 64+576/64;
+    int wave = (blockIdx.x-groups)*8+threadIdx.x/32, b = wave/tasks;
+    if (b < k) stage_lane(p.q,p.kv,p.ring,p.rows,p.angles,p.position,b,wave%tasks,threadIdx.x%32);
+}
+#endif
+
 __global__ void activate(float* gate, const float* up) {
     int i = blockIdx.x*256+threadIdx.x;
     float g = gate[i];
     gate[i] = g*sigmoid(g)*up[i];
 }
 
-__global__ void add_memory(float* streams, float* delta, const float* key, const float* value,
-                           BF query_norm, BF scale, int branch, int start, int end) {
+__device__ __forceinline__ void memory_body(float* streams, float* delta, const float* key, const float* value,
+                                            BF query_norm, BF scale, int branch, int start, int end) {
     if (int(blockIdx.x) >= start && int(blockIdx.x) < end) {
         if (delta) for (int i = threadIdx.x; i < width; i += 256)
             delta[(blockIdx.x*4+branch)*width+i] = 0;
@@ -630,11 +773,11 @@ __global__ void add_memory(float* streams, float* delta, const float* key, const
     int base = blockIdx.x*width;
     float ss = 0;
     for (int i = threadIdx.x; i < width; i += 256) ss = fmaf(x[i],x[i],ss);
-    float inv = rsqrtf(reduce(ss)/width+FLT_EPSILON);
+    float inv = rsqrtf(sum256(ss)/width+FLT_EPSILON);
     float dot = 0;
     for (int i = threadIdx.x; i < width; i += 256)
         dot = fmaf((x[i]*inv)*bf(query_norm[i]), key[base+i], dot);
-    float z = reduce(dot)*rsqrtf(float(width));
+    float z = sum256(dot)*rsqrtf(float(width));
     float g = sigmoid(z == 0.f ? 0.f : copysignf(sqrtf(fmaxf(fabsf(z),1.e-6f)),z));
     for (int i = threadIdx.x; i < width; i += 256) {
         float v = value[base+i];
@@ -643,7 +786,83 @@ __global__ void add_memory(float* streams, float* delta, const float* key, const
         x[i] += increment;
     }
 }
+
+__global__ void add_memory(float* streams, float* delta, const float* key, const float* value,
+                           BF query_norm, BF scale, int branch, int start, int end) {
+    memory_body(streams,delta,key,value,query_norm,scale,branch,start,end);
+}
+
+// The five projections read one latent; keep ordinary BF16 dot and bias
+// rounding. Keys reside in four disjoint slices of the idle delta arena.
+template<int K>
+__global__ void memory_projection(MemoryPacket p) {
+    int j = blockIdx.y, lane = threadIdx.x%32, row = blockIdx.x*4+threadIdx.x/32;
+    auto m = p.mat[j];
+    auto w = reinterpret_cast<const uint2*>(m.w+row*dim);
+    auto y = j ? p.keys+(j-1)*K*width : p.value;
+    float acc[K]{};
+    #pragma clang loop unroll_count(4)
+    for (int i = lane; i < dim/4; i += 32) {
+        auto v = w[i];
+        #pragma unroll
+        for (int b = 0; b < K; ++b) {
+            auto a = reinterpret_cast<const float4*>(p.x+b*dim)[i];
+            acc[b] = bf_dot4(v,a,acc[b]);
+        }
+    }
+    float bias = bf(m.bias[row]);
+    #pragma unroll
+    for (int b = 0; b < K; ++b) {
+        float z = sum<32>(acc[b]);
+        if (!lane) y[b*width+row] = z+bias;
+    }
+}
+
+__global__ void memory_normalize(MemoryPacket p, int k) {
+    int j = blockIdx.y;
+    auto y = j ? p.keys+(j-1)*k*width : p.value;
+    normalize_body<width>(y,p.mat[j].norm,width,FLT_EPSILON,nullptr);
+}
+
+__global__ void memory_inject(MemoryPacket p, int k) {
+    int j = blockIdx.y;
+    memory_body(p.streams,nullptr,p.keys+j*k*width,p.value,p.q_norm[j],p.scale[j],j,0,0);
+}
+
+template<int K> void memory_launch(MemoryPacket p, Stream s) {
+    memory_projection<K><<<dim3(width/4,5),128,0,s>>>(p);
+}
+
 } // namespace
+
+void project_memory(MemoryPacket p, int k, Stream s) {
+    if (k < 1 || k > max_batch) throw std::invalid_argument("Engram projection batch");
+    using Launch = decltype(&memory_launch<1>);
+    static constexpr Launch launch[] = {memory_launch<1>,memory_launch<2>,memory_launch<3>,memory_launch<4>,
+                                        memory_launch<5>,memory_launch<6>,memory_launch<7>,memory_launch<8>};
+    static_assert(sizeof(launch)/sizeof(launch[0]) == max_batch);
+    launch[k-1](p,s);
+    memory_normalize<<<dim3(k,5),256,0,s>>>(p,k);
+    memory_inject<<<dim3(k,4),256,0,s>>>(p,k);
+}
+
+void verify_pair(VerifyPair p, int k, Stream s) {
+#if defined(__gfx1201__) || !defined(__HIP_DEVICE_COMPILE__)
+    if (k < 1 || k > max_batch || p.query.cols != 1024 || p.gate.cols != width ||
+        p.query.rows != p.gate.rows || (p.query.rows != 8192 && p.query.rows != 16384) ||
+        (p.ring && (p.query.rows != 16384 || p.rows < k || !p.position || !p.angles)))
+        throw std::invalid_argument("paired attention shape");
+    prepare_pair<<<2*k+gate_groups/2,256,0,s>>>(p,k);
+    multiply_pair<<<p.query.rows/4,256,0,s>>>(p,k);
+    const int count = p.query.rows*k;
+    if (p.ring) {
+        int groups = count/1024;
+        finish_pair<<<groups+((64+576/64)*k+7)/8,256,0,s>>>(p,k,groups);
+    } else finish_verify(p.scratch+parts_start,p.gates,3,count,count,s);
+#else
+    (void)p; (void)k; (void)s;
+#endif
+}
 
 void verify_fp8(Linear a, const float* x, float* y, float* scratch, int k, Stream s) {
 #if defined(__gfx1201__) || !defined(__HIP_DEVICE_COMPILE__)
@@ -712,6 +931,11 @@ void pull_packet(void* dst, const void* src, size_t bytes, Stream s) {
 void publish_router(const float* packet, float* host, float* peer_x, int k, Stream s) {
     static_assert((experts+dim)%256 == 0);
     route_packet<<<k*(experts+dim)/256,256,0,s>>>(packet,host,peer_x,k*experts);
+}
+
+void publish_half(const float* packet, float* host, uint16_t* local, uint16_t* peer, int k, Stream s) {
+    static_assert(experts%128 == 0 && dim%512 == 0);
+    route_half<<<k*(experts+dim/4)/128,128,0,s>>>(packet,host,local,peer,k*experts);
 }
 
 void merge_shards(float* merged, const float* peer, const float* cpu, bool local, int k, Stream s) {
@@ -1199,12 +1423,13 @@ void q_launch_type(int t) {
 
 // Reuse the FP32 mid arena: all routed half intermediates, then half input.
 // Each projection only reads the live routes written on the same stream.
-void q_prepare(MoE& p, int batch, hipStream_t stream) {
+void q_prepare(MoE& p, int batch, hipStream_t stream, bool prepared = false) {
     if (batch <= 0 || !p.mid || !p.qviews || p.qtype[0] != p.qtype[1])
         throw std::invalid_argument("invalid compact projection");
     for (auto t : p.qtype) q_launch_type(t);
     static_assert(1+routes <= 2*routes);
     p.midh = reinterpret_cast<uint16_t*>(p.mid);
+    if (prepared) return;
     auto xh = p.midh+size_t(batch)*routes*dim;
     p.xh = xh;
     q_convert_rows(p.x,xh,batch,stream);
@@ -1268,7 +1493,7 @@ void gpu_quant_tiles(MoE p, int count, hipStream_t stream, int narrow) {
 }
 
 void gpu_quant_moe(const Plan& host, MoE p, hipStream_t stream, bool mixed_grid) {
-    q_prepare(p,host.batch,stream);
+    q_prepare(p,host.batch,stream,p.xh != nullptr);
     const auto& o = host.offsets;
     auto boundary = [&](int i) { return o[i] != 0 && o[i] != o[4]; };
     if (mixed_grid && (boundary(1) || boundary(2) || boundary(3))) {

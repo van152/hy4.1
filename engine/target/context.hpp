@@ -47,6 +47,17 @@ struct LayerState {
         }
     }
 
+    void pool(const Run& r, Weights w, const string& p, const float* angles,
+              const float* keys, prefill::Groups g) {
+        if (g.completed) {
+            Pool pool{w.fp(p+"key_value_projection.weight",128*128),
+                      w.fp(p+"key_gate_projection.weight",128*128),
+                      w.fp(p+"intra_group_ape",4*128),w.fp(p+"key_norm.weight",128),
+                      keys,angles+g.first*64,pooled.p+g.first*128,true};
+            pool_keys(pool,g.completed,r.s);
+        }
+    }
+
     float* index(const Run& r, Weights w, const string& p, const float* mix,
                  const float* angles, float* scratch) {
         prefill::Groups g(r.pos,r.k);
@@ -56,13 +67,7 @@ struct LayerState {
         auto next = keys+g.carry*128;
         w.linear(r,p+"token_key_projection",mix,next,128,width);
         rms(next,w.bf(p+"token_key_norm.weight",128),128,128,r.k,r.s);
-        if (g.completed) {
-            Pool pool{w.fp(p+"key_value_projection.weight",128*128),
-                      w.fp(p+"key_gate_projection.weight",128*128),
-                      w.fp(p+"intra_group_ape",4*128),w.fp(p+"key_norm.weight",128),
-                      keys,angles+g.first*64,pooled.p+g.first*128,true};
-            pool_keys(pool,g.completed,r.s);
-        }
+        pool(r,w,p,angles,keys,g);
         if (!linear) {
             int skip = std::max(0,r.k-recent);
             transfer(r.pos+skip,r.k-skip,next+skip*128,true,r.s);

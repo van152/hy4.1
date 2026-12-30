@@ -131,18 +131,19 @@ struct Stage {
 
     // This choice is fixed for all captures of a given stage. The raw
     // path remains available for adapters, router taps and other formats.
-    bool paired = false;
+    bool paired = false, fused_verify = false;
+
+    bool plain_matrix(const string& name, int rows, int cols) const {
+        const auto& t = w.c.at(name);
+        return t.dtype == DType::BF16 && t.encoding == Encoding::plain &&
+               t.shape.size() == 2 && t.shape[0] == size_t(rows) && t.shape[1] == size_t(cols);
+    }
 
     bool try_pair(const Run& r, const string& p, const string& q,
                   float* y0, float* y1, int n, int m) const {
         if (!paired || r.profile || r.trace || !matrix_decode()) return false;
         auto left = p+".weight", right = q+".weight";
-        auto valid = [&](const string& name, int rows) {
-            const auto& t = w.c.at(name);
-            return t.dtype == DType::BF16 && t.encoding == Encoding::plain &&
-                   t.shape.size() == 2 && t.shape[0] == size_t(rows) && t.shape[1] == width;
-        };
-        if (!valid(left,n) || !valid(right,m)) return false;
+        if (!plain_matrix(left,n,width) || !plain_matrix(right,m,width)) return false;
         bf_pair(w.bf(left,n*width),w.bf(right,m*width),a.mix.p,y0,y1,n,m,r.k,r.s);
         return true;
     }
@@ -159,13 +160,18 @@ struct Stage {
         matrix = !w.device && end == layers && !std::strncmp(prop.gcnArchName,"gfx1201",7);
         paired = cfg.agent_fast && matrix && static_router && !w.m.placement().z0_savings &&
                  !LoraBank::instance(w.device).active;
+        fused_verify = paired && cfg.agent_verify;
     }
 
-    HC hyper(const Run& r, const string& base, bool final = false) {
+    HC hyper(const Run& r, const string& base, bool final = false, BF gamma = nullptr) {
         int rows = final ? 4 : 8;
         HC hc{w.fp(base+"fn",rows*4*width),w.fp(base+"base",rows),w.fp(base+"scale",rows/4),
               a.streams.p,a.partial.p,final ? nullptr : a.post.p,a.mix.p};
-        hc_pre(hc,r.k,r.s);
+        if (gamma && r.agent_verify) hc_pre_norm(hc,gamma,r.k,r.s);
+        else {
+            hc_pre(hc,r.k,r.s);
+            if (gamma) rms(a.mix.p,gamma,width,width,r.k,r.s);
+        }
         return hc;
     }
 
@@ -174,6 +180,20 @@ struct Stage {
     void index(const Run& r, int i, const string& p) {
         int end = r.pos+r.k;
         auto& state = *cache.layer[i];
+        if (r.agent_verify && r.pos >= 2048 && state.recent >= max_batch+3 &&
+            plain_matrix(p+"query_projection.weight",2048,1024) &&
+            plain_matrix(p+"token_key_projection.weight",128,width) &&
+            plain_matrix(p+"head_weight_projection.weight",16,width)) {
+            IndexPacket task{w.bf(p+"query_projection.weight",2048*1024),
+                             w.bf(p+"token_key_projection.weight",128*width),
+                             w.bf(p+"head_weight_projection.weight",16*width),
+                             w.bf(p+"token_key_norm.weight",128),a.qa.p,a.mix.p,
+                             cache.dsa_angles(r.pos),a.index_q.p,a.keys.p,a.factors.p,
+                             state.tokens.p,r.pos,state.recent};
+            project_index(task,r.k,r.s);
+            state.pool(r,w,p,cache.group.p,a.keys.p,prefill::Groups(r.pos,r.k));
+            return;
+        }
         auto next = state.index(r,w,p,a.mix.p,cache.group.p,a.keys.p);
         if (r.trace && i < 3) {
             int first = r.pos/4, complete = end/4-first;
@@ -206,6 +226,32 @@ struct Stage {
         linear_impl(w,r,path,x,y,rows,cols,false,use_matrix(r) ? a.splits.p : nullptr);
     }
 
+    bool project_joint(const Run& r, const string& p, LayerState& state, bool dynamic, int size) {
+        if (!r.agent_verify || !dynamic || !use_matrix(r) ||
+            (!state.dsa && state.format != KVFormat::bf16)) return false;
+        const auto gate = w.m.fp6(p+"linear_gate.weight",w.device);
+        auto name = p+"q_b_proj.weight";
+        const auto& t = w.c.at(name);
+        if (!gate.data || gate.cols != width || gate.rows != size ||
+            t.encoding != Encoding::fp8_block128 || t.shape.size() != 2 ||
+            t.shape[0] != size_t(size) || t.shape[1] != 1024 || w.m.fp6(name,w.device).data)
+            return false;
+        Linear query{w.get<uint8_t>(name,DType::F8_E4M3,size*1024),
+                     w.bf(t.scale,(size/128)*8),size,1024};
+        // The pre-MLA input, scales and three gate stripes fit together.
+        static_assert(32*520+3*max_batch*wide <= batch*64*32*514);
+        VerifyPair job{query,gate,a.qa.p,a.kv_row.p,w.bf(p+"q_a_layernorm.weight",1024),
+                       w.bf(p+"kv_a_layernorm.weight",512),a.mix.p,a.q.p,a.gate.p,a.splits.p};
+        if (!state.dsa) {
+            job.ring = reinterpret_cast<uint16_t*>(state.data.p);
+            job.rows = state.rows;
+            job.angles = cache.swa.p;
+            job.position = a.position.p;
+        }
+        verify_pair(job,r.k,r.s);
+        return true;
+    }
+
     void project(const Run& r, int i, bool dynamic) {
         auto& state = *cache.layer[i];
         bool sparse = state.dsa;
@@ -217,6 +263,7 @@ struct Stage {
         r.timed(proj,[&] {
             const bool both = i && try_pair(r,p+"q_a_proj",p+"kv_a_proj_with_mqa",
                                             a.qa.p,kv,1024,576);
+            if (both && project_joint(r,p,state,dynamic,size)) return;
             if (!both) w.linear(r,p+"q_a_proj",a.mix.p,a.qa.p,1024,width);
             rms(a.qa.p,w.bf(p+"q_a_layernorm.weight",1024),1024,1024,r.k,r.s);
             wide_linear(r,p+"q_b_proj",a.qa.p,a.q.p,size,1024);
@@ -287,13 +334,15 @@ struct Stage {
         auto p = prefix(i)+"self_attn.";
         r.timed(sparse ? Profile::dsa_proj : Profile::swa_proj,[&] {
             wide_linear(r,p+"o_proj",a.attention.p,a.branch.p,width,size);
-            rms(a.branch.p,w.bf(p+"post_proj_norm.weight",width),width,width,r.k,r.s);
+            if (!r.agent_verify) rms(a.branch.p,w.bf(p+"post_proj_norm.weight",width),width,width,r.k,r.s);
         });
         if (r.trace && i < 3) r.dump(tag(i)+"attn_out",a.branch.p,width);
         r.timed(Profile::ihc,[&] {
-            hc_post(hc,a.branch.p,a.streams.p,r.k,r.s);
-            hc = hyper(r,prefix(i)+"hc_mlp_layer.hc_pre.hc_");
-            rms(a.mix.p,w.bf(prefix(i)+"post_attention_layernorm.weight",width),width,width,r.k,r.s);
+            if (r.agent_verify)
+                hc_post_norm(hc,a.branch.p,nullptr,w.bf(p+"post_proj_norm.weight",width),a.streams.p,r.k,r.s);
+            else hc_post(hc,a.branch.p,a.streams.p,r.k,r.s);
+            hc = hyper(r,prefix(i)+"hc_mlp_layer.hc_pre.hc_",false,
+                       w.bf(prefix(i)+"post_attention_layernorm.weight",width));
         });
         return hc;
     }
@@ -302,8 +351,7 @@ struct Stage {
         HC hc{};
         r.timed(Profile::ihc,[&] {
             auto p = prefix(i);
-            hc = hyper(r,p+"hc_attn_layer.hc_pre.hc_");
-            rms(a.mix.p,w.bf(p+"input_layernorm.weight",width),width,width,r.k,r.s);
+            hc = hyper(r,p+"hc_attn_layer.hc_pre.hc_",false,w.bf(p+"input_layernorm.weight",width));
         });
         project(r,i,dynamic);
         return hc;
@@ -315,9 +363,14 @@ struct Stage {
         auto& state = *cache.layer[i];
         if (dynamic && state.dsa) {
             auto rot = cache.dsa_angles(r.pos);
-            rotate(a.q.p,256,32,rot,r.k,r.s);
-            rotate(a.kv_row.p,576,1,rot,r.k,r.s);
-            state.publish(r,a.kv_row.p);
+            if (r.agent_verify && state.format == KVFormat::q8_0_v1 && r.pos+r.k <= state.rows) {
+                auto dest = reinterpret_cast<Q8Row*>(state.data.p)+r.pos;
+                dsa_store(a.q.p,a.kv_row.p,dest,rot,r.k,r.s);
+            } else {
+                rotate(a.q.p,256,32,rot,r.k,r.s);
+                rotate(a.kv_row.p,576,1,rot,r.k,r.s);
+                state.publish(r,a.kv_row.p);
+            }
         }
         attend(r,i);
         return attn;
@@ -357,10 +410,12 @@ struct Stage {
         auto finish = [&] {
             r.timed(Profile::router_latent,[&] {
                 w.linear(r,p+"routed_expert_up_proj",a.merged.p,a.branch.p,width,dim);
-                rms(a.branch.p,w.bf(p+"combine_output_norm.weight",width),width,width,r.k,r.s,
-                    1.e-5f,a.shared.p);
+                auto norm = w.bf(p+"combine_output_norm.weight",width);
+                if (r.agent_verify) hc_post_norm(hc,a.branch.p,a.shared.p,norm,a.streams.p,r.k,r.s);
+                else rms(a.branch.p,norm,width,width,r.k,r.s,1.e-5f,a.shared.p);
             });
-            r.timed(Profile::ihc,[&] { hc_post(hc,a.branch.p,a.streams.p,r.k,r.s); });
+            if (!r.agent_verify)
+                r.timed(Profile::ihc,[&] { hc_post(hc,a.branch.p,a.streams.p,r.k,r.s); });
             return HC{};
         };
         if (tile && static_router) tile->finish.run(r,finish);
@@ -474,6 +529,7 @@ struct Target::Impl {
 
     vector<float> forward(Run r, Tokens ids, bool output, vector<int>* predictions = nullptr) {
         r.overlap = overlap && !r.profile;
+        r.agent_verify = front.fused_verify && !r.profile && !r.trace && front.matrix_decode();
         front.cache.bind(r);
         auto& t = tail();
         auto& a = t.a;
