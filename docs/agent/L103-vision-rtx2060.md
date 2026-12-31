@@ -80,6 +80,13 @@ python -m engine.vision.remote_server \
 # hy4-vision ready: http://0.0.0.0:8765
 ```
 
+笔记本侧运行目录固定为 `E:\hy4-vision`（由 `scripts/sync_vision2060.sh` 同步）：
+`code\`（`engine/vision` 等同步副本）、`model\Hy4.1-flash-vit-BF16.safetensors`、
+`venv\`（Python 3.12 + torch 2.11.0+cu128 + numpy/Pillow/safetensors/gguf）。
+同步后在 Git Bash 执行 `bash E:\hy4-vision\sync_vision2060.sh` 更新代码，
+运行 `E:\hy4-vision\vision2060.bat` 启动（等价于上面的命令，可追加
+`--precision fp16`；未注册开机自启，重启后需重新运行 `vision2060.bat`）。
+
 Ubuntu（`--vision` 才能接收图片；远程不可达时图片请求返回 503 `Target unavailable`）：
 
 ```bash
