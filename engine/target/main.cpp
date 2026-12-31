@@ -718,6 +718,15 @@ int main(int argc, char** argv) try {
                           !budget.expert_profile.empty() && cfg.format == KVFormat::q8_0_v1;
     const char* graph = std::getenv("HY4_GRAPH");
     const bool graphs = graph ? string(graph) == "1" : oak_text && stack;
+    auto draft_path = runtime::DraftPath::direct;
+    if (agent_fast && beam == 1) {
+        const char* arg = std::getenv("HY4_AGENT_DRAFT");
+        if (!arg || string(arg) == "graph")
+            draft_path = graphs ? runtime::DraftPath::graph : runtime::DraftPath::lanes;
+        else if (string(arg) == "lanes") draft_path = runtime::DraftPath::lanes;
+        else if (string(arg) != "direct")
+            throw std::invalid_argument("HY4_AGENT_DRAFT: direct | lanes | graph");
+    }
     const bool auto_slots = !std::getenv("HY4_BASE_SLOTS");
     const bool long_text = cap > 32768 && threads == 12 &&
                            (text_worker || mode == "spec") &&
@@ -814,6 +823,8 @@ int main(int argc, char** argv) try {
          << R"(,"agent_verify":)" << cfg.agent_verify
          << R"(,"agent_io":)" << agent_io
          << R"(,"agent_reuse":)" << agent_reuse
+         << R"(,"agent_draft":")" << (draft_path == runtime::DraftPath::graph ? "graph" :
+                                     draft_path == runtime::DraftPath::lanes ? "lanes" : "direct") << '"'
          << R"(,"agent_continue":)" << cfg.agent_session
          << R"(,"cache_bytes":)" << layout.cache()
          << R"(,"full_prefill":true,"vision":)" << (worker && !text_worker ? "true" : "false")
@@ -880,6 +891,7 @@ int main(int argc, char** argv) try {
                     opt.policy.pace_vii = pace_vii && thinking;
                     opt.policy.agent_io = agent_io && thinking;
                     opt.policy.agent_reuse = agent_reuse && thinking;
+                    if (thinking) opt.draft_path = draft_path;
                     // Let the VII carry more routes on expanded Z0 placements.
                     // Keep the local bias on cached Agent follow-ups.
                     const bool expanded = oak_text && cap == 4096 && p.z0_savings && p.fp6_savings &&
@@ -902,6 +914,7 @@ int main(int argc, char** argv) try {
                 opt.bypass = bypass;
                 opt.cascade = screening;
                 opt.leaf_swap = leaf;
+                const auto replay_before = draft->graph_launches();
                 auto result = generate(target,ids,n,serial ? nullptr : &*draft,opt);
                 hy4::target::ExpertTelemetry::instance().flush();
                 if (stats && !result.cancelled) {
@@ -958,6 +971,7 @@ int main(int argc, char** argv) try {
                               << R"(,"cold_jobs":)" << cold_jobs << R"(,"cold_bytes":)" << cold_bytes
                               << R"(,"selected_routes":[)" << selected[0] << ',' << selected[1] << ',' << selected[2] << ']'
                               << R"(,"active_routes":[)" << active[0] << ',' << active[1] << ',' << active[2] << ']'
+                              << R"(,"draft_graph_launches":)" << (draft->graph_launches()-replay_before)
                               << R"(,"draft_calls":)" << calls << R"(,"bypasses":)" << skipped
                               << R"(,"gated":)" << gated
                               << R"(,"injected":)" << injected << R"(,"relaxed":)" << relaxed

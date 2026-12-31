@@ -28,6 +28,9 @@ into matrix attention and a faster routed expert policy. Per-width graphs also
 apply to short fast-path text turns; HY4_GRAPH=0 disables graph capture.
 Native GGUF: --text-only --max-ctx 204800 --profile code with HY4_AGENT=1
 uses a calibrated Agent order and incremental KV continuation by default.
+HY4_AGENT_DRAFT=direct|lanes|graph controls the native sparse greedy draft.
+Default graph uses packed scratch and fresh per-call data; HY4_GRAPH=0 caps
+this at lanes. Direct restores the original draft without changing selection.
 HY4_AGENT_THP=1 restores the previous huge-page request for the host model arena.
 Native Agent defaults to base pages for this mapping only (host_no_thp=1).
 HY4_AGENT_REUSE=0 disables adjacent-tile raw Engram row reuse and native host

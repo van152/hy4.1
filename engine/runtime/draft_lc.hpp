@@ -52,7 +52,8 @@ __global__ void pack_mid(const BF* x, _Float16* q, float* scale, int* invalid) {
 
 __global__ __launch_bounds__(256) void pack_lc(const BF* h, const BF* embedding, const BF* gamma,
                         int anchor, DraftResult* result, int slot, _Float16* q, float* scale,
-                        const BeamPath* parents) {
+                        const BeamPath* parents, const int* live_anchor = nullptr) {
+    if (live_anchor && !slot) anchor = *live_anchor;
     // Last lane tracks greedy even when the beam has pruned its prefix.
     int id = !slot ? anchor : blockIdx.x+1 == gridDim.x ? result->proposals.ids[slot-1]
                                                         : parents[blockIdx.x].ids[slot-1];

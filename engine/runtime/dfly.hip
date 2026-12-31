@@ -1,5 +1,6 @@
 #include "dfly.hpp"
-#include "draft_mla.hpp"
+#include "draft_graph.hpp"
+#include <algorithm>
 // The LC definitions live in a shared header. Give this TU's instantiations
 // their actual launch limits: the default 1024-thread group forces gfx906
 // to cap each lane at 64 VGPR even for the five-parent beam.
@@ -169,53 +170,6 @@ __global__ void select_id(const BF* logits, const int* indices, Output* result, 
     if (!threadIdx.x) result->proposals.ids[slot] = neg == -float(vocab) ? 0 : int(-neg);
 }
 
-// Broadcast seven probabilities per key through LDS. All complete chunks
-// share a branch-free FP32 dot; mask only the tile containing the tail.
-__global__ __launch_bounds__(128) void fast_mix(const BF* rows, const mla::Selection* sel,
-                                                const float* prob, float* partial) {
-    using namespace mla;
-    int h = blockIdx.y, t = threadIdx.x, d = (blockIdx.x*128+t)*2;
-    int count = sel->n;
-    int parts = count <= chunk ? 1 : (count+queries+chunk-1)/chunk;
-    __shared__ float p[queries][chunk];
-    // Repeated IDs may give more chunks than predicted by history.end.
-    for (int part = blockIdx.z; part < parts; part += gridDim.z) {
-        int start = part*chunk;
-        int n = min(chunk,max(count-start,0));
-        if (part != int(blockIdx.z)) __syncthreads();
-        #pragma unroll
-        for (int i = t; i < queries*chunk; i += 128) {
-            int m = i/chunk, j = i%chunk;
-            if (j < n) p[m][j] = prob[(m*nh+h)*stride+start+j];
-        }
-        __syncthreads();
-        float2 y[queries]{};
-        #pragma unroll 4
-        for (int j = 0; j < n; ++j) {
-            auto v = *reinterpret_cast<const ushort2*>(rows+(start+j)*kv_dim+d);
-            #pragma unroll
-            for (int m = 0; m < queries; ++m) {
-                y[m].x += p[m][j]*fp(v.x);
-                y[m].y += p[m][j]*fp(v.y);
-            }
-        }
-        int end = min(count+queries,parts == 1 ? chunk+queries : start+chunk);
-        for (int i = start+n; i < end; ++i) {
-            auto v = *reinterpret_cast<const ushort2*>(rows+i*kv_dim+d);
-            #pragma unroll
-            for (int m = 0; m < queries; ++m)
-                if (i <= count+m) {
-                    float w = prob[(m*nh+h)*stride+i];
-                    y[m].x += w*fp(v.x);
-                    y[m].y += w*fp(v.y);
-                }
-        }
-        #pragma unroll
-        for (int m = 0; m < queries; ++m)
-            *reinterpret_cast<float2*>(partial+part*states+(m*nh+h)*latent+d) = y[m];
-    }
-}
-
 // The greedy path uses a single activation row. Reuse each H8 across
 // two outputs, with the same nibble decode, lane dots and BF16 boundaries.
 __global__ __launch_bounds__(128) void greedy_gate(Linear gate, Linear up, const H8* x,
@@ -305,6 +259,8 @@ struct DFly::Impl {
     std::unique_ptr<DeviceBuffer<BeamScratch<2>>> two;
     std::unique_ptr<DeviceBuffer<BeamScratch<4>>> four;
 
+    std::unique_ptr<DraftGraph> replay;
+
     Impl(Weights& w, Activations mode, int size)
         : lc(w), act(mode), device(w.device()), beam(size) {
         if (beam != 1) {
@@ -331,7 +287,8 @@ struct DFly::Impl {
         head = fp8(w,prefix+"lm_head",vocab,width);
     }
 
-    void decode(Quant q, int i, mla::History history, int pos, Marker mark) {
+    void decode(Quant q, int i, mla::History history, int pos, Marker mark, bool lanes,
+                const DraftInput* live) {
         auto s = q.stream;
         const auto& l = layers[i];
         if (q.native && q.buf) {
@@ -351,20 +308,30 @@ struct DFly::Impl {
         auto* prob = scratch.prob.ptr;
         auto* partial = scratch.partial.ptr;
         auto* error = &output.ptr->invalid;
-        compact<<<1,256,0,s>>>(history.selected,history.end,sel,error);
-        rotate<<<queries*(nh+1),32,0,s>>>(b.ptr,kv.ptr,pos);
+        const auto* current = live ? live->history+i : nullptr;
+        compact<<<1,256,0,s>>>(history.selected,history.end,sel,error,current);
+        rotate<<<queries*(nh+1),32,0,s>>>(b.ptr,kv.ptr,pos,live ? &live->position : nullptr);
         absorb<<<dim3(latent/128,nh),128,0,s>>>(b.ptr,l.kv_b,state);
         // Dense history has a known cardinality. Explicit selections can
         // repeat IDs, so only bound their launches by the full capacity.
-        int keys = history.selected ? stride : std::min(stride,(history.end+queries+3)/4*4);
-        gather<<<keys,128,0,s>>>(history,kv.ptr,sel,rows);
+        int keys = (live || history.selected) ? stride : std::min(stride,(history.end+queries+3)/4*4);
+        if (lanes) gather_lanes<<<keys,128,0,s>>>(history,kv.ptr,sel,rows,current);
+        else gather<<<keys,128,0,s>>>(history,kv.ptr,sel,rows);
         if (mark) mark("absorb",s);
-        attend_dot<false,4><<<dim3((keys+15)/16,nh),128,0,s>>>(rows,state,b.ptr,sel,prob,nullptr);
+        if (lanes)
+            attend_dot<false,4,true><<<dim3((keys+7)/8,nh),64,0,s>>>(rows,state,b.ptr,sel,prob,nullptr);
+        else
+            attend_dot<false,4><<<dim3((keys+15)/16,nh),128,0,s>>>(rows,state,b.ptr,sel,prob,nullptr);
         softmax<<<queries*nh,256,0,s>>>(prob,l.sink,sel,error);
         if (mark) mark("score",s);
-        int tiles = history.end <= chunk ? 1 : std::min(splits,(history.end+queries+chunk-1)/chunk);
-        fast_mix<<<dim3(latent/256,nh,tiles),128,0,s>>>(rows,sel,prob,partial);
-        merge<<<states/256,256,0,s>>>(sel,partial,state);
+        int tiles = live ? splits : (history.end <= chunk ? 1 : std::min(splits,(history.end+queries+chunk-1)/chunk));
+        if (lanes) {
+            fast_mix<4><<<dim3(latent/512,nh,tiles),128,0,s>>>(rows,sel,prob,partial);
+            merge_lanes<<<states/512,128,0,s>>>(sel,partial,state);
+        } else {
+            fast_mix<2><<<dim3(latent/256,nh,tiles),128,0,s>>>(rows,sel,prob,partial);
+            merge<<<states/256,256,0,s>>>(sel,partial,state);
+        }
         if (mark) mark("mix",s);
         attend_dot<true,2><<<dim3(mla::head/8,nh),128,0,s>>>(l.kv_b,state,nullptr,nullptr,nullptr,a.ptr);
         if (mark) mark("values",s);
@@ -383,7 +350,8 @@ struct DFly::Impl {
     // One anchor at slot zero. Later slots preserve one unpruned greedy
     // control beside B search parents, all in the SAME weight pass.
     template<int B, int M>
-    void correction(Quant q, int anchor, int i, BeamScratch<B>* work, Marker mark) {
+    void correction(Quant q, int anchor, int i, BeamScratch<B>* work, Marker mark,
+                    const int* live_anchor = nullptr) {
         static_assert(M == 1 || M == B+1);
         static_assert(M*width+M <= queries*ff && M*rank <= dim);
         auto s = q.stream;
@@ -394,7 +362,7 @@ struct DFly::Impl {
         auto base = logits.ptr+i*vocab;
         auto branches = M == 1 ? nullptr : candidates->ptr;
         auto parents = M == 1 ? nullptr : work->paths[1-i%2];
-        pack_lc<<<M,256,0,s>>>(b.ptr+i*width,embed,lc.en,anchor,output.ptr,i,packed,scale,parents);
+        pack_lc<<<M,256,0,s>>>(b.ptr+i*width,embed,lc.en,anchor,output.ptr,i,packed,scale,parents,live_anchor);
         if (B == 1 && q.native)
             greedy_gate<<<width/8,128,0,s>>>(lc.gate,lc.up,vec,scale,a.ptr);
         else
@@ -423,7 +391,8 @@ struct DFly::Impl {
     }
 
     void run(int anchor, const BF* target, const float* fp32, const Views& views,
-             hipStream_t s, int pos, Marker mark, DraftMode mode = DraftMode::standard) {
+             hipStream_t s, int pos, Marker mark, DraftMode mode = DraftMode::standard,
+             bool lanes = false, bool graph = false) {
         int current;
         HY4_HIP(hipGetDevice(&current));
         if (anchor < 0 || anchor >= vocab || (!target && !fp32) || current != device ||
@@ -435,9 +404,27 @@ struct DFly::Impl {
         fusion_mm<<<width/4,128,0,s>>>(eh,x.ptr,a.ptr);
         fuse<<<dim/256,256,0,s>>>(anchor,embed,a.ptr,gate[0],gate[1],gate[2],hidden.ptr);
         if (mark) mark("fusion",s);
+        // Only the greedy, standard gfx1201 draft has a fixed sparse grid.
+        // The synchronous propose() interface joins the stream before any
+        // prefix can be rewound or the packet overwritten.
+        if (graph && lanes && s && !mark && q.native && q.buf && fp32 &&
+            beam == 1 && mode == DraftMode::standard && views[0].end > topk) {
+            if (!replay) replay = std::make_unique<DraftGraph>();
+            DraftInput input{anchor,pos,{}};
+            std::copy(views.begin(),views.end(),input.history);
+            replay->submit(s,input,[&](const DraftInput* current) {
+                // Do not capture a single pointer into the first target prefix.
+                body(q,0,Views{},0,nullptr,false,DraftMode::standard,true,current);
+            });
+        } else body(q,anchor,views,pos,mark,fp32 != nullptr,mode,lanes,nullptr);
+    }
+
+    void body(Quant q, int anchor, const Views& views, int pos, Marker mark, bool fp32,
+              DraftMode mode, bool lanes, const DraftInput* live) {
+        auto s = q.stream;
         normalize<<<queries,256,0,s>>>(hidden.ptr,layers[0].input,x.ptr);
         for (int i = 0; i < int(views.size()); ++i)
-            decode(q,i,views[i],pos,mark);
+            decode(q,i,views[i],pos,mark,live || (lanes && q.native && q.buf && views[i].selected),live);
         // Reuse the dead MLA reduction space only on English prose turns.
         static_assert(mla::splits*mla::states >= 2*vocab);
         if (fp32 && q.native && q.buf && beam == 1 && mode == DraftMode::en)
@@ -448,7 +435,7 @@ struct DFly::Impl {
         for (int i = 0; i < queries; ++i) {
             auto* h = hidden.ptr+i*width;
             if (q.buf) {
-                if (beam == 1) correction<1,1>(q,anchor,i,nullptr,mark);
+                if (beam == 1) correction<1,1>(q,anchor,i,nullptr,mark,live ? &live->anchor : nullptr);
                 else if (beam == 2) {
                     if (!i) correction<2,1>(q,anchor,i,two->ptr,mark);
                     else correction<2,3>(q,anchor,i,two->ptr,mark);
@@ -508,13 +495,17 @@ const DraftResult* DFly::enqueue(int anchor, const BF* target, const Cache& cach
     return impl_->output.ptr;
 }
 Proposal DFly::propose(int anchor, const TargetPrefix& p, hipStream_t s, double* readback_us,
-                       DraftMode mode) {
+                       DraftMode mode, DraftPath path) {
     if (impl_->device != p.device) throw std::invalid_argument("nonlocal target taps");
     p.validate();
     Views views;
     for (size_t i = 0; i < views.size(); ++i)
         views[i] = {p.kv[i],p.selected[i],p.length};
-    impl_->run(anchor,nullptr,p.hidden,views,s,p.length+p.rope_delta,nullptr,mode);
+    const bool lanes = path != DraftPath::direct && mode == DraftMode::standard &&
+                       p.device == 0 && impl_->act == Activations::dynamic_fp8 && impl_->beam == 1 &&
+                       p.length > topk && !p.rope_delta && p.kv[0].format == KVFormat::q8_0_v1;
+    impl_->run(anchor,nullptr,p.hidden,views,s,p.length+p.rope_delta,nullptr,mode,
+               lanes,lanes && path == DraftPath::graph);
     using Clock = std::chrono::steady_clock;
     auto start = Clock::now();
     auto result = collect(s);
@@ -522,6 +513,9 @@ Proposal DFly::propose(int anchor, const TargetPrefix& p, hipStream_t s, double*
     if (readback_us)
         *readback_us = std::chrono::duration<double,std::micro>(Clock::now()-start).count();
     return result;
+}
+size_t DFly::graph_launches() const noexcept {
+    return impl_->replay ? impl_->replay->launches : 0;
 }
 Proposal DFly::collect(hipStream_t s) {
     return impl_->collect(s);

@@ -136,6 +136,7 @@ std::vector<runtime::Piece> word_classes(const std::string& model);
 using Draft = std::function<runtime::Proposal(int,const runtime::TargetPrefix&,double*)>;
 struct Options {
     DecodePolicy policy;
+    runtime::DraftPath draft_path = runtime::DraftPath::direct;
     bool adaptive = true, pre_norm = false, audit = false, cascade = false, leaf_swap = false;
     // Called only after a complete append and rewind. Empty span = prefill
     // checkpoint. Return false to drain without publishing this request's tip.

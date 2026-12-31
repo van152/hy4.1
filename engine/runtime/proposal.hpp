@@ -8,6 +8,8 @@ namespace hy4::runtime {
 
 constexpr int queries = block-1;
 enum class DraftMode { standard, zh, en };
+// Execution layout only. Never change the draft policy or probability model.
+enum class DraftPath { direct, lanes, graph };
 
 struct Chain {
     int ids[queries];

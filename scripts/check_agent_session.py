@@ -8,6 +8,7 @@ from time import perf_counter
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from engine.server.agent_bench import HyCodec, context, request
 from engine.server.backend import Worker
+from engine.server.codec import EOS
 
 
 async def check(target, model):
@@ -19,7 +20,7 @@ async def check(target, model):
         if not worker.info.get("agent_continue") or worker.chunk != 2048:
             raise RuntimeError("requires native 2048-row Agent continuation")
 
-        async def turn(name, ids, cancel=None):
+        async def turn(name, ids, cancel=None, limit=1):
             events = []
             generated = 0
 
@@ -32,13 +33,14 @@ async def check(target, model):
                 return cancel != "prefill" and not (cancel == "decode" and generated > 1)
 
             start = perf_counter()
-            await worker.run(ids, 16 if cancel == "decode" else 1, True, take)
-            hit, tokens = events[-1]
+            await worker.run(ids, 16 if cancel == "decode" else limit, True, take)
+            hit = events[-1][0]
+            tokens = [token for _, block in events for token in block]
             assert worker.ready and 0 <= hit < len(ids) and hit % 4 == 0
-            assert cancel or len(tokens) == 1
+            assert cancel or (len(tokens) == limit or (len(tokens) > 1 and tokens[-1] == EOS))
             if cancel == "decode":
                 assert generated > 1, "did not reach a verified block"
-            print(json.dumps(dict(case=name, prompt=len(ids), cached=hit,
+            print(json.dumps(dict(case=name, prompt=len(ids), cached=hit, output=generated,
                                   ms=round(1000*(perf_counter()-start), 2))), flush=True)
             return hit, tokens
 
@@ -70,10 +72,13 @@ async def check(target, model):
         missed, _ = await turn("cancel-lookahead", longer, cancel="prefill")
         changed = list(longer)
         changed[2100] = 802 if changed[2100] != 802 else 299
-        cold, response = await turn("changed-lookahead", changed)
+        # Reuse the DFly graph captured before cancellation on a new
+        # stream, with a different length and different sparse selections.
+        # Compare every generated block, not just the prefill argmax.
+        cold, response = await turn("changed-lookahead", changed, limit=24)
         assert missed == cold == 0
         keep, _ = await turn("cancel-warm", changed, cancel="prefill")
-        fresh, replay = await turn("changed-replay", changed)
+        fresh, replay = await turn("changed-replay", changed, limit=24)
         assert keep > 0 and fresh == 0 and replay == response
     finally:
         await worker.close()
