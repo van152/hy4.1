@@ -2,6 +2,7 @@
 
 #include "state.hpp"
 #include "peer_gap.hpp"
+#include "engram_batch.hpp"
 #include "../prefill/history.hpp"
 #include <cstdlib>
 #include <cstring>
@@ -78,6 +79,7 @@ struct DecodePolicy {
     int wide_warmup = 6;
     bool agent_heat = false;
     bool pace_vii = false;
+    bool agent_io = false;
 
     // A turn may end reasoning in the middle of a verified block. Adjust
     // subsequent routing only, never on a rejected draft or the prompt.
@@ -98,6 +100,12 @@ struct DecodeScope {
     DecodePolicy policy;
     PhraseScore* scoring = nullptr;
     std::unique_ptr<PeerGap> peer_gap;
+    std::unique_ptr<EngramBatch> reads;
+    EngramBatch* engram_batch() {
+        if (!policy.agent_io) return nullptr;
+        if (!reads) reads = std::make_unique<EngramBatch>();
+        return reads.get();
+    }
     prefill::PromptTile tile;
     double router_us = 0, peer_us = 0;
     explicit DecodeScope(DecodePolicy p) : policy(p) { current = this; }
@@ -114,6 +122,7 @@ struct Generation {
     int phrase_checks = 0;
     size_t panel_bytes = sizeof(Expert);
     unsigned vii_markers = 0;
+    unsigned io_bulk = 0, io_short = 0;
     bool cancelled = false;
 };
 
@@ -549,6 +558,11 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         if (!publish(r.committed)) break;
     }
     if (scope.peer_gap) result.vii_markers = scope.peer_gap->finish();
+    if (scope.reads) {
+        result.io_bulk = scope.reads->bulk.load();
+        result.io_short = scope.reads->short_rows.load(); // includes small prompt tails
+        scope.reads.reset();
+    }
     result.decode_us = us(started);
     return result;
 } catch (...) {

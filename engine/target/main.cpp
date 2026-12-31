@@ -629,8 +629,12 @@ int main(int argc, char** argv) try {
                             cap > 128*1024 && cfg.format == KVFormat::q8_0_v1 && threads == 12 &&
                             budget.expert_profile == "code" && !std::getenv("HY4_PROFILE_FILE") &&
                             (!opt_agent || string(opt_agent) == "1");
-    bool pace_vii = false;
+    bool pace_vii = false, agent_io = false;
     if (agent_fast) {
+        const char* split = std::getenv("HY4_AGENT_ENGRAM");
+        if (split && string(split) != "0" && string(split) != "1")
+            throw std::invalid_argument("HY4_AGENT_ENGRAM: 0 | 1");
+        agent_io = !split || string(split) == "1";
         const char* pace = std::getenv("HY4_AGENT_VII_PACE");
         if (pace && string(pace) != "0" && string(pace) != "1")
             throw std::invalid_argument("HY4_AGENT_VII_PACE: 0 | 1");
@@ -679,6 +683,9 @@ int main(int argc, char** argv) try {
         budget.host_limit = host_ceiling;
     budget.host_reserve = 2*GiB;
     budget.extra_host_bytes = 192*MiB;
+    // Three extra readers (4 MiB pages + metadata) on each of bulk
+    // and decode, plus four request-local threads with 8 MiB stacks.
+    if (agent_io) budget.extra_host_bytes += 64*MiB;
     budget.readers = cores.count;
     budget.partial_stripes = true;
     budget.omit_vision = true;
@@ -797,6 +804,7 @@ int main(int argc, char** argv) try {
          << R"(,"agent_mla_tile":)" << budget.tile_mla
          << R"(,"agent_vii_pace":)" << pace_vii
          << R"(,"agent_verify":)" << cfg.agent_verify
+         << R"(,"agent_io":)" << agent_io
          << R"(,"agent_continue":)" << cfg.agent_session
          << R"(,"cache_bytes":)" << layout.cache()
          << R"(,"full_prefill":true,"vision":)" << (worker && !text_worker ? "true" : "false")
@@ -861,6 +869,7 @@ int main(int argc, char** argv) try {
                     opt.policy = policy_for(workload,oak_text,p.gpu_slots[0] < 1024 && !lora0.active);
                     opt.policy.agent_heat = agent_fast && thinking;
                     opt.policy.pace_vii = pace_vii && thinking;
+                    opt.policy.agent_io = agent_io && thinking;
                     // Let the VII carry more routes on expanded Z0 placements.
                     // Keep the local bias on cached Agent follow-ups.
                     const bool expanded = oak_text && cap == 4096 && p.z0_savings && p.fp6_savings &&
@@ -949,6 +958,8 @@ int main(int argc, char** argv) try {
                               << R"(,"router_us":)" << result.router_us
                               << R"(,"peer_us":)" << result.peer_us
                               << R"(,"vii_markers":)" << result.vii_markers
+                              << R"(,"engram_split_bulk":)" << result.io_bulk
+                              << R"(,"engram_split_short":)" << result.io_short
                               << R"(,"aio_wait_us":)" << aio << R"(,"draft_us":)" << draft_time
                               << R"(,"decode_us":)" << result.decode_us
                               << R"(,"residency":")" << p.expert_profile << '"'

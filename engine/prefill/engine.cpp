@@ -450,19 +450,23 @@ struct Engine::Impl {
             std::all_of(prompt->begin()+history.size(),prompt->begin()+history.size()+k,
                 [](int id) { return id >= 0 && id < vocab && id != runtime::pad &&
                                     id != 120124 && id != Image::pad; });
+        // Async producers have no DecodeScope. Pass only the team, not
+        // a borrowed scope or a second copy of the prompt. All futures
+        // below retire before leaving this append, even on cancellation.
+        auto* team = r.agent_bulk ? scope->engram_batch() : nullptr;
         std::future<size_t> pending;
         auto ahead = [&] {
             if (site != w.c.tables().end() && site->first < end)
-                pending = std::async(std::launch::async,[&,i=site->first] {
-                    return memory.prepare(r,i,history);
+                pending = std::async(std::launch::async,[&,i=site->first,team] {
+                    return memory.prepare(r,i,history,team);
                 });
             else if (advance) {
                 // The last real site has released its host staging. Launch
                 // the next first-site read, but never publish any KV here.
                 Run next = r;
                 next.pos += k;
-                pending = std::async(std::launch::async,[this,next,prompt] {
-                    return memory.prepare(next,1,*prompt);
+                pending = std::async(std::launch::async,[this,next,prompt,team] {
+                    return memory.prepare(next,1,*prompt,team);
                 });
             }
         };

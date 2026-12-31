@@ -31,7 +31,7 @@ agent-check: build/check_agent build/check_routes build/check_agent_cold build/c
 build/check_routes: check_routes.cpp route_select.hpp ../kernels/moe.hpp ../kernels/gguf_q.hpp | build
 	$(CXX) $(FLAGS) -mavx2 -mfma -MMD -MP $< -o $@
 
-build/check_agent: check_agent.cpp decode.hpp peer_gap.hpp layout.hpp ../kernels/mla_tile.hpp | build
+build/check_agent: check_agent.cpp decode.hpp peer_gap.hpp engram_batch.hpp layout.hpp ../kernels/mla_tile.hpp | build
 	$(CXX) $(FLAGS) -pthread -MMD -MP $< -o $@
 
 # Standalone CPU check: do not depend on the HIP library or the recursive
@@ -76,7 +76,7 @@ build/%.o: %.cpp | build
 build/prefill.o build/dispatch.o: CPU += -DHY4_TURBO_HIP
 build/prefill.o build/dispatch.o: Makefile
 
-build/host_gate.o: ../prefill/host_gate.hip ../prefill/dispatch.hpp ../prefill/plan.hpp runtime.hpp target.hpp ../kernels/moe.hpp ../kernels/gguf_q.hpp | build
+build/host_gate.o: ../prefill/host_gate.hip ../prefill/dispatch.hpp ../prefill/plan.hpp runtime.hpp engram_batch.hpp target.hpp ../kernels/moe.hpp ../kernels/gguf_q.hpp | build
 	hipcc $(FLAGS) $(ARCH) -c $< -o $@
 
 build/turbo.o: ../prefill/turbo.hip ../prefill/turbo.hpp ../geometry.hpp ../kv.hpp $(wildcard ../kernels/*.hpp) | build

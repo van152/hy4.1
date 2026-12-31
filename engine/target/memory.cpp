@@ -30,6 +30,18 @@ bool pipeline(const Run& r) {
     return r.overlap || (!r.profile && (enabled || site_pipeline()));
 }
 
+// A new host producer inherits the GPU submission thread (CPU 0).
+// Keep the host work within the existing twelve-core mask and never
+// change affinity on the foreground thread.
+void bind_reader() {
+    const char* cores = std::getenv("HY4_SAFE_CORES");
+    if (!cores || std::strcmp(cores,"12")) return;
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    for (int cpu = 1; cpu < 12; ++cpu) CPU_SET(cpu,&mask);
+    (void)sched_setaffinity(0,sizeof(mask),&mask);
+}
+
 constexpr int columns = row_bytes/2;
 // Only the first site's reads compete with layer zero. Keep fully
 // normalized rows alongside this model's per-site staging. The producer
@@ -133,17 +145,12 @@ void Memory::prefetch(const Run& r, const vector<int>& history, Memory* tail) {
         std::copy_n(history.data()+r.pos,r.k,ids.data());
         auto swap = prepare_vii(w.m.placement(),r.s);
         bool sites_first = site_pipeline();
-        producer = std::async(std::launch::async,[this,h,ids,k=r.k,owners,done=std::move(done),
-                                                  sites_first,swap=std::move(swap)]() mutable {
-            // std::async inherits the singleton decode leader's affinity.
-            // Let the producer submit while the leader launches layer zero.
-            if (auto cores = std::getenv("HY4_SAFE_CORES");
-                (sites_first || swap) && cores && !std::strcmp(cores,"12")) {
-                cpu_set_t mask;
-                CPU_ZERO(&mask);
-                for (int cpu = 1; cpu < 12; ++cpu) CPU_SET(cpu,&mask);
-                (void)sched_setaffinity(0,sizeof(mask),&mask);
-            }
+        auto* scope = DecodeScope::current;
+        auto* team = scope && sites_first && r.agent_verify && !tail && !swap
+            ? scope->engram_batch() : nullptr;
+        auto work = [this,h,ids,k=r.k,owners,done=std::move(done),
+                     sites_first,team,swap=std::move(swap)]() mutable {
+            if (sites_first || swap) bind_reader();
             size_t i = 0;
             try {
                 // The hash only needs two predecessors. A private tile
@@ -158,7 +165,7 @@ void Memory::prefetch(const Run& r, const vector<int>& history, Memory* tail) {
                 for (; i < owners.size(); ++i) {
                     int layer = runtime::engram_layers[i];
                     auto& owner = *owners[i];
-                    if (sites_first) owner.prepare(site,layer,tile);
+                    if (sites_first) owner.prepare(site,layer,tile,team);
                     else owner.features_for(io->rows(layer),owner.staging(true,layer));
                     done[i].set_value();
                 }
@@ -167,7 +174,9 @@ void Memory::prefetch(const Run& r, const vector<int>& history, Memory* tail) {
                 return;
             }
             if (swap) swap();
-        });
+        };
+        producer = team ? team->lead.submit(std::move(work))
+                        : std::async(std::launch::async,std::move(work));
         return;
     }
     auto s = io->prefetch(h,history.data()+r.pos,r.k);
@@ -225,7 +234,8 @@ void Memory::add(const Run& r, int layer, const vector<int>& history, float* str
     apply(r,layer,streams,false);
 }
 
-size_t Memory::prepare(const Run& r, int layer, const vector<int>& history) {
+size_t Memory::prepare(const Run& r, int layer, const vector<int>& history, EngramBatch* team) {
+    if (team && r.agent_bulk && layer == 1) bind_reader();
     if (r.k < 1 || r.k > capacity || r.pos < 0 || r.pos+r.k > int(history.size()))
         throw std::invalid_argument("Engram range");
     const Site& site = sites.at(layer);
@@ -251,7 +261,6 @@ size_t Memory::prepare(const Run& r, int layer, const vector<int>& history) {
             h.push(id);
         }
     },false);
-    if (!reader) reader = std::make_unique<EngramReader>(w.c);
     vector<int> slot(count);
     size_t unique = count;
     auto z = staging(capacity == max_batch && pipeline(r),layer);
@@ -289,8 +298,18 @@ size_t Memory::prepare(const Run& r, int layer, const vector<int>& history) {
             requests.swap(sorted);
             unique = requests.size();
         } else std::iota(slot.begin(),slot.end(),0);
-        for (size_t i = 0; i < unique; i += EngramReader::max_batch)
-            reader->gather(requests.data()+i,rows.data()+i,std::min(unique-i,EngramReader::max_batch));
+        auto read = [&](size_t j, size_t begin, size_t end) {
+            if (j) bind_reader();
+            auto& reader = readers[j];
+            if (!reader) reader = std::make_unique<EngramReader>(w.c);
+            for (size_t i = begin; i < end; i += EngramReader::max_batch)
+                reader->gather(requests.data()+i,rows.data()+i,
+                               std::min(end-i,EngramReader::max_batch));
+        };
+        if (team && (r.agent_bulk || cache) && split_site(layer,unique,r.agent_bulk)) {
+            team->gather(unique,read);
+            (r.agent_bulk ? team->bulk : team->short_rows).fetch_add(1,std::memory_order_relaxed);
+        } else if (unique) read(0,0,unique);
     },false);
     r.timed(Profile::engram_compute,[&] {
         for (size_t i = 0; i < count; ++i) {

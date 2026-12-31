@@ -60,7 +60,7 @@ async def main():
                   "greedy", "stack", "graph", "overlap", "veff", "fusion", "resident_draft",
                   "draft_policy", "check_serial",
                   "kv", "mla_bytes", "cache_bytes", "prefix_chunk", "agent_heat", "agent_continue", "agent_mla_tile",
-                  "agent_vii_pace", "agent_verify", "kv_credit", "reinvest", "expert_slots", "host_slack")
+                  "agent_vii_pace", "agent_verify", "agent_io", "kv_credit", "reinvest", "expert_slots", "host_slack")
         print("hy4 target:", json.dumps({k: worker.info.get(k) for k in fields}),
               file=sys.stderr, flush=True)
         public_model = "hy4.1-flash-gsq-rco" if compact else "Hy4.1-flash-INT4"

@@ -1,5 +1,6 @@
 #pragma once
 #include "target.hpp"
+#include "engram_batch.hpp"
 #include "../runtime/engram.hpp"
 #include "../core/hip_util.hpp"
 #include <chrono>
@@ -188,7 +189,9 @@ public:
 class Memory {
     Weights w;
     std::shared_ptr<runtime::Engram> io;
-    std::unique_ptr<EngramReader> reader;
+    // Contexts are private to the model/stage and keep their own AIO
+    // buffers. Lazily create auxiliary contexts only for split gathers.
+    std::array<std::unique_ptr<EngramReader>,io_stripes> readers;
     struct Site {
         float norm[dim];
         int offset;
@@ -210,7 +213,7 @@ public:
                     std::shared_ptr<runtime::Engram> = {}, float* workspace = nullptr);
     // One outstanding producer per reader. apply() releases host staging
     // after H2D; subsequent projections only reference device features.
-    size_t prepare(const Run&, int layer, const vector<int>& history);
+    size_t prepare(const Run&, int layer, const vector<int>& history, EngramBatch* = nullptr);
     void apply(const Run&, int layer, float* streams, bool release = true, int row = 0);
     void add(const Run&, int layer, const vector<int>& history, float* streams);
 };

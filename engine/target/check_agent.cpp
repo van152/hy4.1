@@ -318,7 +318,65 @@ static void check_direct_schedule() {
     }
 }
 
+static void check_engram_stripes() {
+    using namespace hy4::target;
+    assert(!split_site(1,35,false) && split_site(1,36,false));
+    assert(!split_site(1,1023,true) && split_site(1,1024,true));
+    assert(!split_site(11,32768,true) && !split_site(31,128,false));
+    std::array<EngramLane,io_stripes-1> lanes;
+    auto launch = [&](size_t j, auto task) { return lanes[j].submit(std::move(task)); };
+    for (size_t n : {1,19,20,21,127,128,511,512,513,1023,1024,2049,32768}) {
+        std::vector<int> out(n+2,-1);
+        gather_stripes(n,launch,[&](size_t j, size_t start, size_t end) {
+            assert(start <= end && end <= n && j < io_stripes);
+            for (size_t i = start; i < end; ++i) out[1+i] = int(i);
+        });
+        assert(out.front() == -1 && out.back() == -1);
+        for (size_t i = 0; i < n; ++i) assert(out[1+i] == int(i));
+    }
+    for (size_t fail = 0; fail <= io_stripes; ++fail) {
+        std::array<int,io_stripes> done{};
+        try {
+            gather_stripes(129,launch,[&](size_t j, size_t, size_t) {
+                if (j == fail) throw std::runtime_error("read");
+                done[j] = 1;
+            });
+            assert(fail == io_stripes); // retry after the last failure
+        } catch (const std::runtime_error&) { assert(fail < io_stripes); }
+        for (size_t i = 0; i < io_stripes; ++i) assert(done[i] == (i != fail));
+    }
+    int finished = 0;
+    try {
+        gather_stripes(1024,[&](size_t j, auto task) {
+            if (j == 1) throw std::runtime_error("submit");
+            return launch(j,std::move(task));
+        },[&](size_t, size_t, size_t) { ++finished; });
+        assert(false);
+    } catch (const std::runtime_error&) {}
+    assert(finished == 1);
+    {
+        EngramLane ending;
+        auto f = ending.submit([&,v=std::make_unique<int>(2)] { finished += *v; });
+        // A dropped future is not a license to detach a borrowed task.
+    }
+    assert(finished == 3);
+    DecodePolicy policy;
+    DecodeScope scope(policy);
+    assert(!scope.engram_batch());
+    scope.policy.agent_io = true;
+    auto* team = scope.engram_batch();
+    assert(team && team == scope.engram_batch());
+    std::array<int,io_stripes> count{};
+    for (int i = 0; i < 16; ++i) {
+        team->lead.submit([&] {
+            team->gather(512,[&](size_t j, size_t a, size_t b) { count[j] += int(b-a); });
+        }).get();
+    }
+    assert(std::accumulate(count.begin(),count.end(),0) == 16*512);
+}
+
 int main() {
+    check_engram_stripes();
     check_direct_schedule();
     check_live_packet();
     check_agent_tiles();
