@@ -41,6 +41,7 @@ struct Config {
     bool agent_fast = false;
     bool agent_session = false; // retain only verified, exactly matched token history
     bool agent_verify = false; // permit fixed-shape decode fusions
+    bool agent_hc = false; // bridge adjacent normalized HC stages
 };
 
 class Target {

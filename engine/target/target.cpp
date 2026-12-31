@@ -132,7 +132,7 @@ struct Stage {
 
     // This choice is fixed for all captures of a given stage. The raw
     // path remains available for adapters, router taps and other formats.
-    bool paired = false, fused_verify = false;
+    bool paired = false, fused_verify = false, bridge_hc = false;
 
     bool plain_matrix(const string& name, int rows, int cols) const {
         const auto& t = w.c.at(name);
@@ -141,11 +141,15 @@ struct Stage {
     }
 
     bool try_pair(const Run& r, const string& p, const string& q,
-                  float* y0, float* y1, int n, int m) const {
+                  float* y0, float* y1, int n, int m, bool activate = false) const {
         if (!paired || r.profile || r.trace || !matrix_decode()) return false;
         auto left = p+".weight", right = q+".weight";
         if (!plain_matrix(left,n,width) || !plain_matrix(right,m,width)) return false;
-        bf_pair(w.bf(left,n*width),w.bf(right,m*width),a.mix.p,y0,y1,n,m,r.k,r.s);
+        auto a0 = w.bf(left,n*width), a1 = w.bf(right,m*width);
+        if (activate) {
+            if (n != dim || m != dim) throw std::logic_error("shared projection dimensions");
+            bf_shared(a0,a1,a.mix.p,y0,r.k,r.s);
+        } else bf_pair(a0,a1,a.mix.p,y0,y1,n,m,r.k,r.s);
         return true;
     }
 
@@ -162,13 +166,22 @@ struct Stage {
         paired = cfg.agent_fast && matrix && static_router && !w.m.placement().z0_savings &&
                  !LoraBank::instance(w.device).active;
         fused_verify = paired && cfg.agent_verify;
+        bridge_hc = fused_verify && cfg.agent_hc;
     }
 
-    HC hyper(const Run& r, const string& base, bool final = false, BF gamma = nullptr) {
+    // Only cross a boundary when the next ordinary layer will consume
+    // the same four streams. A real Engram injection changes that input.
+    bool bridged_input(const Run& r, int i) const {
+        return r.agent_verify && bridge_hc && i > first+1 && i < end && !w.c.tables().count(i);
+    }
+
+    HC hyper(const Run& r, const string& base, bool final = false, BF gamma = nullptr,
+             bool ready = false) {
         int rows = final ? 4 : 8;
         HC hc{w.fp(base+"fn",rows*4*width),w.fp(base+"base",rows),w.fp(base+"scale",rows/4),
               a.streams.p,a.partial.p,final ? nullptr : a.post.p,a.mix.p};
-        if (gamma && r.agent_verify) hc_pre_norm(hc,gamma,r.k,r.s);
+        if (ready) hc_finish_norm(hc,gamma,r.k,r.s);
+        else if (gamma && r.agent_verify) hc_pre_norm(hc,gamma,r.k,r.s);
         else {
             hc_pre(hc,r.k,r.s);
             if (gamma) rms(a.mix.p,gamma,width,width,r.k,r.s);
@@ -341,11 +354,15 @@ struct Stage {
         });
         if (r.trace && i < 3) r.dump(tag(i)+"attn_out",a.branch.p,width);
         r.timed(Profile::ihc,[&] {
-            if (r.agent_verify)
+            auto next = prefix(i)+"hc_mlp_layer.hc_pre.hc_";
+            bool ready = r.agent_verify && bridge_hc;
+            if (ready)
+                hc_bridge(hc,a.branch.p,nullptr,w.bf(p+"post_proj_norm.weight",width),
+                          a.streams.p,w.fp(next+"fn",8*4*width),r.k,r.s);
+            else if (r.agent_verify)
                 hc_post_norm(hc,a.branch.p,nullptr,w.bf(p+"post_proj_norm.weight",width),a.streams.p,r.k,r.s);
             else hc_post(hc,a.branch.p,a.streams.p,r.k,r.s);
-            hc = hyper(r,prefix(i)+"hc_mlp_layer.hc_pre.hc_",false,
-                       w.bf(prefix(i)+"post_attention_layernorm.weight",width));
+            hc = hyper(r,next,false,w.bf(prefix(i)+"post_attention_layernorm.weight",width),ready);
         });
         return hc;
     }
@@ -354,7 +371,8 @@ struct Stage {
         HC hc{};
         r.timed(Profile::ihc,[&] {
             auto p = prefix(i);
-            hc = hyper(r,p+"hc_attn_layer.hc_pre.hc_",false,w.bf(p+"input_layernorm.weight",width));
+            hc = hyper(r,p+"hc_attn_layer.hc_pre.hc_",false,
+                       w.bf(p+"input_layernorm.weight",width),bridged_input(r,i));
         });
         project(r,i,dynamic);
         return hc;
@@ -384,11 +402,13 @@ struct Stage {
         auto projections = [&] {
             int size = i ? dim : dense_width;
             auto base = i ? p+"shared_experts." : p;
-            if (!i || !try_pair(r,base+"gate_proj",base+"up_proj",a.g.p,a.up.p,size,size)) {
+            bool activated = i && r.agent_verify;
+            if (!i || !try_pair(r,base+"gate_proj",base+"up_proj",a.g.p,a.up.p,size,size,activated)) {
+                activated = false;
                 w.linear(r,base+"gate_proj",a.mix.p,a.g.p,size,width);
                 w.linear(r,base+"up_proj",a.mix.p,a.up.p,size,width);
             }
-            swiglu(a.g.p,a.up.p,r.k*size,r.s);
+            if (!activated) swiglu(a.g.p,a.up.p,r.k*size,r.s);
             w.linear(r,base+"down_proj",a.g.p,i ? a.shared.p : a.branch.p,width,size);
             if (!i) rms(a.branch.p,w.bf(p+"post_fc2_norm.weight",width),width,width,r.k,r.s);
         };
@@ -414,7 +434,10 @@ struct Stage {
             r.timed(Profile::router_latent,[&] {
                 w.linear(r,p+"routed_expert_up_proj",a.merged.p,a.branch.p,width,dim);
                 auto norm = w.bf(p+"combine_output_norm.weight",width);
-                if (r.agent_verify) hc_post_norm(hc,a.branch.p,a.shared.p,norm,a.streams.p,r.k,r.s);
+                if (bridged_input(r,i+1))
+                    hc_bridge(hc,a.branch.p,a.shared.p,norm,a.streams.p,
+                              w.fp(prefix(i+1)+"hc_attn_layer.hc_pre.hc_fn",8*4*width),r.k,r.s);
+                else if (r.agent_verify) hc_post_norm(hc,a.branch.p,a.shared.p,norm,a.streams.p,r.k,r.s);
                 else rms(a.branch.p,norm,width,width,r.k,r.s,1.e-5f,a.shared.p);
             });
             if (!r.agent_verify)

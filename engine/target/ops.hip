@@ -587,17 +587,34 @@ void launch_pair(BF w0, BF w1, const float* x, float* y0, float* y1, int n, int 
         project_pair<K,unroll,64,false><<<(n+m)/2,64,0,s>>>(w0,w1,x,y0,y1,n,m);
 }
 
-// Only lane zero writes a dot. Exchange the two halves, then use row
-// shifts for the lower four levels of the original sum<32> reduction.
-__device__ __forceinline__ float first_sum(float v) {
-    v += __shfl_xor(v,16,32);
-#if defined(__HIP_DEVICE_COMPILE__)
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v),0x108,15,15,true));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v),0x104,15,15,true));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v),0x102,15,15,true));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v),0x101,15,15,true));
-#endif
-    return v;
+// One wave computes the same output row in both shared matrices.
+// Keep both FP32 FMA chains independent until their lane-zero sums.
+template<int K>
+__global__ void shared_activation(BF gate, BF up, const float* __restrict__ x, float* y) {
+    const int row = blockIdx.x*2+threadIdx.x/32, lane = threadIdx.x%32;
+    auto w = reinterpret_cast<const uint2*>(gate+row*width);
+    auto u = reinterpret_cast<const uint2*>(up+row*width);
+    float a[K]{}, b[K]{};
+    #pragma clang loop unroll_count(4)
+    for (int i = lane; i < width/4; i += 32) {
+        auto g = w[i], v = u[i];
+        #pragma unroll
+        for (int t = 0; t < K; ++t) {
+            auto z = reinterpret_cast<const float4*>(x+t*width)[i];
+            a[t] = bf_dot4(g,z,a[t]);
+            b[t] = bf_dot4(v,z,b[t]);
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < K; ++t) {
+        float g = first_sum(a[t]), v = first_sum(b[t]);
+        if (!lane) y[t*dim+row] = g*sigmoid(g)*v;
+    }
+}
+
+template<int K>
+void launch_shared(BF gate, BF up, const float* x, float* y, Stream s) {
+    shared_activation<K><<<dim/2,64,0,s>>>(gate,up,x,y);
 }
 
 // Keep the original FP32 FMA chain even for bulk shapes that cannot use
@@ -1032,6 +1049,15 @@ void restore_bf(BF w, uint16_t* dst, int count, bool kv, Stream s) {
     else restore<false><<<count/2048,128,0,s>>>(w,dst);
 }
 
+void bf_shared(BF gate, BF up, const float* x, float* y, int k, Stream s) {
+    if (k < 1 || k > max_batch) throw std::invalid_argument("shared projection shape");
+    using Launch = decltype(&launch_shared<1>);
+    static constexpr Launch launch[]{launch_shared<1>,launch_shared<2>,launch_shared<3>,launch_shared<4>,
+                                     launch_shared<5>,launch_shared<6>,launch_shared<7>,launch_shared<8>};
+    static_assert(sizeof(launch)/sizeof(launch[0]) == max_batch);
+    launch[k-1](gate,up,x,y,s);
+}
+
 void bf_pair(BF w0, BF w1, const float* x, float* y0, float* y1, int n, int m, int k, Stream s) {
     const bool shape = (n == 1024 && m == 576) || (n == experts && m == dim) ||
                        (n == dim && m == dim);
@@ -1203,10 +1229,31 @@ __device__ __forceinline__ void q_planes(const uint8_t* bp, int lane, QPack (&w)
         __builtin_memcpy(&hm, bp+off, 8);
         __builtin_memcpy(&sc, bp+96, 8);
         __builtin_memcpy(&high, bp+104, 4);
+    } else {
+        __builtin_memcpy(&sc, bp+8*h, 8);
     }
-    // Select even or odd scale bytes; the upper half uses the high nibbles.
-    unsigned ls = __builtin_amdgcn_perm(sc.y,sc.x,(off&16) ? 0x07050301 : 0x06040200) >> (4*h);
+    // Select even or odd scale bytes. Q3 stores two groups per byte.
+    unsigned ls = __builtin_amdgcn_perm(sc.y,sc.x,(off&16) ? 0x07050301 : 0x06040200);
+    if constexpr (q3) ls >>= 4*h;
     unsigned hs = (high >> (8*(off/16))) >> (4*h);
+    __half2 steps[2], offsets[2];
+    if constexpr (!q3) {
+        // A half has unit spacing at 1024. Inserting a nibble and then
+        // subtracting 1024 produces exactly 0..15 in both lanes. Scale
+        // products of a finite half and a nibble fit exactly in FP32,
+        // so the packed multiply rounds at the same point as before.
+        auto d = qh_bits(q_ld16(bp+80)*0x10001u);
+        auto neg = qh_bits((q_ld16(bp+82)^0x8000u)*0x10001u);
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            uint32_t s = __builtin_amdgcn_perm(0,ls,i ? 0x0c030c02u : 0x0c010c00u);
+            auto base = qh_bits(0x64006400u);
+            auto a = __hsub2(qh_bits(0x64006400u | (s & 0x000f000fu)),base);
+            auto b = __hsub2(qh_bits(0x64006400u | ((s>>4) & 0x000f000fu)),base);
+            steps[i] = __hmul2(a,d);
+            offsets[i] = __hmul2(b,neg);
+        }
+    }
     unsigned a[] = {q.x,q.y}, b[] = {hm.x >> (4*h),hm.y >> (4*h)};
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -1215,9 +1262,8 @@ __device__ __forceinline__ void q_planes(const uint8_t* bp, int lane, QPack (&w)
             int lo = (ls >> (8*j)) & 15, hi = (hs >> (16*(j&1)+2*(j>>1))) & 3;
             scale = __float2half2_rn(__half2float(__ushort_as_half(q_ld16(bp+108)))*(lo+16*hi-32));
         } else {
-            int s = bp[8*h+2*j+off/16];
-            scale = __float2half2_rn(__half2float(__ushort_as_half(q_ld16(bp+80)))*(s&15));
-            bias = __float2half2_rn(-__half2float(__ushort_as_half(q_ld16(bp+82)))*(s>>4));
+            scale = j&1 ? __high2half2(steps[j/2]) : __low2half2(steps[j/2]);
+            bias = j&1 ? __high2half2(offsets[j/2]) : __low2half2(offsets[j/2]);
         }
         #pragma unroll
         for (int k = 0; k < 2; ++k) {

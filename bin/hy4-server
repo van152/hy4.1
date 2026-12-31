@@ -37,6 +37,7 @@ HY4_AGENT_REUSE=0 disables adjacent-tile raw Engram row reuse and native host
 scratch sharing. Requires Agent I/O and the bulk pipeline. No cross-turn rows.
 HY4_AGENT_ENGRAM=0 disables the per-turn host reader team and first-site stripes.
 HY4_AGENT_VERIFY=0 disables fast verify projections and fusions, not target validation.
+HY4_AGENT_HC=0 disables only the normalized HC bridge between adjacent stages.
 HY4_AGENT_PIPE=0 disables Agent bulk projection tiles, leader overlap, native
 long-tile packing, gate assistance and Engram lookahead.
 HY4_AGENT_VII_PACE=0 disables bounded VII idle-gap markers during Agent verification.

@@ -67,6 +67,9 @@ void verify_fp8(Linear, const float*, float*, float* scratch, int k, Stream s);
 // input but keep their own leading dimensions and reduction chains.
 void bf_pair(BF w0, BF w1, const float* x, float* y0, float* y1,
              int rows0, int rows1, int k, Stream s);
+// Gate and up are two plain [dim,width] matrices. Only the activated
+// result is live; no up-projection scratch is written.
+void bf_shared(BF gate, BF up, const float* x, float* y, int k, Stream s);
 void bf_linear(BF weight, const float* x, float* y, int rows, int cols, int k,
                Stream s, BF bias = nullptr, bool packed = false, bool agent = false);
 void restore_bf(BF, uint16_t*, int count, bool kv, Stream);

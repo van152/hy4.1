@@ -650,6 +650,10 @@ int main(int argc, char** argv) try {
         if (fuse && string(fuse) != "0" && string(fuse) != "1")
             throw std::invalid_argument("HY4_AGENT_VERIFY: 0 | 1");
         cfg.agent_verify = !fuse || string(fuse) == "1";
+        const char* hc = std::getenv("HY4_AGENT_HC");
+        if (hc && string(hc) != "0" && string(hc) != "1")
+            throw std::invalid_argument("HY4_AGENT_HC: 0 | 1");
+        cfg.agent_hc = cfg.agent_verify && (!hc || string(hc) == "1");
         const char* tile = std::getenv("HY4_AGENT_MLA_TILE");
         if (tile && string(tile) != "0" && string(tile) != "1")
             throw std::invalid_argument("HY4_AGENT_MLA_TILE: 0 | 1");
@@ -821,6 +825,7 @@ int main(int argc, char** argv) try {
          << R"(,"agent_mla_tile":)" << budget.tile_mla
          << R"(,"agent_vii_pace":)" << pace_vii
          << R"(,"agent_verify":)" << cfg.agent_verify
+         << R"(,"agent_hc":)" << cfg.agent_hc
          << R"(,"agent_io":)" << agent_io
          << R"(,"agent_reuse":)" << agent_reuse
          << R"(,"agent_draft":")" << (draft_path == runtime::DraftPath::graph ? "graph" :

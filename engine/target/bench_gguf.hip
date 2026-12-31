@@ -34,6 +34,40 @@ void launch(MoE p, int first, int count, int batch, bool down, hipStream_t s) {
 
 
 #include "planes.inc"
+
+// Exercise every finite binary16 global scale, including subnormals,
+// signed zero and products that overflow on rounding. Each lane pair
+// covers four of the 16 different Q2_K scale/minimum bytes. Compare
+// against the original float multiply -> half conversion, not against
+// another batch shape using the same unpacker.
+__global__ void check_q2_scales(unsigned* mismatches) {
+    const unsigned h = blockIdx.x*blockDim.x+threadIdx.x;
+    if ((h & 0x7c00u) == 0x7c00u) return;
+    const unsigned m = h ^ 0x83ffu;
+    const float d = __half2float(__ushort_as_half(h));
+    const float dm = __half2float(__ushort_as_half(m));
+    uint8_t block[84];
+    for (int i = 0; i < 16; ++i) block[i] = (i*17) ^ ((h&15)*16);
+    for (int i = 0; i < 64; ++i) block[16+i] = 0xe4 ^ ((i&3)*0x55);
+    block[80] = h; block[81] = h>>8;
+    block[82] = m; block[83] = m>>8;
+    for (int lane = 0; lane < 8; lane += 2) {
+        QPack w[4];
+        q_planes<int(GQuant::Q2_K)>(block,lane,w);
+        for (int j = 0; j < 4; ++j) {
+            unsigned s = block[(lane/4)*8+2*j+(lane%4)/2];
+            auto scale = __float2half2_rn(d*float(s&15));
+            auto bias = __float2half2_rn(-dm*float(s>>4));
+            for (int k = 0; k < 4; ++k) {
+                int i = 16+lane*8+k*2;
+                auto a = __floats2half2_rn((block[i]>>(2*j))&3,(block[i+1]>>(2*j))&3);
+                auto ref = __hfma2(a,scale,bias);
+                if (qh_u32(w[j].v[k]) != qh_u32(ref)) atomicAdd(mismatches,1u);
+            }
+        }
+    }
+}
+
 template<int B,bool D,int T> void go(MoE m,int jobs,hipStream_t s,int dev){
     constexpr int L=8;
     constexpr int R=D?2:1;
@@ -70,6 +104,17 @@ int main(int argc, char** argv) {
     if(jobs<1 || jobs>64 || (batch!=1 && batch!=2 && batch!=4 && batch!=8)) return 2;
     HY4_HIP(hipSetDevice(dev));
     HY4_HIP(hipFree(nullptr));
+    unsigned *errors, count;
+    HY4_HIP(hipMalloc(&errors,sizeof(unsigned)));
+    HY4_HIP(hipMemset(errors,0,sizeof(unsigned)));
+    check_q2_scales<<<256,256>>>(errors);
+    HY4_HIP(hipGetLastError());
+    HY4_HIP(hipMemcpy(&count,errors,sizeof(count),hipMemcpyDeviceToHost));
+    HY4_HIP(hipFree(errors));
+    if (count) {
+        std::fprintf(stderr,"device=%d Q2_K mismatch in %u half pairs\n",dev,count);
+        return 6;
+    }
     const size_t q_rows_gate = 1536, q_gate_bytes = q_rows_gate * 504, q_gate_bytes3 = q_rows_gate * 660;
     std::vector<uint8_t> qbuf[2][3];
     size_t qper[2][3];

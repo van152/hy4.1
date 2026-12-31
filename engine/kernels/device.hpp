@@ -14,6 +14,19 @@ __device__ inline float sum(float x) {
     return x;
 }
 
+// Only lane zero writes a dot. Exchange the two halves, then use row
+// shifts for the lower four levels of the original sum<32> reduction.
+__device__ __forceinline__ float first_sum(float v) {
+    v += __shfl_xor(v,16,32);
+#if defined(__HIP_DEVICE_COMPILE__)
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v),0x108,15,15,true));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v),0x104,15,15,true));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v),0x102,15,15,true));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v),0x101,15,15,true));
+#endif
+    return v;
+}
+
 __device__ inline float max32(float x) {
     #pragma unroll
     for (int d = 16; d; d /= 2) x = fmaxf(x, __shfl_down(x,d,32));

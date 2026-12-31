@@ -48,11 +48,16 @@ void check_hc(Stream s) {
     fill(gamma,2*width);
     HC hc{weights.p,weights.p+f,weights.p+f+8,streams.p,scratch.p,post.p,mixed.p};
     for (int k = 1; k <= K; ++k) for (auto residual : {extra.p,static_cast<float*>(nullptr)}) {
-        auto run = [&](bool fast) {
+        enum Mode { separate, normalized, bridged };
+        auto run = [&](Mode mode) {
             HY4_HIP(hipMemcpyAsync(streams.p,orig.p,4*n*sizeof(float),hipMemcpyDeviceToDevice,s));
             HY4_HIP(hipMemcpyAsync(post.p,ini.p,4*K*sizeof(float),hipMemcpyDeviceToDevice,s));
             HY4_HIP(hipMemsetAsync(mixed.p,255,n*sizeof(float),s));
-            if (fast) {
+            HY4_HIP(hipMemsetAsync(scratch.p,255,9*32*K*sizeof(float),s));
+            if (mode == bridged) {
+                hc_bridge(hc,branch.p,residual,gamma.p,streams.p,hc.fn,k,s);
+                hc_finish_norm(hc,gamma.p+width,k,s);
+            } else if (mode == normalized) {
                 hc_post_norm(hc,branch.p,residual,gamma.p,streams.p,k,s);
                 hc_pre_norm(hc,gamma.p+width,k,s);
             } else {
@@ -64,10 +69,34 @@ void check_hc(Stream s) {
             }
             sync(s);
             Check c; c.read(streams.p,4*n); c.read(post.p,4*K); c.read(mixed.p,n);
+            c.read(scratch.p,9*32*K);
+            return c;
+        };
+        auto ref = run(separate);
+        run(normalized).compare(ref,"normalized HC");
+        run(bridged).compare(ref,"in-place HC bridge");
+    }
+}
+
+void check_shared(Stream s) {
+    constexpr int panel = width*dim, span = K*dim+64;
+    Buffer<uint16_t> weights(2*panel);
+    Floats x(K*width), y(span), up(K*dim);
+    fill(weights,2*panel); fill(x,K*width);
+    for (int k = 1; k <= K; ++k) {
+        auto run = [&](bool fused) {
+            HY4_HIP(hipMemsetAsync(y.p,255,span*sizeof(float),s));
+            if (fused) bf_shared(weights.p,weights.p+panel,x.p,y.p,k,s);
+            else {
+                bf_pair(weights.p,weights.p+panel,x.p,y.p,up.p,dim,dim,k,s);
+                swiglu(y.p,up.p,k*dim,s);
+            }
+            sync(s);
+            Check c; c.read(y.p,span);
             return c;
         };
         auto ref = run(false);
-        run(true).compare(ref,"normalized HC");
+        run(true).compare(ref,"shared activation");
     }
 }
 
@@ -314,10 +343,11 @@ int main(int argc, char** argv) try {
     HY4_HIP(hipGetDeviceProperties(&prop,0));
     if (std::strncmp(prop.gcnArchName,"gfx1201",7)) throw std::runtime_error("requires gfx1201");
     check_hc(q.s);
+    check_shared(q.s);
     check_pair(q.s);
     check_sparse(q.s);
     check_memory(q.s);
     if (peer) check_peer(q.s);
     std::printf("Agent: %d bitwise dense and bulk projections passed\n",check_bulk(q.s));
-    std::printf("Verify: 16 HC, 16 projections, 8 Engram, 96 DSA and %d peer checks passed\n",peer ? 8 : 0);
+    std::printf("Verify: 16 HC + 16 bridges, 8 shared, 16 projections, 8 Engram, 96 DSA and %d peer checks passed\n",peer ? 8 : 0);
 } catch (const std::exception& e) { std::fprintf(stderr,"%s\n",e.what()); return 1; }

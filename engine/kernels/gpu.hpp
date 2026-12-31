@@ -84,6 +84,12 @@ void hc_pre_norm(HC p, const uint16_t* gamma, int batch, hipStream_t stream);
 void hc_post_norm(HC p, const float* branch, const float* residual, const uint16_t* gamma,
                   float* streams, int batch, hipStream_t stream);
 
+// Post the normalized branch in-place and compute all 9 x 32 partials
+// of the following HC. No injection may intervene before the finish.
+void hc_bridge(HC p, const float* branch, const float* residual, const uint16_t* gamma,
+               float* streams, const float* next_fn, int batch, hipStream_t stream);
+void hc_finish_norm(HC p, const uint16_t* gamma, int batch, hipStream_t stream);
+
 struct Pool {
     const float *value, *gate, *ape, *norm; // [128,128] x2, [4,128], [128]
     const float *keys, *cos_sin; // normalized [N,4,128], group-start [N,2,32]
