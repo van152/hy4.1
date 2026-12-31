@@ -7,10 +7,11 @@ Run on the GPU machine from a checkout:
       --host 0.0.0.0 --port 8765 --precision fp32
 
 The service is a thin, stateless wrapper around GpuTower: one image in, one
-[rows, 3072] float32 feature matrix out.  It trusts its LAN; bind to 0.0.0.0
-only on a trusted link, optionally add --token SECRET and set the same value
-in the caller's HY4_VISION_TOKEN.  The Ubuntu side only needs a base URL in
-HY4_VISION_URL (see engine/vision/remote.py).
+[rows, 3072] float32 feature matrix out.  It supports HTTP/1.1 keep-alive and
+three pixel payloads (u8 lossless, f32, f16).  It trusts its LAN; bind to
+0.0.0.0 only on a trusted link, optionally add --token SECRET and set the same
+value in the caller's HY4_VISION_TOKEN.  The Ubuntu side only needs a base URL
+in HY4_VISION_URL (see engine/vision/remote.py).
 """
 import argparse
 import json
@@ -22,6 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 MAX_BODY = 64 << 20
 MIN_SIDE, MAX_SIDE = 32, 2048
 MAX_PIXELS = MAX_SIDE * MAX_SIDE
+PIXELS = {"u8": 1, "f32": 4, "f16": 2}
 
 
 def make_reader(path):
@@ -33,21 +35,39 @@ def make_reader(path):
     return reader(path)
 
 
+def decode_pixels(body, height, width, kind):
+    import numpy as np
+    if kind == "u8":
+        f = np.frombuffer(body, dtype=np.uint8).reshape(height, width, 3).astype(np.float32)
+        # Bit-identical to engine.vision.image.preprocess's normalization.
+        f *= np.float32(1.0 / 255.0)
+        f -= np.float32(0.5)
+        f /= np.float32(0.5)
+        return f
+    dtype = "<f4" if kind == "f32" else "<f2"
+    return np.frombuffer(body, dtype=dtype).reshape(height, width, 3).astype(np.float32)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "hy4-vision/1"
+    timeout = 300  # idle keep-alive connections are reaped after this many seconds
 
     def log_message(self, fmt, *args):
         pass  # explicit request logs below
 
     def _reply(self, status, body, headers=None, ctype="application/json"):
-        self.send_response(status)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        for key, value in (headers or {}).items():
-            self.send_header(key, value)
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            for key, value in (headers or {}).items():
+                self.send_header(key, value)
+            self.end_headers()
+            self.wfile.write(body)
+            self.wfile.flush()
+        except OSError:
+            self.close_connection = True
 
     def _json(self, status, obj):
         self._reply(status, json.dumps(obj, ensure_ascii=False).encode("utf-8"))
@@ -81,13 +101,9 @@ class Handler(BaseHTTPRequestHandler):
                 or not (MIN_SIDE <= width <= MAX_SIDE) or height * width > MAX_PIXELS):
             return self._json(400, {"error": "unsupported image dimensions"})
         kind = self.headers.get("X-Hy4-Pixels", "f32")
-        if kind == "f32":
-            np_dtype, item = "<f4", 4
-        elif kind == "f16":
-            np_dtype, item = "<f2", 2
-        else:
+        if kind not in PIXELS:
             return self._json(400, {"error": "unsupported pixel dtype"})
-        expect = height * width * 3 * item
+        expect = height * width * 3 * PIXELS[kind]
         if length != expect or length > MAX_BODY:
             return self._json(400, {"error": "unexpected body length"})
         body = self.rfile.read(length)
@@ -95,26 +111,34 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": "short body"})
         started = time.perf_counter()
         try:
-            import numpy as np
             import torch
-            pixels = torch.from_numpy(
-                np.frombuffer(body, dtype=np_dtype).reshape(height, width, 3).astype(np.float32))
+            pixels = torch.from_numpy(decode_pixels(body, height, width, kind))
             with self.server.lock:
                 features = self.server.tower.encode(pixels)
-            payload = features.numpy().astype("<f4", copy=False).tobytes()
+            accept = self.headers.get("X-Hy4-Accept-Features", "")
+            if self.server.tower.precision == "fp16" and "f16" in [x.strip() for x in accept.split(",")]:
+                out_kind, payload = "f16", features.numpy().astype("<f2").tobytes()
+            else:
+                out_kind, payload = "f32", features.numpy().astype("<f4", copy=False).tobytes()
         except ValueError as exc:
             return self._json(400, {"error": str(exc)})
         except (RuntimeError, ArithmeticError, MemoryError) as exc:
             return self._json(500, {"error": "encode failed: %s" % (exc,)})
         ms = (time.perf_counter() - started) * 1000.0
         rows = int(features.shape[0])
-        print("vision %dx%d rows=%d %.1f ms" % (height, width, rows, ms), flush=True)
+        print("vision %dx%d %s rows=%d %.1f ms" % (height, width, kind, rows, ms), flush=True)
         self._reply(200, payload, {
             "X-Hy4-Rows": str(rows),
             "X-Hy4-Cols": "3072",
+            "X-Hy4-Features": out_kind,
             "X-Hy4-Precision": self.server.tower.precision,
             "X-Hy4-Encode-Ms": "%.1f" % ms,
         }, ctype="application/octet-stream")
+
+
+class VisionServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
 
 
 def main():
@@ -152,8 +176,7 @@ def main():
         "vram_total_gib": round(total / 2**30, 2),
         "load_s": round(load_s, 2),
     }
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
-    server.daemon_threads = True
+    server = VisionServer((args.host, args.port), Handler)
     server.tower = tower
     server.lock = threading.Lock()
     server.token = args.token

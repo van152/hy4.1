@@ -7,8 +7,10 @@ module keeps the same graph and data contract but executes it on a CUDA GPU:
   residual stream stay FP32.  This is the fast path for GPUs without BF16
   tensor cores (Turing / RTX 2060 uses FP16 tensor cores; BF16 there falls back
   to a slow FP32 emulation).
-* ``fp32``: every tensor is FP32; attention reuses the CPU tiled kernel so a
-  full 16384-patch image never materialises an N*N score matrix.
+* ``fp32``: every tensor is FP32.  Attention uses SDPA's exact FP32 math
+  kernel up to 4096 patches (e.g. 1024x1024 images); larger images fall back to
+  the CPU tower's tiled online-softmax kernel so the N*N score matrix is never
+  materialised (an N=16384 image would need 16 GiB otherwise).
 
 Only the final ``image_features`` [rows, 3072] FP32 CPU tensor is returned,
 exactly like ``Tower.encode``; trace fixtures are not supported.
@@ -20,6 +22,7 @@ from .image import Plan
 from .tower import DIM, HEAD_DIM, HEADS, MERGE, MLP, OUT, attention as tiled_attention
 
 LAYERS = 27
+MATH_ATTN_MAX_TOKENS = 4096  # 16 heads * 4096^2 * 4B = 1 GiB score matrix
 
 
 class GpuTower:
@@ -90,13 +93,23 @@ class GpuTower:
     def _attention(self, q, k, v):
         n = q.shape[0]
         if self.precision == "fp32":
+            if n <= MATH_ATTN_MAX_TOKENS:
+                try:
+                    out = F.scaled_dot_product_attention(
+                        q.view(1, n, HEADS, HEAD_DIM).transpose(1, 2),
+                        k.view(1, n, HEADS, HEAD_DIM).transpose(1, 2),
+                        v.view(1, n, HEADS, HEAD_DIM).transpose(1, 2))
+                    return out.float().transpose(1, 2).reshape(n, HEADS * HEAD_DIM)
+                except torch.OutOfMemoryError:
+                    if self.device.type == "cuda":
+                        torch.cuda.empty_cache()
             qh = q.view(n, HEADS, HEAD_DIM).transpose(0, 1).contiguous()
             kh = k.view(n, HEADS, HEAD_DIM).transpose(0, 1).contiguous()
             vh = v.view(n, HEADS, HEAD_DIM).transpose(0, 1).contiguous()
             return tiled_attention(qh, kh, vh)
-        qh = q.view(1, n, HEADS, HEAD_DIM).transpose(1, 2).to(self.dtype)
-        kh = k.view(1, n, HEADS, HEAD_DIM).transpose(1, 2).to(self.dtype)
-        vh = v.view(1, n, HEADS, HEAD_DIM).transpose(1, 2).to(self.dtype)
+        qh = q.view(1, n, HEADS, HEAD_DIM).transpose(1, 2).to(self.dtype).contiguous()
+        kh = k.view(1, n, HEADS, HEAD_DIM).transpose(1, 2).to(self.dtype).contiguous()
+        vh = v.view(1, n, HEADS, HEAD_DIM).transpose(1, 2).to(self.dtype).contiguous()
         out = F.scaled_dot_product_attention(qh, kh, vh)
         return out.float().transpose(1, 2).reshape(n, HEADS * HEAD_DIM)
 

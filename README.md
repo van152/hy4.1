@@ -41,7 +41,7 @@
 ## 远程视觉塔（L103，可选）
 
 图片编码（SigLIP2 27 层 ViT）可以外置到 1 GbE 直连的笔记本 RTX 2060：
-2060 上用 `python -m engine.vision.remote_server --model Hy4.1-flash-vit-BF16.safetensors --host 0.0.0.0 --port 8765` 起服务，oak 上用 `--vision --vision-url http://192.168.137.1:8765`（或 `HY4_VISION_URL`）启动。不设置时仍走本地 CPU ViT，文本与 token 路径零改动。FP32 模式与 CPU 特征 relL2≈4e-6–1e-5，2048² 图约 30 s（FP16 模式 5.5 s，CPU 记录 >900 s）。权重转换、协议与实测见 [L103](docs/agent/L103-vision-rtx2060.md)。
+2060 上用 `python -m engine.vision.remote_server --model Hy4.1-flash-vit-BF16.safetensors --host 0.0.0.0 --port 8765` 起服务。oak 上 `--vision` worker 默认 `auto` 探测笔记本（有线 `192.168.137.1:8765`、Wi-Fi `192.168.1.8:8765`），探测不到时回退本地 CPU ViT；`--vision-url off` 强制本地，或显式给 URL。文本与 token 路径零改动。FP32 模式与 CPU 特征 relL2≈4e-6–1.2e-5，992×704 图 0.91 s；FP16 模式 0.38 s（2048² 约 5.3 s，CPU 记录 >900 s）；客户端特征缓存命中约 6 ms。权重转换、协议与实测见 [L103](docs/agent/L103-vision-rtx2060.md)。
 
 ## 运行时概览
 

@@ -19,8 +19,9 @@ Usage: hy4-server [--model DIR] [--host 127.0.0.1] [--port 8080] [--max-ctx 4096
 12-core default: --text-only --profile code_zh at 4096, code otherwise.
 --profile chooses expert residency, not the current text turn's decode policy.
 Use --vision for the image-capable worker.
---vision-url URL (or HY4_VISION_URL) sends images to a remote vision tower
-(engine.vision.remote_server); empty keeps the local CPU tower.
+--vision-url URL|auto|off (or HY4_VISION_URL) sends images to a remote vision tower
+(engine.vision.remote_server); --vision defaults to auto (probe laptop links, else
+the local CPU tower); off forces the local CPU tower.
 Profiled W4 text: Q8_0 KV, device greedy, span DFly, SWA graphs (HY4_GRAPH=0 opts out).
 HY4_DRAFT=auto|always|off: causal bypass, no bypass, or same-residency serial.
 HY4_DRAFT=check with --text-only verifies every emitted ID against a fresh K1

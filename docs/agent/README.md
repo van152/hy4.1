@@ -45,7 +45,7 @@
 
 ## L103 · 远程视觉塔（可选）
 
-- [L103 · RTX 2060 远程视觉塔（E 节点）](L103-vision-rtx2060.md)：`HY4_VISION_URL` / `--vision-url` 把图片编码交给 2060；未设置时仍是本地 CPU 塔。
+- [L103 · RTX 2060 远程视觉塔（E 节点）](L103-vision-rtx2060.md)：`--vision` 默认 `auto` 探测笔记本 2060，探测不到回退本地 CPU 塔；`--vision-url off` 强制本地。
 
 ## 文件边界
 

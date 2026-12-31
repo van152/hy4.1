@@ -28,9 +28,10 @@ async def main():
                    help="reject images and use the smaller W4 text worker budget")
     p.add_argument("--allow-profile-morph", action="store_true",
                    help="enable trusted loopback profile changes while idle")
-    p.add_argument("--vision-url", default=os.getenv("HY4_VISION_URL", "").strip(),
-                   help="remote vision tower base URL, e.g. http://192.168.137.1:8765 "
-                        "(default: HY4_VISION_URL; empty keeps the local CPU tower)")
+    p.add_argument("--vision-url", default=None,
+                   help="remote vision tower: URL, 'auto' (probe laptop links), or 'off' "
+                        "(default: HY4_VISION_URL if set, else auto for --vision workers; "
+                        "fall back to the local CPU tower when unreachable)")
     args = p.parse_args()
     if args.profile and len(args.profile) != 1:
         p.error("duplicate --profile")
@@ -48,14 +49,28 @@ async def main():
         p.error("capacity must be 2..204800")
     codec = HyCodec(args.model)
     tower = None
-    if args.vision_url:
+    spec = args.vision_url if args.vision_url is not None else os.environ.get("HY4_VISION_URL")
+    spec = (spec or "").strip()
+    if args.text_only or spec.lower() in ("off", "none", "local", "0"):
+        vision_url = ""
+    elif spec.lower() in ("", "auto") or spec.lower() == "default":
+        from engine.vision.remote import resolve_auto_url
+        vision_url = resolve_auto_url()
+        if vision_url:
+            print("hy4 vision: auto selected %s" % (vision_url,), file=sys.stderr, flush=True)
+        else:
+            print("hy4 vision: auto found no remote vision tower; using the local CPU tower",
+                  file=sys.stderr, flush=True)
+    else:
+        vision_url = spec
+    if vision_url:
         from engine.vision.remote import RemoteTower
-        tower = RemoteTower(args.vision_url, timeout=float(os.getenv("HY4_VISION_TIMEOUT", "300")),
+        tower = RemoteTower(vision_url, timeout=float(os.getenv("HY4_VISION_TIMEOUT", "300")),
                             token=os.getenv("HY4_VISION_TOKEN") or None,
-                            pixels=os.getenv("HY4_VISION_PIXELS", "f32"))
+                            pixels=os.getenv("HY4_VISION_PIXELS", "auto"))
         try:
             health = tower.health()
-            print("hy4 vision: remote %s (%s, %s)" % (args.vision_url, health.get("device"), health.get("precision")),
+            print("hy4 vision: remote %s (%s, %s)" % (vision_url, health.get("device"), health.get("precision")),
                   file=sys.stderr, flush=True)
         except RuntimeError as exc:
             print("hy4 vision: WARNING remote unavailable at startup: %s" % (exc,), file=sys.stderr, flush=True)
