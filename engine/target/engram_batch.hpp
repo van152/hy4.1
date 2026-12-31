@@ -1,4 +1,6 @@
 #pragma once
+#include "engram_carry.hpp"
+#include "../runtime/engram_io.hpp"
 #include <array>
 #include <atomic>
 #include <condition_variable>
@@ -74,6 +76,10 @@ void gather_stripes(size_t count, Launch launch, Read read) {
 // Allocate threads on the first eligible request operation, not on model
 // load. Destroy the lead first: it can still be retiring helper futures.
 struct EngramBatch {
+    size_t prompt_size = 0;
+    std::array<EngramCarry,runtime::engram_layers.size()> carry;
+    size_t gathered = 0, reused = 0; // sequential prefill producer only
+    double wait_us = 0; // foreground acquisition, not total I/O duration
     std::atomic<unsigned> bulk{0}, short_rows{0};
     std::array<EngramLane,io_stripes-1> helpers;
     EngramLane lead;

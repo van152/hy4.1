@@ -262,7 +262,17 @@ size_t Memory::prepare(const Run& r, int layer, const vector<int>& history, Engr
         }
     },false);
     vector<int> slot(count);
-    size_t unique = count;
+    size_t unique = count, reused = 0;
+    EngramCarry* window = nullptr;
+    bool keep = false;
+    vector<EngramCarry::Entry> entries;
+    if (team && r.agent_reuse && r.k == EngramCarry::tile) {
+        const auto& layers = runtime::engram_layers;
+        auto index = std::find(layers.begin(),layers.end(),layer)-layers.begin();
+        window = &team->carry.at(index);
+        // A final full tile is subdivided for the speculative handoff.
+        keep = size_t(r.pos)+2*r.k < team->prompt_size;
+    }
     auto z = staging(capacity == max_batch && pipeline(r),layer);
     auto cache = r.overlap && layer == 1 && capacity == max_batch && !r.trace && !r.profile &&
                  (r.image_start >= r.pos+r.k || r.image_end <= r.pos)
@@ -282,20 +292,8 @@ size_t Memory::prepare(const Run& r, int layer, const vector<int>& history, Engr
                 }
             }
         } else if (r.k > max_batch || (r.image_start < r.pos+r.k && r.image_end > r.pos)) {
-            // Collapse repeated n-grams within this table, then gather in
-            // file order. Head ranges are disjoint, so the row is a key.
-            vector<int> order(count);
-            std::iota(order.begin(),order.end(),0);
-            std::sort(order.begin(),order.end(),[&](int a,int b){ return indices[a]<indices[b]; });
-            vector<Lookup> sorted;
-            int64_t last = -1;
-            for (int i : order) {
-                if (indices[i] < 0) continue;
-                if (last != indices[i]) sorted.push_back(requests[i]);
-                last = indices[i];
-                slot[i] = int(sorted.size())-1;
-            }
-            requests.swap(sorted);
+            const auto* previous = window && window->matches(this,layer,r.pos) ? window : nullptr;
+            reused = plan_rows(indices,requests,rows,slot,previous,keep ? &entries : nullptr);
             unique = requests.size();
         } else std::iota(slot.begin(),slot.end(),0);
         auto read = [&](size_t j, size_t begin, size_t end) {
@@ -329,7 +327,15 @@ size_t Memory::prepare(const Run& r, int layer, const vector<int>& history, Engr
         r.trace("L1.engram_rows",indices.data(),count*sizeof(int64_t));
         r.trace("L1.engram_features",z,r.k*dim*sizeof(float));
     }
-    return unique;
+    if (team && r.agent_bulk) {
+        team->gathered += unique;
+        team->reused += reused;
+    }
+    if (window) {
+        if (keep) window->publish(this,layer,r.pos,std::move(entries),std::move(rows));
+        else *window = {};
+    }
+    return unique+reused; // preserve the logical per-site unique row count
 }
 
 void Memory::apply(const Run& r, int layer, float* streams, bool release, int row) {

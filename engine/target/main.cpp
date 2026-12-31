@@ -629,12 +629,16 @@ int main(int argc, char** argv) try {
                             cap > 128*1024 && cfg.format == KVFormat::q8_0_v1 && threads == 12 &&
                             budget.expert_profile == "code" && !std::getenv("HY4_PROFILE_FILE") &&
                             (!opt_agent || string(opt_agent) == "1");
-    bool pace_vii = false, agent_io = false;
+    bool pace_vii = false, agent_io = false, agent_reuse = false;
     if (agent_fast) {
         const char* split = std::getenv("HY4_AGENT_ENGRAM");
         if (split && string(split) != "0" && string(split) != "1")
             throw std::invalid_argument("HY4_AGENT_ENGRAM: 0 | 1");
         agent_io = !split || string(split) == "1";
+        const char* reuse = std::getenv("HY4_AGENT_REUSE");
+        if (reuse && string(reuse) != "0" && string(reuse) != "1")
+            throw std::invalid_argument("HY4_AGENT_REUSE: 0 | 1");
+        agent_reuse = agent_io && (!reuse || string(reuse) == "1");
         const char* pace = std::getenv("HY4_AGENT_VII_PACE");
         if (pace && string(pace) != "0" && string(pace) != "1")
             throw std::invalid_argument("HY4_AGENT_VII_PACE: 0 | 1");
@@ -686,6 +690,10 @@ int main(int argc, char** argv) try {
     // Three extra readers (4 MiB pages + metadata) on each of bulk
     // and decode, plus four request-local threads with 8 MiB stacks.
     if (agent_io) budget.extra_host_bytes += 64*MiB;
+    // Bound the previous-tile raw rows and sorted indices for four sites.
+    static_assert(runtime::engram_layers.size()*EngramCarry::tile*heads*
+                  (sizeof(Row)+sizeof(EngramCarry::Entry)) <= 32*MiB);
+    if (agent_reuse) budget.extra_host_bytes += 32*MiB;
     budget.readers = cores.count;
     budget.partial_stripes = true;
     budget.omit_vision = true;
@@ -805,6 +813,7 @@ int main(int argc, char** argv) try {
          << R"(,"agent_vii_pace":)" << pace_vii
          << R"(,"agent_verify":)" << cfg.agent_verify
          << R"(,"agent_io":)" << agent_io
+         << R"(,"agent_reuse":)" << agent_reuse
          << R"(,"agent_continue":)" << cfg.agent_session
          << R"(,"cache_bytes":)" << layout.cache()
          << R"(,"full_prefill":true,"vision":)" << (worker && !text_worker ? "true" : "false")
@@ -870,6 +879,7 @@ int main(int argc, char** argv) try {
                     opt.policy.agent_heat = agent_fast && thinking;
                     opt.policy.pace_vii = pace_vii && thinking;
                     opt.policy.agent_io = agent_io && thinking;
+                    opt.policy.agent_reuse = agent_reuse && thinking;
                     // Let the VII carry more routes on expanded Z0 placements.
                     // Keep the local bias on cached Agent follow-ups.
                     const bool expanded = oak_text && cap == 4096 && p.z0_savings && p.fp6_savings &&
@@ -960,6 +970,9 @@ int main(int argc, char** argv) try {
                               << R"(,"vii_markers":)" << result.vii_markers
                               << R"(,"engram_split_bulk":)" << result.io_bulk
                               << R"(,"engram_split_short":)" << result.io_short
+                              << R"(,"prompt_reads":)" << result.gathered
+                              << R"(,"prompt_reused":)" << result.reused
+                              << R"(,"prompt_io_wait_us":)" << result.prompt_io_wait_us
                               << R"(,"aio_wait_us":)" << aio << R"(,"draft_us":)" << draft_time
                               << R"(,"decode_us":)" << result.decode_us
                               << R"(,"residency":")" << p.expert_profile << '"'

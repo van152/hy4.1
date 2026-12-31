@@ -10,6 +10,14 @@ constexpr int packed_routes = tile_rows*routes;
 constexpr int phase_floats = 16*2048*(576+512)/2;
 enum class Policy { cpu, stream, split };
 
+// Native prefill often runs at half the reserved batch. One route plane
+// holds the striped input and then the down output, the other the live
+// gate activation. Their full physical route ranges must not intersect.
+inline float* spare_mid(float* base, size_t floats, int batch) {
+    const size_t span = size_t(batch)*routes*dim;
+    return batch > 0 && span <= floats/2 ? base+span : nullptr;
+}
+
 struct Packet {
     int ids[panel]{};
     int count = 0, start = 0, tiles = 0;

@@ -458,7 +458,7 @@ struct Dispatch::Impl {
 
     void residual(const Schedule& a, int l, int k, const float* inputs, float* result,
                   cold::GatePolicy gate = {}, int offset = 0, int submitted = 0,
-                  const std::function<void()>& issue = {}) {
+                  const std::function<void()>& issue = {}, bool reuse = false) {
         // The grouped gate pass consumes FP32 mid into Q8 before Down writes
         // any part. The reference path needs both arrays simultaneously.
         bool grouped = gate.up_rows != 0 && placement.cold_format == ColdFormat::w4;
@@ -473,9 +473,15 @@ struct Dispatch::Impl {
             }
             return;
         }
-        if (!grouped) mid.resize(k*routes*dim);
+        float* active = grouped ? part.data() : nullptr;
+        if (reuse && placement.cold_format == ColdFormat::gguf_q)
+            active = spare_mid(part.data(),part.size(),k);
+        if (!active) {
+            mid.resize(k*routes*dim);
+            active = mid.data();
+        }
         MoE m{nullptr,a.cpu.jobs.data(),inputs+offset*dim,gains+offset*routes,
-              grouped ? part.data() : mid.data(),part.data(),result+offset*dim,
+              active,part.data(),result+offset*dim,
               nullptr,placement.cold_format == ColdFormat::gguf_q ? nullptr : table.data()+l*experts};
         if (placement.cold_format == ColdFormat::gguf_q) {
             m.qviews = qtable.data()+l*experts;
@@ -665,7 +671,7 @@ struct Dispatch::Impl {
         // remain live through the merge on r.s, including recursive tiles.
         bool direct = turbo && !a.streamed && mapped_cpu;
         residual(a,l,k,inputs,direct ? peer : out.data(),turbo ? limits.gate : cold::GatePolicy{},
-                 0,pick.groups,issue);
+                 0,pick.groups,issue,r.agent_reuse);
         auto cold_us = elapsed(begin);
         if (feeder.valid()) feeder.get();
         else {

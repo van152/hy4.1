@@ -375,7 +375,59 @@ static void check_engram_stripes() {
     assert(std::accumulate(count.begin(),count.end(),0) == 16*512);
 }
 
+static void check_engram_carry() {
+    using namespace hy4;
+    int owner = 0, other = 0;
+    EngramCarry carry;
+    auto apply = [&](const std::vector<int64_t>& ids, int pos, size_t expected, bool publish = true) {
+        const size_t n = ids.size();
+        std::vector<Lookup> requests(n);
+        std::vector<Row> rows(n);
+        std::vector<int> slots(n);
+        std::vector<EngramCarry::Entry> entries;
+        auto raw = [](size_t id) {
+            Row r;
+            for (size_t j = 0; j < r.size(); ++j) r[j] = std::byte((id*7+j*3)&255);
+            std::memcpy(r.data(),&id,sizeof(id));
+            return r;
+        };
+        // Same head-local row in different heads must not alias.
+        for (size_t i = 0; i < n; ++i) if (ids[i] >= 0)
+            requests[i] = {11,size_t(ids[i]/100),size_t(ids[i]%100)};
+        const auto* prior = carry.matches(&owner,11,pos) ? &carry : nullptr;
+        auto hits = plan_rows(ids,requests,rows,slots,prior,publish ? &entries : nullptr);
+        assert(hits == expected);
+        if (publish) assert(entries.size() == requests.size()+hits);
+        size_t last = 0;
+        for (size_t j = 0; j < requests.size(); ++j) {
+            size_t id = 100*requests[j].head+requests[j].row;
+            assert(!j || last < id);
+            rows[j] = raw(last = id);
+        }
+        for (size_t i = 0; i < n; ++i) if (ids[i] >= 0)
+            assert(rows.at(slots[i]) == raw(ids[i]));
+        if (publish) carry.publish(&owner,11,pos,std::move(entries),std::move(rows));
+    };
+    constexpr int k = EngramCarry::tile;
+    apply({103,3,1,103,-1,0},0,0);
+    assert(carry.matches(&owner,11,k));
+    assert(!carry.matches(&other,11,k) && !carry.matches(&owner,21,k));
+    assert(!carry.matches(&owner,11,k+1) && !carry.matches(&owner,11,0));
+    apply({3,1,-1,1,0,103},k,4); // all reads elided; slots now refer to the suffix
+    apply({203,3,203,102,103,0},2*k,3);
+    apply({102,0,103,203},3*k,4,false); // an unpublished plan cannot replace the prior tile
+    apply({3,203,103,8,8},3*k,3);
+    apply({3,203,103,8,8},5*k,0); // discontinuous history
+    apply({-1,-1},6*k,0);
+    std::vector<int64_t> full(k*heads);
+    for (size_t i = 0; i < full.size(); ++i) full[i] = (37*i)%1500;
+    apply(full,7*k,0);
+    std::reverse(full.begin(),full.end());
+    apply(full,8*k,1500);
+}
+
 int main() {
+    check_engram_carry();
     check_engram_stripes();
     check_direct_schedule();
     check_live_packet();

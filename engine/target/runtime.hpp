@@ -92,6 +92,7 @@ struct Run {
     bool agent_bulk = false; // native Agent matrix prefill, including uneven follow-ups
     bool agent_pair = false; // full, equal halves in native Agent bulk only
     bool agent_verify = false; // fixed for every replay of the same width graph
+    bool agent_reuse = false; // native bulk host scratch and adjacent raw table rows
 
     template<class F> void timed(Profile::Stage stage, F work, bool on_device = true) const {
         if (!profile) return work();

@@ -1,6 +1,7 @@
 // CPU-only regression: run the same address list through grouped prefill
 // and independent decode batches, comparing all live values, not just top-1.
 #include "../kernels/moe.hpp"
+#include "../prefill/plan.hpp"
 #include <cassert>
 #include <cstring>
 #include <random>
@@ -136,6 +137,28 @@ void check(GQuant gt, GQuant dt) {
                 assert(!std::memcmp(mid.data()+off,m2.data()+i*mid.size()+off,dim*sizeof(float)));
                 assert(!std::memcmp(part.data()+off,p2.data()+i*part.size()+off,dim*sizeof(float)));
             }
+        }
+    }
+    // Half-width native prefill can use opposite halves of one host arena.
+    // Poison it first: neither the activated mid nor live partials may rely
+    // on value-initialization or consume untouched sparse routes.
+    {
+        const size_t n = part.size();
+        std::vector<float> arena(2*n+2,-777.f), answer(out.size());
+        MoE shared = m;
+        shared.part = arena.data()+1;
+        assert(!prefill::spare_mid(shared.part,2*n-1,batch));
+        assert(!prefill::spare_mid(shared.part,2*n,batch+1));
+        shared.mid = prefill::spare_mid(shared.part,2*n,batch);
+        assert(shared.mid == shared.part+n);
+        shared.out = answer.data();
+        cpu_grouped_q(shared,offsets,mask,batch);
+        assert(arena.front() == -777.f && arena.back() == -777.f);
+        assert(!std::memcmp(out.data(),answer.data(),out.size()*sizeof(float)));
+        for (const auto& j : jobs) for (int i = 0; i < j.count; ++i) {
+            int off = j.route[i]*dim;
+            assert(!std::memcmp(shared.mid+off,mid.data()+off,dim*sizeof(float)));
+            assert(!std::memcmp(shared.part+off,part.data()+off,dim*sizeof(float)));
         }
     }
     if (stress) {

@@ -439,6 +439,7 @@ struct Engine::Impl {
                             !input && !output && !first && end == layers &&
                             w.c.compact_experts() && !cache.image.height;
         r.agent_bulk = native && !target::LoraBank::instance(w.device).active;
+        r.agent_reuse = r.agent_bulk && scope->policy.agent_reuse;
         const bool full = native && !last && !rows && k == 2*device_rows &&
                           site != w.c.tables().end() && site->first == 1 &&
                           ticket->prompt->size() <= size_t(capacity) && ticket->matches(history,r.pos);
@@ -474,7 +475,9 @@ struct Engine::Impl {
             auto start = Clock::now();
             stats.unique_rows += prepared ? ticket->unique : pending.get();
             prepared = false;
-            stats.wait_io_us += elapsed(start);
+            double waited = elapsed(start);
+            stats.wait_io_us += waited;
+            if (team) team->wait_us += waited;
         };
         if (prepared) ++stats.prepared_sites;
         else ahead();
@@ -562,7 +565,9 @@ struct Engine::Impl {
         sync(r.s);
         if (advance) {
             // Always join before the caller can cancel or release prompt.
+            auto start = Clock::now();
             ticket->unique = pending.get();
+            if (team) team->wait_us += elapsed(start);
             ticket->owner = this;
             ticket->start = r.pos+k;
         }

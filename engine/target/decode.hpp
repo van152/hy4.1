@@ -79,7 +79,7 @@ struct DecodePolicy {
     int wide_warmup = 6;
     bool agent_heat = false;
     bool pace_vii = false;
-    bool agent_io = false;
+    bool agent_io = false, agent_reuse = false;
 
     // A turn may end reasoning in the middle of a verified block. Adjust
     // subsequent routing only, never on a rejected draft or the prompt.
@@ -103,7 +103,10 @@ struct DecodeScope {
     std::unique_ptr<EngramBatch> reads;
     EngramBatch* engram_batch() {
         if (!policy.agent_io) return nullptr;
-        if (!reads) reads = std::make_unique<EngramBatch>();
+        if (!reads) {
+            reads = std::make_unique<EngramBatch>();
+            if (policy.agent_reuse && tile.prompt) reads->prompt_size = tile.prompt->size();
+        }
         return reads.get();
     }
     prefill::PromptTile tile;
@@ -123,6 +126,8 @@ struct Generation {
     size_t panel_bytes = sizeof(Expert);
     unsigned vii_markers = 0;
     unsigned io_bulk = 0, io_short = 0;
+    size_t gathered = 0, reused = 0;
+    double prompt_io_wait_us = 0;
     bool cancelled = false;
 };
 
@@ -561,6 +566,9 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
     if (scope.reads) {
         result.io_bulk = scope.reads->bulk.load();
         result.io_short = scope.reads->short_rows.load(); // includes small prompt tails
+        result.gathered = scope.reads->gathered;
+        result.reused = scope.reads->reused;
+        result.prompt_io_wait_us = scope.reads->wait_us;
         scope.reads.reset();
     }
     result.decode_us = us(started);

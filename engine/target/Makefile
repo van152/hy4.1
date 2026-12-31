@@ -31,12 +31,12 @@ agent-check: build/check_agent build/check_routes build/check_agent_cold build/c
 build/check_routes: check_routes.cpp route_select.hpp ../kernels/moe.hpp ../kernels/gguf_q.hpp | build
 	$(CXX) $(FLAGS) -mavx2 -mfma -MMD -MP $< -o $@
 
-build/check_agent: check_agent.cpp decode.hpp peer_gap.hpp engram_batch.hpp layout.hpp ../kernels/mla_tile.hpp | build
+build/check_agent: check_agent.cpp decode.hpp peer_gap.hpp engram_batch.hpp engram_carry.hpp layout.hpp ../kernels/mla_tile.hpp | build
 	$(CXX) $(FLAGS) -pthread -MMD -MP $< -o $@
 
 # Standalone CPU check: do not depend on the HIP library or the recursive
 # build/target make, which may run concurrently with agent-check.
-build/check_agent_cold: check_agent_cold.cpp ../kernels/moe_q_avx2.cpp ../kernels/moe.hpp ../kernels/gguf_q.hpp ../geometry.hpp | build
+build/check_agent_cold: check_agent_cold.cpp ../prefill/plan.hpp ../kernels/moe_q_avx2.cpp ../kernels/moe.hpp ../kernels/gguf_q.hpp ../geometry.hpp | build
 	$(CXX) $(FLAGS) -mavx2 -mfma -mf16c -mtune=znver2 -fopenmp $< ../kernels/moe_q_avx2.cpp -o $@
 
 # Simulate delayed DMA only for this host test; never expose the mock
@@ -76,7 +76,7 @@ build/%.o: %.cpp | build
 build/prefill.o build/dispatch.o: CPU += -DHY4_TURBO_HIP
 build/prefill.o build/dispatch.o: Makefile
 
-build/host_gate.o: ../prefill/host_gate.hip ../prefill/dispatch.hpp ../prefill/plan.hpp runtime.hpp engram_batch.hpp target.hpp ../kernels/moe.hpp ../kernels/gguf_q.hpp | build
+build/host_gate.o: ../prefill/host_gate.hip ../prefill/dispatch.hpp ../prefill/plan.hpp runtime.hpp engram_batch.hpp engram_carry.hpp target.hpp ../kernels/moe.hpp ../kernels/gguf_q.hpp | build
 	hipcc $(FLAGS) $(ARCH) -c $< -o $@
 
 build/turbo.o: ../prefill/turbo.hip ../prefill/turbo.hpp ../geometry.hpp ../kv.hpp $(wildcard ../kernels/*.hpp) | build
