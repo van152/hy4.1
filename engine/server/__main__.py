@@ -28,6 +28,9 @@ async def main():
                    help="reject images and use the smaller W4 text worker budget")
     p.add_argument("--allow-profile-morph", action="store_true",
                    help="enable trusted loopback profile changes while idle")
+    p.add_argument("--vision-url", default=os.getenv("HY4_VISION_URL", "").strip(),
+                   help="remote vision tower base URL, e.g. http://192.168.137.1:8765 "
+                        "(default: HY4_VISION_URL; empty keeps the local CPU tower)")
     args = p.parse_args()
     if args.profile and len(args.profile) != 1:
         p.error("duplicate --profile")
@@ -44,6 +47,18 @@ async def main():
     if not 2 <= args.capacity <= 204800:
         p.error("capacity must be 2..204800")
     codec = HyCodec(args.model)
+    tower = None
+    if args.vision_url:
+        from engine.vision.remote import RemoteTower
+        tower = RemoteTower(args.vision_url, timeout=float(os.getenv("HY4_VISION_TIMEOUT", "300")),
+                            token=os.getenv("HY4_VISION_TOKEN") or None,
+                            pixels=os.getenv("HY4_VISION_PIXELS", "f32"))
+        try:
+            health = tower.health()
+            print("hy4 vision: remote %s (%s, %s)" % (args.vision_url, health.get("device"), health.get("precision")),
+                  file=sys.stderr, flush=True)
+        except RuntimeError as exc:
+            print("hy4 vision: WARNING remote unavailable at startup: %s" % (exc,), file=sys.stderr, flush=True)
     mode = "serve-text" if args.text_only else "serve"
     command = [str(args.target.resolve()), str(args.model), mode, str(args.capacity)]
     if args.profile:
@@ -64,7 +79,8 @@ async def main():
         print("hy4 target:", json.dumps({k: worker.info.get(k) for k in fields}),
               file=sys.stderr, flush=True)
         public_model = "hy4.1-flash-gsq-rco" if compact else "Hy4.1-flash-INT4"
-        service = Service(worker, codec, model=public_model, allow_profile_morph=args.allow_profile_morph)
+        service = Service(worker, codec, model=public_model, tower=tower,
+                          allow_profile_morph=args.allow_profile_morph)
         async with await service.listen(args.port, args.host) as listener:
             print("hy_v4 ready:", listener.sockets[0].getsockname(), flush=True)
             await listener.serve_forever()

@@ -38,6 +38,11 @@
 
 详细数据与口径见 [L101](docs/agent/L101-agent-bridge.md)、[L102](docs/agent/L102-agent-closeout.md)、[跨轮复盘](docs/research/AGENT-BREAKTHROUGH-2026-12-31.md) 与 [逐请求计时](docs/research/agent-timing-L82-L101.csv)。
 
+## 远程视觉塔（L103，可选）
+
+图片编码（SigLIP2 27 层 ViT）可以外置到 1 GbE 直连的笔记本 RTX 2060：
+2060 上用 `python -m engine.vision.remote_server --model Hy4.1-flash-vit-BF16.safetensors --host 0.0.0.0 --port 8765` 起服务，oak 上用 `--vision --vision-url http://192.168.137.1:8765`（或 `HY4_VISION_URL`）启动。不设置时仍走本地 CPU ViT，文本与 token 路径零改动。FP32 模式与 CPU 特征 relL2≈4e-6–1e-5，2048² 图约 30 s（FP16 模式 5.5 s，CPU 记录 >900 s）。权重转换、协议与实测见 [L103](docs/agent/L103-vision-rtx2060.md)。
+
 ## 运行时概览
 
 - **模型：** 220B 总参 / 约 12B 激活；42 层（10 层稀疏注意力、32 层滑动窗口）、四路 iHC、门控 MLA、1 个稠密层 + 41 个 MoE 层（512 专家、top-16 路由）、内置 DFly2.1 草稿模型与 ViT；另有 4 层约 63.5B 的 Engram 哈希查表。原生 GGUF 路径直接使用原始量化专家字节；旧 INT4 检查点约 200.6 GiB、132 个 safetensors。
@@ -66,7 +71,7 @@ Makefile 与启动脚本仍包含本机的 ROCm、GPU 锁与 CPU 亲和性默认
 # 12 个 CPU 核心的文本 worker，等待输出 "hy_v4 ready:"
 HY4_SAFE_CORES=12 bin/hy4-server --model "$MODEL" --max-ctx 32768 --forever
 
-# 支持图片的 worker（CPU ViT）
+# 支持图片的 worker（本地 CPU ViT；加 --vision-url URL 可改用远程 2060 视觉服务）
 HY4_SAFE_CORES=12 bin/hy4-server --model "$MODEL" --vision --max-ctx 32768 --forever
 
 curl -sS http://127.0.0.1:8080/v1/chat/completions \
