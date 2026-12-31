@@ -2,9 +2,11 @@
 
 Single-sequence inference engine for **Hy4.1-flash-INT4** on a heterogeneous dual-AMD workstation: an RX 9070 XT (`gfx1201`) plus a Radeon VII (`gfx906`), with CPU-resident cold MoE experts and NVMe-backed Engram reads. It exposes OpenAI Chat Completions and Anthropic Messages APIs, including SSE streaming, tools and inline images.
 
-> **Current state: L80b.** `main` is actively evolving research code, not a packaged release. `SCOREBOARD.md`, `HANDOFF.md` and `docs/MORNING-QUICKSTART.md` describe the earlier L0–L28 campaign and are historical references, not the current runtime description.
+> **Native GGUF Agent (L82–L102).** On this branch, start with the [experiment index](docs/agent/README.md), [model preparation](docs/agent/L82-native-gguf.md), [DSH setup](docs/agent/L83-agent.md) and [validation results](docs/agent/L102-agent-closeout.md). The native path reads the original GGUF expert blocks without converting them to W4.
 
-## Current runtime
+> **Baseline: L80b.** `main` is actively evolving research code, not a packaged release. `SCOREBOARD.md`, `HANDOFF.md` and `docs/MORNING-QUICKSTART.md` describe the earlier L0–L28 campaign and are historical references, not the current runtime description.
+
+## INT4 baseline runtime
 
 - **Model:** 200.6 GiB checkpoint across 132 safetensors: 42 layers (10 sparse-attention, 32 sliding-window), gated MLA, four-stream iHC, one dense layer plus 41 MoE layers with 512 experts and top-16 routing, built-in DFly draft model and ViT.
 - **Placement:** A0 and B25 topologies; lossless W4 cold experts are the default, with optional mixed-bit HYCB caches for CPU-cold execution. Engram tables stay on NVMe.
@@ -72,7 +74,8 @@ bin/hy4-engine --help
 | `scripts/` | Fast and agent benchmarks, telemetry reporting. |
 | `control/`, `deploy/` | GPU guards, launch/recovery helpers and the disabled systemd template. |
 | `docs/` | [Model specification](docs/model_spec.md) and the historical [L28 runbook](docs/MORNING-QUICKSTART.md). |
-| `docs/research/` | Current audit, community-framework comparison, deep-dive roadmap and maintenance notes (2026-12-30). |
+| [docs/agent/](docs/agent/README.md) | Native GGUF Agent reports, setup, replay and regression checks (L82–L102). |
+| [docs/research/](docs/research/README.md) | Audits, research notes, the Agent retrospective and matched request timings. |
 | `SCOREBOARD.md`, `HANDOFF.md`, `GRAVEYARD.md` | Historical measurements, handoff notes and known pitfalls. Verify claims against the current branch and hardware. |
 | `Makefile`, `scripts/check_python.py` | Offline repository checks; no GPU or model required for `make check`. |
 

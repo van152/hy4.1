@@ -16,6 +16,7 @@ briefs are self-reported until a raw per-round log receipt is attached.
 
 ## Follow-up: 2026-12-31
 
+- [Native GGUF Agent reports, L82–L102](../agent/README.md) — preparation, launch, replay and validation.
 - [Why Agent throughput broke through after L80](AGENT-BREAKTHROUGH-2026-12-31.md) — historical context, matched-work timing, and regression criteria ([60 native request records](agent-timing-L82-L101.csv)).
 
 Historical research documents and briefs remain in the local-only archive outside Git.

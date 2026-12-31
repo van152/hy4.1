@@ -2,7 +2,7 @@
 
 本轮不改推理策略。正式引擎停在 2ff6781 的行为，新增的是双卡冷端一致性回归和本记录。对照二进制与最后构建的 target 用 cmp 核对相同，SHA-256 为 93b76c5b6654dbd44d7527a5f060b44fb91772b223a0d65edcbf061f3376e72f。
 
-[跨阶段复盘：从 L0–L80b 到本轮 Agent 突破](docs/research/AGENT-BREAKTHROUGH-2026-12-31.md) · [逐请求计时](docs/research/agent-timing-L82-L101.csv)
+[跨阶段复盘：从 L0–L80b 到本轮 Agent 突破](../research/AGENT-BREAKTHROUGH-2026-12-31.md) · [逐请求计时](../research/agent-timing-L82-L101.csv)
 
 ## 可用版本
 

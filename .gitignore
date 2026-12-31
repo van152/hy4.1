@@ -7,6 +7,9 @@ __pycache__/
 *.pyc
 .DS_Store
 # Local experiment artifacts (not source)
+/_archive/
+/var/
+/wt/
 .ref/
 .venv/
 *.log
