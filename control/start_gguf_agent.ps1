@@ -15,6 +15,8 @@ $ErrorActionPreference = "Stop"
 $forward = "127.0.0.1:${Port}:127.0.0.1:${Port}"
 $root = "/mnt/z/aiproject/hy4-infra/wt/L82-gguf-speed"
 $python = "/mnt/z/aiproject/hy4-infra/.ref/l81/src/.venv/bin/python"
+# LoRRR r3 refusal-removal LoRA (layers 8..35, 84 projections; strength 1.25 baked in).
+$lora = "/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4-oMLX-g64-LORRR-PEFT"
 # Run a bounded smoke under the SSH session leader instead of detaching a timeout under flock.
 if ($TimeoutSeconds) { $deadline = "timeout -k 5s $TimeoutSeconds " } else { $deadline = "" }
 if ($Vision) {
@@ -25,7 +27,7 @@ if ($Vision) {
     $visionPython = "$root/.venv/bin/python"
     $remote = @(
         "cd $root && exec ${deadline}env PYTHON=$visionPython HY4_TIMEOUT=0",
-        "HY4_SAFE_CORES=12 HY4_KV=q8_0 HY4_BF16_PACK=0 HY4_RECLAIM=1 HY4_BASE_SLOTS=960,4300 HY4_CHUNK=1024",
+        "HY4_SAFE_CORES=12 HY4_KV=q8_0 HY4_BF16_PACK=0 HY4_RECLAIM=1 HY4_BASE_SLOTS=960,4300 HY4_CHUNK=1024 HY4_LORA=$lora",
         "HY4_SERVER_STATS=1 bash bin/hy4-server --model $root/var/Hy4.1-GSQ-RCO --vision",
         "--max-ctx 204800 --profile code --host 127.0.0.1 --port $Port"
     ) -join " "
@@ -39,7 +41,7 @@ if ($Vision) {
     $requestTHP = [int]$UseHugePages.IsPresent
     $remote = @(
         "cd $root && exec ${deadline}env PYTHON=$python HY4_TIMEOUT=0",
-        "HY4_SAFE_CORES=12 HY4_KV=q8_0 HY4_BF16_PACK=0 HY4_AGENT=1",
+        "HY4_SAFE_CORES=12 HY4_KV=q8_0 HY4_BF16_PACK=0 HY4_AGENT=1 HY4_LORA=$lora",
         "HY4_AGENT_OPT=$useFast HY4_AGENT_CONTINUE=$keepTail HY4_AGENT_VII_PACE=$paceVii HY4_AGENT_PIPE=$agentPipe",
         "HY4_AGENT_VERIFY=$verifyFusion HY4_AGENT_THP=$requestTHP HY4_SERVER_STATS=1",
         "bash bin/hy4-server --model $root/var/Hy4.1-GSQ-RCO --text-only",
