@@ -54,11 +54,11 @@ static void check_fp6(Queue& q, std::mt19937& rng) {
     }
 }
 
-// Exercise the actual mapped peer return. The prefill CPU reference owns
+// Exercise the mapped gate return on both GPUs. The prefill CPU reference owns
 // every route including the long groups, so all live buffers must match.
-static void check_peer(GQuant gt, GQuant dt, std::mt19937& rng) {
+static void check_gate(int device, GQuant gt, GQuant dt, std::mt19937& rng) {
     DeviceGuard restore;
-    Queue q(1);
+    Queue q(device);
     constexpr int k = 113, counts[] = {113,97,49,39,32,25,17,8,3,2,1};
     constexpr int count = sizeof(counts)/sizeof(counts[0]), prefix = 6;
     auto fill = [&](GQuant t, int copies) {
@@ -134,10 +134,10 @@ static void check_peer(GQuant gt, GQuant dt, std::mt19937& rng) {
         int off = j.route[b]*dim;
         if (std::memcmp(mid.data()+off,ref_mid.data()+off,dim*sizeof(float)) ||
             std::memcmp(part.data()+off,ref_part.data()+off,dim*sizeof(float)))
-            throw std::runtime_error("peer gate intermediate mismatch");
+            throw std::runtime_error("gate intermediate mismatch on GPU "+std::to_string(device));
     }
     if (std::memcmp(out.data(),ref_out.data(),out.size()*sizeof(float)))
-        throw std::runtime_error("peer gate merge mismatch");
+        throw std::runtime_error("gate merge mismatch on GPU "+std::to_string(device));
 }
 
 int main(int argc, char** argv) try {
@@ -200,10 +200,13 @@ int main(int argc, char** argv) try {
     }
     check_fp6(q,rng);
     if (peer) {
-        check_peer(GQuant::Q2_K,GQuant::Q3_K,rng);
-        check_peer(GQuant::Q3_K,GQuant::Q4_K,rng);
-        check_peer(GQuant::IQ4_XS,GQuant::IQ4_XS,rng);
-        std::puts("Agent: 3 bitwise VII/AVX2 gate, down and reduction checks passed");
+        for (int device : {1,0}) {
+            auto sample = rng; // compare both devices against exactly the same inputs
+            check_gate(device,GQuant::Q2_K,GQuant::Q3_K,sample);
+            check_gate(device,GQuant::Q3_K,GQuant::Q4_K,sample);
+            check_gate(device,GQuant::IQ4_XS,GQuant::IQ4_XS,sample);
+            std::printf("Agent: 3 bitwise GPU%d/AVX2 gate, down and reduction checks passed\n",device);
+        }
     }
     std::puts("Agent: 24 paired BF16, 8 direct FP8 and 8 FP6 stripe comparisons passed");
 } catch (const std::exception& e) { std::fprintf(stderr,"%s\n",e.what()); return 1; }
