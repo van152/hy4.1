@@ -1,5 +1,7 @@
 # hy4-infra
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://mitnc.fyi/zh/)
+
 面向**异构双 AMD 工作站**的 **Hy4.1-flash** 单序列推理引擎：RX 9070 XT（`gfx1201`）+ Radeon VII（`gfx906`），冷 MoE 专家驻留 CPU 内存，Engram 查表由 NVMe 支撑。对外提供 OpenAI Chat Completions 与 Anthropic Messages API，支持 SSE 流式、工具调用与内联图片。
 
 > **原生 GGUF Agent（L82–L102，当前主线）。** 先读 [实验索引](docs/agent/README.md)、[模型准备](docs/agent/L82-native-gguf.md)、[DSH 环境](docs/agent/L83-agent.md) 与 [L102 验收记录](docs/agent/L102-agent-closeout.md)。原生路径直接读取原始 GGUF 专家块（Q2_K / Q3_K / IQ4_XS / Q4_K），不转成 W4。
@@ -137,4 +139,4 @@ make check-native   # 原生 CPU 装载/解码/KV/档位检查（需要 Linux �
 
 ## 许可
 
-[MIT](LICENSE)。
+本项目采用 [MITNC-1.0（MIT + No Claude）](https://mitnc.fyi/zh/)：除 Anthropic, PBC 及其关联方、代理、爬虫、模型与产品外，其余使用者享有与 MIT 一致的宽松权利。许可全文见 [LICENSE](LICENSE)。
