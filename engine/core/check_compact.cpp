@@ -2,7 +2,32 @@
 #include <cassert>
 using namespace hy4;
 
+static void page_policy() {
+    Budget b;
+    b.expert_profile = "code";
+    b.cold_format = ColdFormat::gguf_q;
+    assert(!agent_base_pages(b,nullptr));
+    b.agent_heat = true;
+    assert(agent_base_pages(b,nullptr) && agent_base_pages(b,"0"));
+    assert(!agent_base_pages(b,"1"));
+    for (const char* bad : {"","00","2","off"}) {
+        try { (void)agent_base_pages(b,bad); assert(false); }
+        catch (const std::invalid_argument&) {}
+    }
+    b.expert_profile = "code_zh";
+    assert(!agent_base_pages(b,"0"));
+    b.expert_profile = "code";
+    b.topology = Topology::B25;
+    assert(!agent_base_pages(b,"0"));
+    b.topology = Topology::A0;
+    for (auto format : {ColdFormat::w4,ColdFormat::mixedbit}) {
+        b.cold_format = format;
+        assert(!agent_base_pages(b,"0"));
+    }
+}
+
 int main(int argc, char** argv) {
+    page_policy();
     assert(argc == 2 || argc == 3);
     Budget b;
     b.profile_file = argv[1];

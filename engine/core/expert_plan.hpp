@@ -50,6 +50,16 @@ inline std::istringstream profile_order(const std::string& path, const std::stri
     return std::istringstream(order.str());
 }
 
+// Only the calibrated native Agent worker changes its host page policy.
+// Keep the original huge-page hint for every other placement and for A/B.
+inline bool agent_base_pages(const Budget& b, const char* thp) {
+    if (!b.agent_heat || b.cold_format != ColdFormat::gguf_q ||
+        b.topology != Topology::A0 || b.expert_profile != "code") return false;
+    if (!thp || std::string_view(thp) == "0") return true;
+    if (std::string_view(thp) == "1") return false;
+    throw std::invalid_argument("HY4_AGENT_THP: 0 | 1");
+}
+
 inline void check_policy(const Budget& b) {
     if (int(!b.expert_profile.empty())+!b.expert_order.empty()+!b.expert_map.empty()+
         !b.expert_rank.empty() > 1)

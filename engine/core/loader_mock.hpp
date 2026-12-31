@@ -87,7 +87,7 @@ struct Event { Stream* stream = nullptr; size_t end = 0; };
 } // namespace mock
 
 // Minimal stand-ins for the Linux+HIP boundary.
-constexpr int PROT_READ=0, PROT_WRITE=0, MAP_PRIVATE=0, MAP_ANONYMOUS=0, MADV_HUGEPAGE=0;
+constexpr int PROT_READ=0, PROT_WRITE=0, MAP_PRIVATE=0, MAP_ANONYMOUS=0, MADV_HUGEPAGE=0, MADV_NOHUGEPAGE=1;
 constexpr void* MAP_FAILED = nullptr;
 void* mmap(void*,size_t n,int,int,int,int) { return mock::allocate(n); }
 int madvise(void*,size_t,int) { return 0; }

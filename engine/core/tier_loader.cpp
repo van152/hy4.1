@@ -256,16 +256,16 @@ struct Arena {
     Arena(const Arena&) = delete;
     Arena& operator=(const Arena&) = delete;
 
-    void allocate() {
+    bool allocate(int advice = MADV_HUGEPAGE) {
         if (device == host) {
             void* p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (p == MAP_FAILED) throw std::bad_alloc();
             ptr = static_cast<std::byte*>(p);
-            (void)madvise(ptr, size, MADV_HUGEPAGE);
-        } else {
-            HY4_HIP(hipSetDevice(device));
-            HY4_HIP(hipMalloc(reinterpret_cast<void**>(&ptr), size));
+            return madvise(ptr,size,advice) == 0;
         }
+        HY4_HIP(hipSetDevice(device));
+        HY4_HIP(hipMalloc(reinterpret_cast<void**>(&ptr),size));
+        return true;
     }
     ~Arena() {
         if (!ptr) return;
@@ -1372,6 +1372,7 @@ struct Model::Impl {
     void load(const Catalog& catalog, const Budget& budget, const affinity::Set& cores) {
         if (budget.pack_fp6 && (!budget.async_load || budget.topology != Topology::A0))
             throw std::invalid_argument("FP6 projections require async A0");
+        const bool base = agent_base_pages(budget,std::getenv("HY4_AGENT_THP"));
         layout = plan_placement(catalog,budget);
         size_t expected = 0, actual = 0;
         const auto sizes = shape(catalog,budget,layout,expected,
@@ -1406,7 +1407,17 @@ struct Model::Impl {
         preflight(budget,layout,sizes,true);
         Work work;
         if (mixed && layout.host_bytes) work.open_cache(budget);
-        for (auto& [key,arena] : arenas) arena.allocate();
+        // Avoid creating tens of GiB of THP demand just before pinning
+        // GPU-visible host memory. On oak, compaction then evicted both
+        // compute queues. Advise only this one anonymous mapping, before
+        // first touch. The RAM preflight already budgets base-page PTEs.
+        for (auto& [key,arena] : arenas) {
+            if (arena.device == host && base) {
+                layout.host_no_thp = arena.allocate(MADV_NOHUGEPAGE);
+                if (!layout.host_no_thp)
+                    std::fprintf(stderr,"hy4: MADV_NOHUGEPAGE unavailable; using kernel default\n");
+            } else arena.allocate();
+        }
         work.jobs.reserve(sizes.jobs);
         work.spans.reserve(sizes.spans());
         if (work.cache)

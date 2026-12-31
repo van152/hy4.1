@@ -89,7 +89,32 @@ def context(codec, size):
     return SYSTEM+body[:lo]
 
 
-async def turn(worker, codec, messages, name, limit, reuse, *, digest=False):
+def queue_evictions(pid):
+    """Cumulative KFD queue eviction time for this worker, by KFD GPU ID."""
+    try:
+        root = Path("/sys/class/kfd/kfd/proc") / str(pid)
+        values = {}
+        for entry in root.iterdir():
+            gpu = entry.name.removeprefix("stats_")
+            if entry.name.startswith("stats_") and gpu.isdecimal():
+                ms = int((entry / "evicted_ms").read_text(encoding="ascii"))
+                if ms < 0:
+                    return None
+                values[gpu] = ms
+        return values or None
+    except (OSError, ValueError):
+        return None
+
+
+def eviction_delta(before, after):
+    # Missing, reset or incomparable counters are not a measured zero.
+    if not before or not after or before.keys() != after.keys():
+        return None
+    if any(after[k] < before[k] for k in before):
+        return None
+    return {k: after[k]-before[k] for k in sorted(before)}
+
+async def turn(worker, codec, messages, name, limit, reuse, *, digest=False, repeat=None, kfd=False):
     user = dict(role="user", content=TASKS[name])
     chat = request(messages + [user], limit)
     prompt = codec.encode(chat)
@@ -120,11 +145,19 @@ async def turn(worker, codec, messages, name, limit, reuse, *, digest=False):
                     first_text = perf_counter()
         return True
 
+    before = queue_evictions(worker.proc.pid) if kfd else None
     start = perf_counter()
     await worker.run(prompt, limit, reuse, consume)
     end = perf_counter()
     _, reason, message = parser.finish(finish)
     ready = perf_counter()
+    extra = {}
+    if repeat is not None:
+        extra["repeat"] = repeat
+    if kfd:
+        extra["kfd_evicted_ms"] = eviction_delta(before, queue_evictions(worker.proc.pid))
+    if digest:
+        extra["token_sha256"] = fingerprint.hexdigest()
     # The UTF-8 decoder can buffer the first displayable character until finish.
     if first_text is None and (message.get("content") or "").strip():
         first_text = ready
@@ -156,7 +189,7 @@ async def turn(worker, codec, messages, name, limit, reuse, *, digest=False):
                           tool_ready_s=round(ready-start, 3) if reason == "tool_calls" else None,
                           post_first_tok_s=round((count-1)/(end-first), 2),
                           total_s=round(end-start, 3), text=message["content"], calls=calls,
-                          **({"token_sha256": fingerprint.hexdigest()} if digest else {})),
+                          **extra),
                      ensure_ascii=False), flush=True)
     return ok
 
@@ -170,10 +203,16 @@ async def main():
     cli.add_argument("--cases", nargs="+", choices=TASKS, default=["bash"])
     cli.add_argument("--limit", type=int, default=1200)
     cli.add_argument("--fresh", action="store_true", help="independent cold prompts instead of a conversation")
+    cli.add_argument("--repeat", type=int, default=1,
+                     help="run the case sequence N times on one worker, starting each sequence cold")
+    cli.add_argument("--kfd-stats", action="store_true",
+                     help="include per-GPU KFD eviction ms outside timed regions (null if unavailable)")
     cli.add_argument("--digest", action="store_true", help="hash all committed token IDs for fixed-placement A/B")
     cli.add_argument("--dsh-fixture", action="store_true",
                      help="emit the Desktop replay input as JSON; do not launch the target")
     args = cli.parse_args()
+    if args.repeat < 1:
+        cli.error("--repeat must be positive")
     if args.profile not in PROFILES:
         cli.error("invalid HY4_EXPERT_PROFILE")
     if args.limit < 2 or args.limit >= 204800:
@@ -189,12 +228,15 @@ async def main():
                                   "--profile", args.profile], 204800)
     try:
         print(json.dumps(worker.info), flush=True)
-        for i, name in enumerate(args.cases):
-            if args.fresh:
-                del messages[1:]
-            if not await turn(worker, codec, messages, name, args.limit, bool(i) and not args.fresh,
-                              digest=args.digest):
-                raise SystemExit("missing thinking, incomplete answer or unexpected tool call")
+        for run in range(1, args.repeat+1):
+            del messages[1:]
+            for i, name in enumerate(args.cases):
+                if args.fresh:
+                    del messages[1:]
+                if not await turn(worker, codec, messages, name, args.limit, bool(i) and not args.fresh,
+                                  digest=args.digest, repeat=run if args.repeat > 1 else None,
+                                  kfd=args.kfd_stats):
+                    raise SystemExit("missing thinking, incomplete answer or unexpected tool call")
         print(json.dumps(memory_usage(worker)), flush=True)
     finally:
         await worker.close()

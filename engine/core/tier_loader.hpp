@@ -208,6 +208,7 @@ struct Placement {
     size_t host_arena = 0, staging = 0, host_charge = 0; // charge includes reserve
     LoadStats load;
     ColdFormat cold_format = ColdFormat::w4;
+    bool host_no_thp = false; // MADV_NOHUGEPAGE succeeded on the model arena
 };
 
 namespace target { class Target; }

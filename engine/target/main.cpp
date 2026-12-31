@@ -802,7 +802,7 @@ int main(int argc, char** argv) try {
          << R"(,"greedy":")" << (cfg.greedy == GreedyMode::host ? "host" :
                                   cfg.greedy == GreedyMode::device ? "device" : "check")
          << R"(","overlap":)" << cfg.overlap << R"(,"graph":)" << graphs
-         << R"(,"host_arena":)" << p.host_arena
+         << R"(,"host_arena":)" << p.host_arena << R"(,"host_no_thp":)" << p.host_no_thp
          << R"(,"async_load":)" << budget.async_load << R"(,"ring_slots":)" << budget.ring_slots
          << R"(,"load_jobs":)" << p.load.jobs << R"(,"load_spans":)" << p.load.spans
          << R"(,"cores":)" << threads << R"(,"load_cores":)" << cores.count << R"(,"lc_beam":)" << beam
