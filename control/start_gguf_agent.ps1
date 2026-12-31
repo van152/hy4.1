@@ -13,7 +13,7 @@ param(
 )
 $ErrorActionPreference = "Stop"
 $forward = "127.0.0.1:${Port}:127.0.0.1:${Port}"
-$root = "/mnt/z/aiproject/hy4-infra/wt/L82-gguf-speed"
+$root = "/run/media/oak/10C65D94C65D7B44/hy4flashinfar"
 $python = "/mnt/z/aiproject/hy4-infra/.ref/l81/src/.venv/bin/python"
 # LoRRR r3 refusal-removal LoRA (layers 8..35, 84 projections; strength 1.25 baked in).
 $lora = "/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4-oMLX-g64-LORRR-PEFT"
@@ -22,7 +22,6 @@ if ($TimeoutSeconds) { $deadline = "timeout -k 5s $TimeoutSeconds " } else { $de
 if ($Vision) {
     # Image-capable worker on main: 200K capacity, 1024-row prefill, laptop 2060 ViT (--vision auto).
     # HY4_RECLAIM=1 + explicit slot caps keep GPU0 above the 768 MiB READY floor; see docs/agent/L104.
-    $root = "/run/media/oak/10C65D94C65D7B44/hy4flashinfar"
     # The repo .venv has Pillow, NumPy, CPU torch, safetensors and the server deps.
     $visionPython = "$root/.venv/bin/python"
     $remote = @(
