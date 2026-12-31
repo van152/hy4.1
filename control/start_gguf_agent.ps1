@@ -8,29 +8,45 @@ param(
     [switch]$NoViiPace,
     [switch]$NoAgentPipe,
     [switch]$NoVerifyFusion,
-    [switch]$UseHugePages
+    [switch]$UseHugePages,
+    [switch]$Vision
 )
 $ErrorActionPreference = "Stop"
 $forward = "127.0.0.1:${Port}:127.0.0.1:${Port}"
-$useFast = [int](-not $Baseline)
-$keepTail = [int](-not ($Canonical -or $Baseline))
-$paceVii = [int](-not ($NoViiPace -or $Baseline))
-$agentPipe = [int](-not ($NoAgentPipe -or $Baseline))
-$verifyFusion = [int](-not ($NoVerifyFusion -or $Baseline))
-$requestTHP = [int]$UseHugePages.IsPresent
 $root = "/mnt/z/aiproject/hy4-infra/wt/L82-gguf-speed"
 $python = "/mnt/z/aiproject/hy4-infra/.ref/l81/src/.venv/bin/python"
 # Run a bounded smoke under the SSH session leader instead of detaching a timeout under flock.
 if ($TimeoutSeconds) { $deadline = "timeout -k 5s $TimeoutSeconds " } else { $deadline = "" }
-$remote = @(
-    "cd $root && exec ${deadline}env PYTHON=$python HY4_TIMEOUT=0",
-    "HY4_SAFE_CORES=12 HY4_KV=q8_0 HY4_BF16_PACK=0 HY4_AGENT=1",
-    "HY4_AGENT_OPT=$useFast HY4_AGENT_CONTINUE=$keepTail HY4_AGENT_VII_PACE=$paceVii HY4_AGENT_PIPE=$agentPipe",
-    "HY4_AGENT_VERIFY=$verifyFusion HY4_AGENT_THP=$requestTHP HY4_SERVER_STATS=1",
-    "bash bin/hy4-server --model $root/var/Hy4.1-GSQ-RCO --text-only",
-    "--max-ctx 204800 --profile code --host 127.0.0.1 --port $Port"
-) -join " "
-Write-Host "OpenAI Chat Completions: http://127.0.0.1:$Port/v1   model: hy4.1-flash-gsq-rco"
+if ($Vision) {
+    # Image-capable worker on main: 200K capacity, 1024-row prefill, laptop 2060 ViT (--vision auto).
+    # HY4_RECLAIM=1 + explicit slot caps keep GPU0 above the 768 MiB READY floor; see docs/agent/L104.
+    $root = "/run/media/oak/10C65D94C65D7B44/hy4flashinfar"
+    # The repo .venv has Pillow, NumPy, CPU torch, safetensors and the server deps.
+    $visionPython = "$root/.venv/bin/python"
+    $remote = @(
+        "cd $root && exec ${deadline}env PYTHON=$visionPython HY4_TIMEOUT=0",
+        "HY4_SAFE_CORES=12 HY4_KV=q8_0 HY4_BF16_PACK=0 HY4_RECLAIM=1 HY4_BASE_SLOTS=960,4300 HY4_CHUNK=1024",
+        "HY4_SERVER_STATS=1 bash bin/hy4-server --model $root/var/Hy4.1-GSQ-RCO --vision",
+        "--max-ctx 204800 --profile code --host 127.0.0.1 --port $Port"
+    ) -join " "
+    Write-Host "OpenAI Chat Completions: http://127.0.0.1:$Port/v1   model: hy4.1-flash-gsq-rco   (vision: auto -> RTX 2060)"
+} else {
+    $useFast = [int](-not $Baseline)
+    $keepTail = [int](-not ($Canonical -or $Baseline))
+    $paceVii = [int](-not ($NoViiPace -or $Baseline))
+    $agentPipe = [int](-not ($NoAgentPipe -or $Baseline))
+    $verifyFusion = [int](-not $NoVerifyFusion)
+    $requestTHP = [int]$UseHugePages.IsPresent
+    $remote = @(
+        "cd $root && exec ${deadline}env PYTHON=$python HY4_TIMEOUT=0",
+        "HY4_SAFE_CORES=12 HY4_KV=q8_0 HY4_BF16_PACK=0 HY4_AGENT=1",
+        "HY4_AGENT_OPT=$useFast HY4_AGENT_CONTINUE=$keepTail HY4_AGENT_VII_PACE=$paceVii HY4_AGENT_PIPE=$agentPipe",
+        "HY4_AGENT_VERIFY=$verifyFusion HY4_AGENT_THP=$requestTHP HY4_SERVER_STATS=1",
+        "bash bin/hy4-server --model $root/var/Hy4.1-GSQ-RCO --text-only",
+        "--max-ctx 204800 --profile code --host 127.0.0.1 --port $Port"
+    ) -join " "
+    Write-Host "OpenAI Chat Completions: http://127.0.0.1:$Port/v1   model: hy4.1-flash-gsq-rco"
+}
 Write-Host "Wait for hy_v4 ready. Keep this window open. Ctrl+C stops the worker."
 # A remote PTY sends HUP to the worker group if the tunnel disappears.
 & ssh.exe -tt -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -L $forward oak-direct $remote

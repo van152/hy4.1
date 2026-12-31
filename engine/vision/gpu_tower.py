@@ -3,10 +3,11 @@
 The CPU tower keeps every matrix in FP32 in a tiled online-softmax form.  This
 module keeps the same graph and data contract but executes it on a CUDA GPU:
 
-* ``fp16``: weights and GEMM/attention operands are FP16, accumulation and the
-  residual stream stay FP32.  This is the fast path for GPUs without BF16
-  tensor cores (Turing / RTX 2060 uses FP16 tensor cores; BF16 there falls back
-  to a slow FP32 emulation).
+* ``fp16``: hybrid mixed precision for Turing/RTX 2060.  Weights and GEMM /
+  convolution / attention operands are FP16 (cuBLAS/tensor cores accumulate in
+  FP32); the residual stream, layer norms and RMS norm stay FP32.  Intermediates
+  that only feed a GEMM (Q/K/V, GELU output, GEMM outputs) stay in FP16 to bound
+  activation VRAM; bias and residual adds return to FP32.
 * ``fp32``: every tensor is FP32.  Attention uses SDPA's exact FP32 math
   kernel (query blocks of 1024 for N > 1024 so the score matrix stays bounded:
   an N=16384 image would need 16 GiB materialised at once).  On CUDA OOM it
@@ -56,7 +57,9 @@ class GpuTower:
     def _load(self):
         self.patch_weight = self._w("embeddings.patch_embedding.weight", DIM, 3, 16, 16)
         self.patch_bias = self._f("embeddings.patch_embedding.bias", DIM)
-        self.pos_table = self._f("embeddings.position_embedding.weight", 16385, DIM)
+        # Position embeddings are weights too: FP16 in hybrid mode, cast back
+        # to FP32 only after interpolation so the residual stream stays FP32.
+        self.pos_table = self._w("embeddings.position_embedding.weight", 16385, DIM)
         self.layers = []
         for i in range(LAYERS):
             p = "layers.%d." % i
@@ -86,9 +89,24 @@ class GpuTower:
         self.newline = self._f("perceive.image_newline", OUT)
 
     # -- math -----------------------------------------------------------
-    def _linear(self, x, w, b):
-        # FP32 accumulation inside the GEMM; bias and residual stay FP32.
-        return F.linear(x.to(self.dtype), w).float() + b
+    def _norm(self, x, w, b):
+        # LayerNorm in FP32 over the FP32 residual stream; normalized output is
+        # FP16 when it feeds an FP16 GEMM.
+        a = F.layer_norm(x, (DIM,), w, b, 1e-5)
+        return a.to(self.dtype) if a.dtype != self.dtype else a
+
+    def _qkv(self, a, w, b):
+        # FP16 GEMM (FP32 accumulation) + bias; keep FP16 for attention.
+        if self.dtype == torch.float16:
+            return F.linear(a, w, b.half())
+        return F.linear(a, w) + b
+
+    def _proj_add(self, x, h, w, b):
+        # GEMM in self.dtype; bias and residual add in FP32.
+        y = F.linear(h, w)
+        if y.dtype != torch.float32:
+            y = y.float()
+        return x + y + b
 
     def _attention(self, q, k, v):
         n = q.shape[0]
@@ -113,30 +131,43 @@ class GpuTower:
             kh = k.view(n, HEADS, HEAD_DIM).transpose(0, 1).contiguous()
             vh = v.view(n, HEADS, HEAD_DIM).transpose(0, 1).contiguous()
             return tiled_attention(qh, kh, vh)
-        qh = q.view(1, n, HEADS, HEAD_DIM).transpose(1, 2).to(self.dtype).contiguous()
-        kh = k.view(1, n, HEADS, HEAD_DIM).transpose(1, 2).to(self.dtype).contiguous()
-        vh = v.view(1, n, HEADS, HEAD_DIM).transpose(1, 2).to(self.dtype).contiguous()
+        # FP16 tensor-core SDPA (memory-efficient kernel on sm_75); Q/K/V are
+        # already contiguous FP16 from the projections.
+        qh = q.view(1, n, HEADS, HEAD_DIM).transpose(1, 2).contiguous()
+        kh = k.view(1, n, HEADS, HEAD_DIM).transpose(1, 2).contiguous()
+        vh = v.view(1, n, HEADS, HEAD_DIM).transpose(1, 2).contiguous()
         out = F.scaled_dot_product_attention(qh, kh, vh)
-        return out.float().transpose(1, 2).reshape(n, HEADS * HEAD_DIM)
+        return out.transpose(1, 2).reshape(n, HEADS * HEAD_DIM)
 
     def _mha(self, layer, x):
-        a = F.layer_norm(x, (DIM,), layer["ln1_w"], layer["ln1_b"], 1e-5)
-        q = self._linear(a, layer["q_w"], layer["q_b"])
-        k = self._linear(a, layer["k_w"], layer["k_b"])
-        v = self._linear(a, layer["v_w"], layer["v_b"])
+        a = self._norm(x, layer["ln1_w"], layer["ln1_b"])
+        q = self._qkv(a, layer["q_w"], layer["q_b"])
+        k = self._qkv(a, layer["k_w"], layer["k_b"])
+        v = self._qkv(a, layer["v_w"], layer["v_b"])
         y = self._attention(q, k, v)
-        return x + self._linear(y, layer["o_w"], layer["o_b"])
+        return self._proj_add(x, y, layer["o_w"], layer["o_b"])
 
     def _mlp(self, layer, x):
-        a = F.layer_norm(x, (DIM,), layer["ln2_w"], layer["ln2_b"], 1e-5)
-        h = F.gelu(self._linear(a, layer["up_w"], layer["up_b"]))
-        return x + self._linear(h, layer["down_w"], layer["down_b"])
+        a = self._norm(x, layer["ln2_w"], layer["ln2_b"])
+        h = F.linear(a, layer["up_w"])
+        if h.dtype == torch.float16:
+            h = F.gelu(h + layer["up_b"].half())
+        else:
+            h = F.gelu(h + layer["up_b"])
+        y = F.linear(h, layer["down_w"])
+        if y.dtype != torch.float32:
+            y = y.float()
+        return x + y + layer["down_b"]
 
     def _project(self, x, h, w):
+        # RMS norm stays FP32; convolutions and GEMMs use self.dtype.
         x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-5) * self.norm_w
         grid = x.reshape(1, h, w, DIM).permute(0, 3, 1, 2)
         merged = F.conv2d(grid.to(self.dtype), self.conv0_w, stride=2).float() + self.conv0_b.view(1, MERGE, 1, 1)
-        out = F.conv2d(F.gelu(merged).to(self.dtype), self.conv2_w).float() + self.conv2_b.view(1, OUT, 1, 1)
+        merged = F.gelu(merged)
+        if self.dtype != torch.float32:
+            merged = merged.to(self.dtype)
+        out = F.conv2d(merged, self.conv2_w).float() + self.conv2_b.view(1, OUT, 1, 1)
         newline = self.newline.view(1, OUT, 1, 1).expand(1, OUT, h // 2, 1)
         return torch.cat((out, newline), -1).flatten(2)[0].T.contiguous()
 
@@ -158,7 +189,7 @@ class GpuTower:
         pos = F.interpolate(
             grid, scale_factor=((h + 0.1) / 128, (w + 0.1) / 128), mode="bilinear", align_corners=False
         )
-        x = emb + pos.flatten(2)[0].T
+        x = emb + pos.float().flatten(2)[0].T
         for layer in self.layers:
             if cancelled and cancelled():
                 raise InterruptedError("vision cancelled")

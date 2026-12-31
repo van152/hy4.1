@@ -14,6 +14,8 @@ Windows 笔记本的 RTX 2060 上跑，Ubuntu 侧的 `hy4-server` 通过 1 GbE �
   （候选列表可用 `HY4_VISION_AUTO_URLS=url1,url2` 覆盖。）
 - 2060 实测可用显存 4.80 GiB（总 5.78 GiB）；本方案 FP32 模式整卡占用
   3.11 GiB，FP16 模式 2.09 GiB，不挤占两张 AMD 卡的显存槽位。
+  （2027-01-01 更新见 [L104](L104-dsh-vision.md)：启动脚本默认改为
+  `--precision fp16` 混合精度，整卡 2.04 GiB。）
 - 2060 是 Turing（sm_75），没有 BF16 张量核：4096³ BF16 GEMM 仅 3.2 TFLOPS
   （MAGMA FP32 模拟），FP16 为 30.5 TFLOPS。ViT 走 FP16 张量核 + FP32
   残差/归一化/累加。

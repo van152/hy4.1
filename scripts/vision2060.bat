@@ -7,4 +7,4 @@ set "PY=E:\hy4-vision\venv\Scripts\python.exe"
 if not exist "%PY%" (echo missing %PY% ^& exit /b 1)
 cd /d "%CODEDIR%"
 set "PYTHONPATH=%CODEDIR%"
-"%PY%" -m engine.vision.remote_server --model "%MODEL%" --host 0.0.0.0 --port 8765 --precision fp32 %*
+"%PY%" -m engine.vision.remote_server --model "%MODEL%" --host 0.0.0.0 --port 8765 --precision fp16 %*

@@ -46,6 +46,7 @@
 ## L103 · 远程视觉塔（可选）
 
 - [L103 · RTX 2060 远程视觉塔（E 节点）](L103-vision-rtx2060.md)：`--vision` 默认 `auto` 探测笔记本 2060，探测不到回退本地 CPU 塔；`--vision-url off` 强制本地。
+- [L104 · DSH 接入视觉 Hy4 与 2060 FP16 混合精度](L104-dsh-vision.md)：DSH 新增 `hy4-oak` 渠道（文本+图片）、移除千问；`start_gguf_agent.ps1 -Vision` 以 204800 容量启动视觉 worker；2060 默认 FP16 混合精度（2.04 GiB）。
 
 ## 文件边界
 
