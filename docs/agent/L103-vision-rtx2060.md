@@ -53,7 +53,7 @@ uv run --offline --no-project --with numpy --with gguf python \
 
 | 文件 | 作用 |
 |---|---|
-| `engine/vision/gpu_tower.py` | `GpuTower(read, device, precision="fp16"\|"fp32")`，27 层前向与 `Tower.encode` 同图；FP16 用 contiguous QKV + `scaled_dot_product_attention`（sm_75 memory-efficient 内核）；FP32 在 N≤4096 用 SDPA 精确 math 内核，N>4096 回退 CPU 的分块 online-softmax（避免 16384² 需要 16 GiB） |
+| `engine/vision/gpu_tower.py` | `GpuTower(read, device, precision="fp16"\|"fp32")`，27 层前向与 `Tower.encode` 同图；FP16 用 contiguous QKV + `scaled_dot_product_attention`（sm_75 memory-efficient 内核）；FP32 全部走 SDPA 精确 math 内核，N>1024 按 1024 查询行分块（不一次性物化 N² 分数矩阵；OOM 时回退分块 online-softmax） |
 | `engine/vision/remote_server.py` | 2060 侧 HTTP/1.1 keep-alive 服务：`GET /health`、`POST /encode`；像素 u8（无损）/f32/f16；服务端 precision=fp16 且客户端接受时回传 f16 特征；`--model --host --port --precision fp32\|fp16 --token --warmup` |
 | `engine/vision/remote.py` | `RemoteTower` 客户端（`encode` 契约同 `Tower`）：keep-alive 长连接、断线自动重连一次、u8 自动无损判定、256 MiB 客户端特征缓存（LRU，`HY4_VISION_CACHE_MB=0` 关闭）、`resolve_auto_url()`/`tower_from_env()` |
 | `engine/server/__main__.py` | `--vision-url` 缺省为 `auto`（仅 `--vision` worker）；`off` 强制本地；启动时健康检查失败只打 WARNING |
@@ -124,8 +124,9 @@ cd /run/media/oak/10C65D94C65D7B44/hy4flashinfar
 |同上，首次调用|—|1.13 s|0.68 s|
 |64×96 fixture|0.81 s|—|0.14 s|
 |256×288 fixture|1.86 s|—|0.31 s|
-|1024×1024 fixture|未测（N² 增长）|1.67 s（服务端 1.41 s）|0.74 s（服务端 0.53 s）|
-|2048×2048 fixture|L11 记录 >900 s|30.1 s（服务端 29.1 s）|5.25 s（服务端 4.39 s）|
+|1024×1024 fixture|未测（N² 增长）|1.7–1.9 s（服务端约 1.4 s）|0.74 s（服务端 0.53 s）|
+|1536×1536 fixture|—|6.3 s（服务端 5.57 s）|—|
+|2048×2048 fixture|L11 记录 >900 s|**15.8 s**（服务端 14.58 s）|5.25 s（服务端 4.39 s）|
 
 - 远程输出 vs 本地 CPU（同权重）：FP32 992×704 maxabs 4.8e-5 relL2 4.0e-6；
   FP16 992×704 maxabs 1.4e-2 relL2 1.55e-3，64×96 relL2 1.25e-3，
@@ -148,7 +149,9 @@ cd /run/media/oak/10C65D94C65D7B44/hy4flashinfar
 |FP32 N≤4096 改用 SDPA 精确 math 内核|服务端 992×704 FP32 1.18→0.80 s，1024² 2.50→1.41 s；远程 992×704 FP32 1.29→0.91 s，1024² 2.79→1.67 s；relL2 仍约 4e-6–1.2e-5|
 |FP16 QKV 转 contiguous 后进 SDPA|GPU 端 2048² 4.21→4.13 s，1024² 0.443→0.434 s（约 2%）|
 |FP16 服务回传 f16 特征（客户端接受时）|2048² 下行 51.1→25.6 MB；远程 2048² FP16 5.51→5.25 s；992×704 FP16 0.71→0.38 s（累计含 u8/keep-alive/缓存/contiguous）|
-|`--vision` 默认 auto 探测 + `off` 开关|服务不在时仍回退本地 CPU 塔，无需改启动命令|
+|`--vision` 默认 auto 探测 + `off` 开关|服务不在时仍回退本地 CPU 塔（离线探测仅 0.03 s），无需改启动命令|
+|FP32 大图改分块 SDPA math（1024 行/块）|服务端 2048² FP32 29.1→14.58 s（远程 30.1→15.8 s），1536² 直测 9.73→5.13 s（远程 6.3 s）；相对旧分块实现 maxabs 2.0e-4、relL2 1.8e-5（FP32 归约顺序差异），1024² 输出逐位不变；测试进程内 PyTorch 峰值分配 2.78 GiB（含 1.8 GiB 权重）|
+|笔记本登录自启任务|注册 `Hy4Vision2060`（`scripts/install_vision2060_task.ps1 register`），下次登录自动运行 `vision2060.bat`|
 
 尝试后未采用：
 
@@ -159,14 +162,18 @@ cd /run/media/oak/10C65D94C65D7B44/hy4flashinfar
 - 分块手写注意力（baddbmm+softmax）：N=16384 时 552 ms，比 SDPA 113 ms 慢 5×。
 - 加大启动热身（1024）：64×96/704×992 的“首次该形状”额外 0.2–0.3 s 仍在
   （按形状的 kernel/分配器热身），未改默认热身 512。
+- FP16 激活拆分模拟 fp16x2（xh@W + xl@W）：256×288 relL2 0.0137 反而略差于
+  base 0.0132（GEMM 输出舍入到 FP16 主导误差），未做成精度档。
 
 ## 边界与后续
 
-- 每个新形状的**首次**请求比稳态慢（小/中图约 +0.1–0.3 s，FP32 2048² 的首次
-  约 30 s），服务端只做 512×512 热身；重复同一尺寸后进入稳态。
+- 每个新形状的**首次**请求比稳态慢（小/中图约 +0.1–0.3 s），服务端只做
+  512×512 热身；重复同一尺寸后进入稳态。
 - 单实例串行（服务端 `lock`）；`--host 0.0.0.0` 仅用于可信直连，可加
   `--token`（客户端 `HY4_VISION_TOKEN`）。
-- FP32 模式 N>4096（1024² 以上）仍走分块 attention，2048² 约 30 s；大图建议
-  `--precision fp16`（约 5.3 s）。
-- 后续可做：FP32 大图的分块 SDPA math、按形状预热、开机自启（任务计划）、
-  缓存持久化/跨进程共享、准确率更高的 fp16 补偿模式。
+- FP32 模式 2048² 已降到约 15.8 s（分块 SDPA math），但仍慢于 FP16 的 5.3 s；
+  交互式大图建议 `--precision fp16`，需要与 CPU 对齐精度时用默认 FP32。
+- 登录自启任务 `Hy4Vision2060` 已注册（状态 Ready，下次登录生效）；当前会话的
+  服务如未运行，重新执行 `E:\hy4-vision\vision2060.bat` 即可。
+- 后续可做：按形状预热、缓存持久化/跨进程共享、FP16 更高精度但低开销的
+  实现（现有 GEMM 输出舍入受限于 FP16 累加器返回类型）。

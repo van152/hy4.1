@@ -8,6 +8,7 @@ mkdir -p "$DEST/code/engine/vision" "$DEST/code/scripts" "$DEST/model"
 scp -q "$SRC"/engine/vision/*.py "$DEST/code/engine/vision/"
 scp -q "$SRC"/scripts/check_gpu_vision.py "$DEST/code/scripts/"
 scp -q "$SRC"/scripts/vision2060.bat "$DEST/vision2060.bat"
+scp -q "$SRC"/scripts/install_vision2060_task.ps1 "$DEST/install_vision2060_task.ps1"
 if [[ ! -f "$DEST/model/Hy4.1-flash-vit-BF16.safetensors" ]]; then
     scp -q oak-direct:/mnt/z/llmmodel/hy4.1/Hy4.1-flash-vit-BF16.safetensors "$DEST/model/"
 fi
