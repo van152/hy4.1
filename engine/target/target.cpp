@@ -163,8 +163,11 @@ struct Stage {
         HY4_HIP(hipGetDeviceProperties(&prop,w.device));
         w.packed_scratch = a.splits.p;
         matrix = !w.device && end == layers && !std::strncmp(prop.gcnArchName,"gfx1201",7);
-        paired = cfg.agent_fast && matrix && static_router && !w.m.placement().z0_savings &&
-                 !LoraBank::instance(w.device).active;
+        // LoRA adapters only touch o_proj, shared_experts.down_proj and
+        // routed_expert_up_proj, which still run through linear_impl() below
+        // and receive their delta there.  Paired projections, fused verify and
+        // the HC bridge never skip those adapters, so keep them enabled.
+        paired = cfg.agent_fast && matrix && static_router && !w.m.placement().z0_savings;
         fused_verify = paired && cfg.agent_verify;
         bridge_hc = fused_verify && cfg.agent_hc;
     }

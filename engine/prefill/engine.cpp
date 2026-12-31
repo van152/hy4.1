@@ -438,7 +438,10 @@ struct Engine::Impl {
         const bool native = ticket && ticket->prompt && turbo && !profile && !audit && !sweep &&
                             !input && !output && !first && end == layers &&
                             w.c.compact_experts() && !cache.image.height;
-        r.agent_bulk = native && !target::LoraBank::instance(w.device).active;
+        // Linear projections apply LoRA after both the turbo matrix path and
+        // w.linear(), so bulk prefill, host-row reuse and batched Engram reads
+        // are safe with adapters loaded.
+        r.agent_bulk = native;
         r.agent_reuse = r.agent_bulk && scope->policy.agent_reuse;
         const bool full = native && !last && !rows && k == 2*device_rows &&
                           site != w.c.tables().end() && site->first == 1 &&

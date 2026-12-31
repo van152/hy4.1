@@ -885,13 +885,11 @@ int main(int argc, char** argv) try {
                 opt.span = online && span;
                 string workload = "control";
                 if (const char* input = std::getenv("HY4_PRE_NORM")) opt.pre_norm = string(input) == "1";
-                // The extra long-context placement bias is tuned for the base
-                // model. Keep the balanced routing margins for adapted logits.
                 if (stack) {
                     // DSA depends on the live prefix, not the reserved KV capacity.
                     const bool thinking = agent_mode && oak_text && ids.size() >= 2048 && ids.back() == 120029;
                     workload = thinking ? "agent" : hints.classify(ids,words);
-                    opt.policy = policy_for(workload,oak_text,p.gpu_slots[0] < 1024 && !lora0.active);
+                    opt.policy = policy_for(workload,oak_text,p.gpu_slots[0] < 1024);
                     opt.policy.agent_heat = agent_fast && thinking;
                     opt.policy.pace_vii = pace_vii && thinking;
                     opt.policy.agent_io = agent_io && thinking;
