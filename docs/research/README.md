@@ -14,4 +14,8 @@ briefs are self-reported until a raw per-round log receipt is attached.
 | [REPO-HEALTH-2026-12-30.md](REPO-HEALTH-2026-12-30.md) | Repository cleanliness/maintainability assessment and cleanup record |
 | [WHY-NO-BREAKTHROUGH-2026-12-30.md](WHY-NO-BREAKTHROUGH-2026-12-30.md) | Retrospective: why the previous round plateaued (concurrency too wide, depth too shallow) |
 
+## Follow-up: 2026-12-31
+
+- [Why Agent throughput broke through after L80](AGENT-BREAKTHROUGH-2026-12-31.md) — historical context, matched-work timing, and regression criteria ([60 native request records](agent-timing-L82-L101.csv)).
+
 Historical research documents and briefs remain in the local-only archive outside Git.
