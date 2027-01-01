@@ -81,6 +81,22 @@ curl -sS http://127.0.0.1:8080/v1/chat/completions \
 
 服务默认只监听回环地址，单序列，**没有鉴权**——不要对公网暴露。支持的路由包括 `/v1/chat/completions`、`/v1/messages`、`/v1/models`、`/health/live`、`/health/ready`。包装脚本默认超时 120 秒；`--forever` 供人工值守的服务关闭超时。
 
+**逐请求采样（Chat / Messages）。** `HY4_AGENT=1` 的思考请求省略温度时默认
+`temperature=0.6, top_p=0.95, repetition_penalty=1.08`，各字段可单独覆盖。
+显式给出温度时，其余默认值恢复为 `top_p=1, repetition_penalty=1, presence_penalty=0`；
+因此只传 `temperature=0` 就能对照原始贪心路径。不思考或非 Agent 请求默认贪心。
+`HY4_THINK_SAMPLING=0` 仅关闭隐式预设；`HY4_DRAFT=check` 不允许采样。
+原生程序与 Python 服务需一起更新，旧 worker 不支持采样时会返回 400，不会静默忽略。
+
+- 温度为 0 或 [1e-6, 2]，`top_p` 为 [1e-9, 1]。温度大于 0 时按调整后分数降序（同分取小 ID），
+  截至累积概率首次达到 top_p 的 token，重新归一化后抽样。首 token 也采样。
+- 最近 96 个**本次生成**的 token（不含提示词）中每个 ID 只处理一次：正分除以、
+  非正分乘以 `repetition_penalty` [0.1, 2]，再减 `presence_penalty` [-2, 2]。
+  两种惩罚均可与温度 0 组合。Messages 的惩罚与 `seed` 是本地扩展。
+- `seed` 接受有符号或无符号 64 位整数。随机数按输出位置取用，拒绝的草稿不消耗后续随机数；
+  不保证不同路由、浮点内核或前缀缓存下的 logits 一致。采样禁用近似接受和同义词救回，
+  不改变路由策略，不伪造结束符或追加用户消息。诊断统计 `head_bytes` 仅计解码验证行。
+
 直接 CLI 冒烟（旧的 9–10 核受限启动器，30 秒上限含装载）：
 
 ```bash

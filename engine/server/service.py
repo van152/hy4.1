@@ -185,7 +185,7 @@ async def complete(http, worker, codec, model, chat, prompt, reuse, session=b"de
 
     reason = finish
     try:
-        await worker.run(prompt, chat.limit, reuse, consume)
+        await worker.run(prompt, chat.limit, reuse, consume, chat.sampling)
         deltas, reason, message = parser.finish(finish)
         tool_calls = len(message.get("tool_calls") or []) if isinstance(message, dict) else 0
         reusable = not truncated and not parser.stopped and (reason == "tool_calls" or parser.state in parser.text)
@@ -300,6 +300,9 @@ class Service:
             adapter = parse_messages if http.messages else parse
             chat = await asyncio.to_thread(adapter, data, self.model,
                                            vision=getattr(self.worker, "vision", False))
+            if chat.sampling.active:
+                require(self.worker.info.get("sampling") is True,
+                        "Sampling requires a sampling-capable worker without serial check")
             def cancelled():
                 return http.writer.is_closing() or http.reader.exception() is not None
             prompt = await asyncio.to_thread(prepare, chat, self.codec, self.worker.capacity,

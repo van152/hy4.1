@@ -47,6 +47,9 @@ HY4_AGENT_VII_PACE=0 disables bounded VII idle-gap markers during Agent verifica
 HY4_AGENT_OPT=0 restores the previous native path; HY4_AGENT_CONTINUE=0
 keeps canonical bulk-tile history. --model overrides HY4_MODEL, then MODEL.
 HY4_SERVER_STATS=1 logs per-turn decode counters to stderr (no token IDs).
+Chat/Messages: temperature, top_p, repetition_penalty, presence_penalty, seed.
+HY4_AGENT=1 thinking with no temperature defaults to 0.6/0.95/1.08.
+HY4_THINK_SAMPLING=0 disables the preset. Explicit temperature=0 alone is greedy.
 selected_routes / active_routes: GPU0, VII, CPU after placement bias, before / after pruning.
 draft_hits / draft_rows: pure DFly acceptance excluding history splices and relaxed rounds.
 Profile changes via POST /v1/expert-profile require explicit opt-in.

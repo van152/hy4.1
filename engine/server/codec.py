@@ -1,7 +1,9 @@
-"""Greedy OpenAI subset. The checkpoint owns both BPE and chat framing."""
+"""OpenAI subset. The checkpoint owns both BPE and chat framing."""
 import json
 import math
+import os
 import re
+import secrets
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -140,6 +142,45 @@ def messages(raw, images, vision=True):
     return cleaned
 
 
+@dataclass(frozen=True)
+class Sampling:
+    temperature: float = 0
+    top_p: float = 1
+    repetition_penalty: float = 1
+    presence_penalty: float = 0
+    seed: int = 0
+
+    @property
+    def active(self):
+        return self.temperature > 0 or self.repetition_penalty != 1 or self.presence_penalty != 0
+
+
+def sampling(data, effort):
+    # Preserve greedy benchmarks, explicit temperature=0 and diagnostic
+    # serial comparisons. Only the Agent thinking preset opts in by default.
+    preset = (effort == "high" and data.get("temperature") is None
+              and os.getenv("HY4_AGENT") == "1" and os.getenv("HY4_DRAFT") != "check"
+              and os.getenv("HY4_THINK_SAMPLING", "1") == "1")
+
+    def number(name, default, lo, hi):
+        x = data.get(name)
+        if x is None:
+            return default
+        require(type(x) in (float, int) and lo <= x <= hi, f"Invalid {name}")
+        return float(x)
+
+    temp = number("temperature", .6 if preset else 0, 0, 2)
+    require(temp == 0 or temp >= 1e-6, "Invalid temperature")
+    top_p = number("top_p", .95 if preset else 1, 1e-9, 1)
+    rep = number("repetition_penalty", 1.08 if preset else 1, .1, 2)
+    presence = number("presence_penalty", 0, -2, 2)
+    seed = data.get("seed")
+    if seed is None:
+        seed = secrets.randbits(64) if temp else 0
+    require(type(seed) is int and -(1 << 63) <= seed < (1 << 64), "Invalid seed")
+    return Sampling(temp, top_p, rep, presence, seed % (1 << 64))
+
+
 @dataclass
 class Chat:
     template: dict
@@ -150,6 +191,7 @@ class Chat:
     usage: bool
     image: bytes | None = None
     thinking_budget: int | None = None
+    sampling: Sampling = Sampling()
 
     @property
     def effort(self):
@@ -191,10 +233,6 @@ def parse(data, model, *, vision=True):
     require(isinstance(req_model, str) and req_model.lower() in (model.lower(), "hy4.1-flash-int4", "hy4-flash"),
             "Unknown model")
     require(type(data.get("n", 1)) is int and data.get("n", 1) == 1, "Only n=1 is supported")
-    temp = data.get("temperature")
-    if temp is not None:
-        require(type(temp) in (float, int) and math.isfinite(temp) and 0 <= temp <= 2,
-                "Invalid temperature")
     stream = data.get("stream", False)
     opts = data.get("stream_options") or {}
     require(isinstance(opts, dict), "Invalid stream_options")
@@ -258,7 +296,8 @@ def parse(data, model, *, vision=True):
     images = []
     template = dict(kwargs, reasoning_effort=effort, tools=tools,
                     messages=messages(data.get("messages"), images, vision), add_generation_prompt=True)
-    return Chat(template, schemas, limit, tuple(stops), stream, usage, images[0] if images else None)
+    return Chat(template, schemas, limit, tuple(stops), stream, usage, images[0] if images else None,
+                sampling=sampling(data, effort))
 
 
 def byte_alphabet():

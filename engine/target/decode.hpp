@@ -1,6 +1,7 @@
 #pragma once
 
 #include "state.hpp"
+#include "sampling.hpp"
 #include "peer_gap.hpp"
 #include "engram_batch.hpp"
 #include "../prefill/history.hpp"
@@ -12,6 +13,7 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <optional>
 
 namespace hy4::target {
 
@@ -99,6 +101,7 @@ struct DecodeScope {
     DecodeScope* previous = current;
     DecodePolicy policy;
     PhraseScore* scoring = nullptr;
+    const SampleBatch* sampling = nullptr;
     std::unique_ptr<PeerGap> peer_gap;
     std::unique_ptr<EngramBatch> reads;
     EngramBatch* engram_batch() {
@@ -136,6 +139,7 @@ std::vector<runtime::Piece> word_classes(const std::string& model);
 using Draft = std::function<runtime::Proposal(int,const runtime::TargetPrefix&,double*)>;
 struct Options {
     DecodePolicy policy;
+    Sampling sampling;
     runtime::DraftPath draft_path = runtime::DraftPath::direct;
     bool adaptive = true, pre_norm = false, audit = false, cascade = false, leaf_swap = false;
     // Called only after a complete append and rewind. Empty span = prefill
@@ -314,6 +318,9 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
     Generation result{};
     result.panel_bytes = target.cold_panel_bytes();
     auto& output = result.tokens;
+    const auto& sampling = opt.sampling;
+    if (!sampling.valid() || (sampling.active() && (opt.audit || opt.trace_appends)))
+        throw std::invalid_argument("invalid sampling or incompatible greedy audit");
     output.reserve(count);
     result.rounds.reserve(count-1);
     // Every backend must classify all exact rows before commit, even
@@ -322,7 +329,7 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
     auto greedy = [&](const std::vector<int>& ids, StepStats& stats, Round* round = nullptr,
                       bool sibling = false) {
         std::vector<int> top;
-        if (round && !sibling && opt.margin > 0 && round->drafted && ids.size() > 1 &&
+        if (!sampling.active() && round && !sibling && opt.margin > 0 && round->drafted && ids.size() > 1 &&
             std::any_of(ids.begin()+1,ids.end(),[&](int id){ return runtime::prose(opt.words[id]); })) {
             // One target pass. Keep true argmax for traces, separate from
             // a single optional near-tie on the live path.
@@ -389,7 +396,7 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
             throw std::logic_error("incomplete prefill block");
         result.bulk_rows += n;
         ++result.bulk_chunks;
-        if (final) output.push_back(best(logits.data()));
+        if (final) output.push_back(sample_first(logits.data(),sampling,sampling.draw(0)));
         if (!publish(final ? 1 : 0)) return result;
     }
     scope.tile = {};
@@ -397,7 +404,12 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         auto end = std::min(prompt.size(),i+max_batch);
         StepStats stats;
         auto begin = Clock::now();
-        auto ids = greedy({prompt.begin()+i,prompt.begin()+end},stats);
+        std::vector<int> ids;
+        if (sampling.temperature && end == prompt.size()) {
+            auto logits = target.append({prompt.begin()+i,prompt.begin()+end},nullptr,{},&stats);
+            if (logits.size() != runtime::vocab*(end-i)) throw std::logic_error("missing prefill logits");
+            ids.push_back(sample_first(logits.data()+runtime::vocab*(end-i-1),sampling,sampling.draw(0)));
+        } else ids = greedy({prompt.begin()+i,prompt.begin()+end},stats);
         forecast.panels(stats.cold_jobs,int(end-i));
         if (opt.online_width) forecast.timing(stats,int(end-i),us(begin));
         if (end == prompt.size()) output.push_back(ids.back());
@@ -469,7 +481,7 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         // A greedy boundary at a synonym would leave no following row
         // with which to verify the phrase. Buy at most two rows when LC
         // already puts most of the next token's mass on one continuation.
-        const bool prose = opt.policy.phrase && opt.groups && opt.words &&
+        const bool prose = !sampling.active() && opt.policy.phrase && opt.groups && opt.words &&
                            opt.margin == 0 && opt.span && r.beam == 1;
         if (prose && r.drafted && !r.injected) {
             for (int i = std::max(1,plan.rows-1); i <= plan.rows && i+1 < cap; ++i) {
@@ -487,7 +499,7 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
             std::copy(plan.ids+1,plan.ids+plan.rows,r.draft.ids);
         if (plan.rows > 1 && r.beam > 1 && !r.injected) {
             r.draft = proposal.winner[plan.rows-2];
-            if (opt.leaf_swap) r.leaf_slot = plan.swap_leaf(proposal);
+            if (opt.leaf_swap && !sampling.active()) r.leaf_slot = plan.swap_leaf(proposal);
             if (r.leaf_slot >= 0) {
                 r.sibling = proposal.winner[plan.rows-2].sibling[r.leaf_slot];
                 --plan.rows;  // reserve the last row for a sibling, never V+1
@@ -517,10 +529,16 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
                       std::any_of(plan.ids+1,plan.ids+plan.rows-1,[&](int id){ return opt.groups[id]; });
         result.phrase_checks += phrase;
         scope.scoring = phrase ? scores : nullptr;
+        // Deterministic draft = point mass. Draw from the target at each
+        // hypothetical prefix; equality accepts, the first mismatch is the
+        // correction. Draws past it are discarded, not consumed.
+        std::optional<SampleBatch> batch;
+        if (sampling.active()) scope.sampling = &batch.emplace(sampling,output,plan.ids,plan.rows);
         r.predictions = greedy({plan.ids,plan.ids+plan.rows},r.stats,&r);
+        scope.sampling = nullptr;
         scope.scoring = nullptr;
 
-        // Proposals exclude EOS. The last emitted argmax (correction or
+        // Proposals exclude EOS. The last emitted token (correction or
         // bonus) is the next pending anchor, not a cached input this round.
         r.committed = 1+plan.accepted(r.predictions.data());
         if (phrase && rescue(plan,r,r.committed-1,scores,opt.words,opt.groups)) {

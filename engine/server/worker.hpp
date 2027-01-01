@@ -63,11 +63,21 @@ void serve(Backend& target, int capacity, Generate generate, std::istream& in, s
             continue;
         }
         int count = 0, reuse = 0, id;
+        target::Options options;
+        if (line.rfind("sample ",0) == 0) {
+            auto& s = options.sampling;
+            req.ignore(7);
+            if (reference || !(req >> s.temperature >> s.top_p >> s.repetition >> s.presence >> s.seed)
+                    || !s.valid())
+                throw std::invalid_argument("bad worker sampling request");
+            req >> std::ws;
+        }
         target::Image image;
-        bool visual = line.rfind("image ",0) == 0;
+        bool visual = req.peek() == 'i';
         if (visual) {
-            if (!vision || reference) throw std::invalid_argument("text-only worker");
-            req.ignore(6);
+            std::string command;
+            if (!vision || reference || !(req >> command) || command != "image")
+                throw std::invalid_argument("invalid image request");
             req >> image.start >> image.height >> image.width >> count;
         } else req >> count >> reuse;
         if (!req || count < 1 || count >= capacity ||
@@ -95,7 +105,6 @@ void serve(Backend& target, int capacity, Generate generate, std::istream& in, s
             expected = reference(prompt,count);
             target.rewind(0);
         }
-        target::Options options;
         options.retain_prompt = prefix;
         options.progress = [&](const int* ids, int n) {
             if (reference && n) {

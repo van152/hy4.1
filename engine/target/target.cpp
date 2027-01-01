@@ -600,6 +600,12 @@ struct Target::Impl {
         if (!output) { r.wait(r.s); return {}; }
         t.head(r);
         auto scope = DecodeScope::current;
+        if (predictions && scope && scope->sampling) {
+            // Attention scratch is dead after the head, even on B25.
+            static_assert(2048*(576+512)/2*sizeof(float) >= 2*vocab*sizeof(GreedyKey));
+            readback->sample(r,a.logits.p,*scope->sampling,a.splits.p,*predictions);
+            return {};
+        }
         if (predictions && scope && scope->scoring && r.k > 1) {
             // Q is dead after the head. Enqueue the small score packet before
             // the existing greedy wait; never transfer a full vocabulary.

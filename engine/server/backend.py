@@ -127,14 +127,14 @@ class Worker:
                 await self.close()
             raise
 
-    async def run(self, prompt, limit, reuse, consume):
+    async def run(self, prompt, limit, reuse, consume, sampling=None):
         if not self.ready:
             raise RuntimeError("Target unavailable")
         # Fail closed until the native worker confirms a complete boundary.
         # A lost pipe or deadline cannot make an old response the next turn.
         self.healthy = False
         try:
-            await self._turn(prompt, limit, reuse, consume)
+            await self._turn(prompt, limit, reuse, consume, sampling)
         except BaseException as exc:
             if self.healthy:  # A consumer failure already cancelled and drained.
                 raise
@@ -143,17 +143,21 @@ class Worker:
                 raise RuntimeError("Target protocol failed") from exc
             raise
 
-    async def _turn(self, prompt, limit, reuse, consume):
+    async def _turn(self, prompt, limit, reuse, consume, sampling):
+        prefix = ()
+        if sampling and sampling.active:
+            prefix = ("sample", sampling.temperature, sampling.top_p, sampling.repetition_penalty,
+                      sampling.presence_penalty, sampling.seed)
         if isinstance(prompt, ImagePrompt):
             if reuse or not self.vision:
                 raise RuntimeError("Image protocol mismatch")
-            await self._send(" ".join(map(str, ("image", prompt.start, *prompt.grid, limit, *prompt))))
+            await self._send(" ".join(map(str, (*prefix, "image", prompt.start, *prompt.grid, limit, *prompt))))
             payload = memoryview(prompt.features).cast("B")
             for offset in range(0, len(payload), 65536):
                 self.proc.stdin.write(payload[offset:offset+65536])
                 await asyncio.wait_for(self.proc.stdin.drain(), 5)
         else:
-            await self._send(" ".join(map(str, (limit, int(reuse), *prompt))))
+            await self._send(" ".join(map(str, (*prefix, limit, int(reuse), *prompt))))
         kind, count = (await self._read()).split()
         cached = int(count)
         if kind != "begin" or not 0 <= cached < len(prompt) or (not reuse and cached):
@@ -176,7 +180,7 @@ class Worker:
                 prefill -= 1
                 boundary += self.prefix_chunk
             elif not ids or (not generated and len(ids) != 1):
-                raise RuntimeError("Missing or invalid prefill argmax")
+                raise RuntimeError("Missing or invalid prefill token")
             generated += len(ids)
             if generated > limit or EOS in ids[:-1] or not all(
                     0 <= token < 120832 for token in ids):

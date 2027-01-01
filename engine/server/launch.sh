@@ -19,7 +19,8 @@ run_worker() {
     local rocm=/mnt/z/aiproject/qwen4-infra2/rocm102
     export PATH="$rocm/bin:$PATH" LD_LIBRARY_PATH="$rocm/lib:${LD_LIBRARY_PATH:-}"
     export HY4_KV=${HY4_KV:-q8_0} GPU_MAX_HW_QUEUES=${GPU_MAX_HW_QUEUES:-1}
-    unset KMP_AFFINITY GOMP_CPU_AFFINITY OMP_NUM_THREADS OMP_PLACES OMP_PROC_BIND
+    unset KMP_AFFINITY GOMP_CPU_AFFINITY OMP_PLACES OMP_PROC_BIND
+    export OMP_NUM_THREADS=12
     export -f idle
     cd "$root"
     local to_cmd=()

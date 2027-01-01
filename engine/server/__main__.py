@@ -1,4 +1,4 @@
-"""Single-sequence greedy Hy4.1 Chat / Messages (one inline PNG/JPEG, 1 MiB JSON; 2 MiB for >128K text) on 127.0.0.1. On oak-direct use
+"""Single-sequence Hy4.1 Chat / Messages (one inline PNG/JPEG, 1 MiB JSON; 2 MiB for >128K text) on 127.0.0.1. On oak-direct use
 bin/hy4-server defaults to a guarded W4 code worker (use --vision for images). Reuse
 requires the same trusted X-Hy-Session header and reasoning_effort.
 With --profile NAME --allow-profile-morph, POST {"profile":"zh"} as JSON to /v1/expert-profile
@@ -88,7 +88,7 @@ async def main():
             raise RuntimeError("Expected resident post-norm DFly")
         fields = ("profile", "topology", "cold_format", "cores", "capacity", "chunk", "vision",
                   "greedy", "stack", "graph", "overlap", "veff", "fusion", "resident_draft",
-                  "draft_policy", "check_serial",
+                  "draft_policy", "check_serial", "sampling",
                   "kv", "mla_bytes", "cache_bytes", "prefix_chunk", "agent_heat", "agent_continue", "agent_mla_tile",
                   "agent_vii_pace", "agent_verify", "agent_hc", "agent_io", "agent_reuse", "agent_draft", "kv_credit", "reinvest", "expert_slots", "host_no_thp", "host_slack")
         print("hy4 target:", json.dumps({k: worker.info.get(k) for k in fields}),

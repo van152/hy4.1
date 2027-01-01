@@ -1,4 +1,4 @@
-"""Messages adapter for the local greedy model, not Anthropic authentication."""
+"""Messages adapter for the local model, not Anthropic authentication."""
 import hmac
 import json
 import secrets
@@ -85,7 +85,7 @@ def history(raw):
 
 def parse_messages(data, model, *, vision=True):
     fields(data, "model system messages tools tool_choice max_tokens stop_sequences "
-                 "temperature stream thinking")
+                 "temperature top_p repetition_penalty presence_penalty seed stream thinking")
     messages = []
     if "system" in data:
         messages.append(dict(role="system", content=text_content(data["system"])))
@@ -112,7 +112,10 @@ def parse_messages(data, model, *, vision=True):
             "Invalid thinking mode or budget")
     chat = parse(dict(model=data.get("model"), messages=messages, max_tokens=limit,
                       tools=functions, tool_choice=choice.get("type"), stop=stops,
-                      temperature=data.get("temperature", 0), stream=data.get("stream", False),
+                      temperature=data.get("temperature"), top_p=data.get("top_p"),
+                      repetition_penalty=data.get("repetition_penalty"),
+                      presence_penalty=data.get("presence_penalty"), seed=data.get("seed"),
+                      stream=data.get("stream", False),
                       reasoning_effort="high" if budget else "no_think"), model, vision=vision)
     chat.thinking_budget = budget
     return chat

@@ -426,7 +426,69 @@ static void check_engram_carry() {
     apply(full,8*k,1500);
 }
 
+// Exercise drive itself, including pending anchor and discarded suffix.
+// Raw argmax/draft always predicts 11; position-dependent target draws do
+// not. An implementation sampling only the last row fails this check.
+static void check_sampled_prefix() {
+    using namespace hy4;
+    struct Fixture {
+        int pos = 0, chunk;
+        float hidden[runtime::width]{};
+        int length() const { return pos; }
+        int chunk_size() const { return chunk; }
+        size_t cold_panel_bytes() const { return 1; }
+        int screen(const int*, int n) const { return n; }
+        void rewind(int n) { assert(n <= pos); pos = n; }
+        Capture capture() {
+            Capture c{};
+            c.k = 1;
+            c.hidden = hidden;
+            c.length = pos;
+            for (auto& v : c.kv) v = {hidden,KVFormat::fp32,512};
+            return c;
+        }
+        std::vector<float> prefill(const std::vector<int>& ids, bool final) {
+            pos += int(ids.size());
+            if (!final) return {};
+            std::vector<float> row(runtime::vocab,-100);
+            row[11] = row[12] = 0;
+            return row;
+        }
+        std::vector<float> append(const std::vector<int>& ids, void*, int, StepStats*) {
+            return prefill(ids,true);
+        }
+        std::vector<int> greedy(const std::vector<int>& ids, StepStats*) {
+            auto s = DecodeScope::current->sampling;
+            assert(s && s->n && s->tokens[s->n-1] == ids.front());
+            std::vector<int> picks;
+            for (int j = 0; j < int(ids.size()); ++j) {
+                if (j) assert(s->tokens[s->n+j-1] == ids[j]);
+                picks.push_back(s->uniform[j] < .5 ? 11 : 12);
+            }
+            pos += int(ids.size());
+            return picks;
+        }
+    };
+    Options opt;
+    opt.adaptive = false;
+    opt.sampling = {.6f,1,1,0,42};
+    auto draft = [](int, const auto&, double*) {
+        runtime::Proposal p{};
+        std::fill_n(p.ids,runtime::queries,11);
+        return p;
+    };
+    for (int chunk : {0, 8}) {
+        Fixture f{0,chunk};
+        auto out = drive(f,{9},128,draft,opt);
+        assert(f.length() == 128 && out.tokens.size() == 128);
+        assert(out.rounds.size() > 16 && out.rounds.size() < 127);
+        for (int i = 0; i < 128; ++i)
+            assert(out.tokens[i] == (opt.sampling.draw(i) < .5 ? 11 : 12));
+    }
+}
+
 int main() {
+    check_sampled_prefix();
     check_engram_carry();
     check_engram_stripes();
     check_direct_schedule();

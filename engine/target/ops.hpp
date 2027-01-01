@@ -53,6 +53,9 @@ void publish_router(const float* packet, float* host, float* peer_x, int k, Stre
 void publish_half(const float* packet, float* host, uint16_t* local, uint16_t* peer, int k, Stream s);
 void pull_packet(void* dst, const void* src, size_t bytes, Stream s);
 void greedy_reduce_rows(const float* logits, GreedyKey* tiles, GreedyKey* out, int k, Stream s);
+struct SampleBatch;
+void sample_rows(float* logits, const SampleBatch&, void* scratch,
+                 GreedyKey* partial, GreedyKey* picks, int k, Stream s);
 void lookup_rows(BF table, Tokens ids, uint16_t* rows, int k, Stream s, int pos, int* position);
 void expand_rows(BF rows, Tokens ids, float* streams, int k, Stream s, int pos, int* position,
                  const float* image, int first);

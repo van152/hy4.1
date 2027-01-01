@@ -840,7 +840,8 @@ int main(int argc, char** argv) try {
     if (worker)
         cout << R"(,"fusion":"post","draft_policy":")"
              << (serial ? "off" : online && bypass ? "auto" : "always") << '"'
-             << R"(,"check_serial":)" << check_worker;
+             << R"(,"check_serial":)" << check_worker
+             << R"(,"sampling":)" << (check_worker ? "false" : "true");
     const auto& lora0 = hy4::target::LoraBank::instance(0);
     if (lora0.active)
         cout << R"(,"lora":")" << lora0.source << R"(","lora_pairs":)" << lora0.pair_count;
@@ -922,12 +923,14 @@ int main(int argc, char** argv) try {
                 hy4::target::ExpertTelemetry::instance().flush();
                 if (stats && !result.cancelled) {
                     size_t calls = 0, skipped = 0, gated = 0, rows = 0, injected = 0, relaxed = 0, wide = 0;
+                    size_t head_bytes = 0;
                     double cpu = 0, sync = 0, aio = 0, draft_time = 0, build = 0;
                     size_t launches = 0, rescued = 0, cold_jobs = 0, cold_bytes = 0, accepted = 0;
                     size_t selected[3]{}, active[3]{}, draft_rows = 0, draft_hits = 0;
                     double verify = 0, verify_k[max_batch]{};
                     int samples[max_batch]{};
                     for (const auto& r : result.rounds) {
+                        head_bytes += r.stats.head_bytes;
                         verify += r.verify_us;
                         if (!r.leaf_hit && !r.stats.graph_build_us && r.verify_us > 0) {
                             int k = int(r.predictions.size())-1;
@@ -966,6 +969,11 @@ int main(int argc, char** argv) try {
                     // diagnostics down the lock-step stdout protocol.
                     std::ostringstream report;
                     report << R"(hy4 turn: {"decoded":)" << result.tokens.size()-1
+                              << R"(,"temperature":)" << opt.sampling.temperature
+                              << R"(,"top_p":)" << opt.sampling.top_p
+                              << R"(,"repetition_penalty":)" << opt.sampling.repetition
+                              << R"(,"presence_penalty":)" << opt.sampling.presence
+                              << R"(,"head_bytes":)" << head_bytes
                               << R"(,"serial_checked":)" << (check_worker ? result.tokens.size() : 0)
                               << R"(,"rounds":)" << result.rounds.size() << R"(,"verify_rows":)" << rows
                               << R"(,"agent":)" << opt.policy.agent << R"(,"accepted":)" << accepted
