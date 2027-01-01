@@ -405,7 +405,7 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         StepStats stats;
         auto begin = Clock::now();
         std::vector<int> ids;
-        if (sampling.temperature && end == prompt.size()) {
+        if (sampling.active() && end == prompt.size()) {
             auto logits = target.append({prompt.begin()+i,prompt.begin()+end},nullptr,{},&stats);
             if (logits.size() != runtime::vocab*(end-i)) throw std::logic_error("missing prefill logits");
             ids.push_back(sample_first(logits.data()+runtime::vocab*(end-i-1),sampling,sampling.draw(0)));

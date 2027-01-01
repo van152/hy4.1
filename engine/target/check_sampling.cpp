@@ -18,13 +18,14 @@ static void check_device(int device) {
     output.front() = 9;
     int ids[k] = {17,11,11,19,3,9,5,7};
     std::mt19937 rng(127);
-    for (int trial = 0; trial < 7; ++trial) {
+    for (int trial = 0; trial < 8; ++trial) {
         Sampling s{.6f,.95f,1.08f,.3f,431};
         if (trial == 0) s.temperature = 0;
         if (trial == 1) s.top_p = 1;
         if (trial == 2) s.top_p = .00001f;
         if (trial == 3) s.presence = -.6f;
         if (trial == 4) s.temperature = 2;
+        if (trial == 7) s = {1,1,1,0,42};
         int rows = trial == 5 ? 1 : k;
         SampleBatch batch(s,output,ids,rows);
         std::vector<float> data(rows*vocab,-10);
@@ -34,6 +35,8 @@ static void check_device(int device) {
             row[9] = 8.9f; row[17] = 9; row[11] = 9.1f; row[10] = 8.7f;
         }
         if (trial == 6) data.back() = NAN;
+        if (trial == 7) for (int j = 0; j < rows; ++j)
+            data[j*vocab+(j%3 == 0 ? 120002 : j%3 == 1 ? 120120 : 120124)] = 99;
         upload(input.p,data.data(),data.size()*sizeof(float));
         std::vector<int> picks;
         StepStats stats;

@@ -9,14 +9,18 @@ param(
     [switch]$NoAgentPipe,
     [switch]$NoVerifyFusion,
     [switch]$UseHugePages,
-    [switch]$Vision
+    [switch]$Vision,
+    [switch]$NoLora,
+    [ValidatePattern('\A(?:/[a-zA-Z0-9_.-]+)+\z')][string]$RemoteRoot
 )
 $ErrorActionPreference = "Stop"
 $forward = "127.0.0.1:${Port}:127.0.0.1:${Port}"
 $root = "/run/media/oak/10C65D94C65D7B44/hy4flashinfar"
+if (-not $RemoteRoot) { $RemoteRoot = $root }
 $python = "/mnt/z/aiproject/hy4-infra/.ref/l81/src/.venv/bin/python"
 # LoRRR r3 refusal-removal LoRA (layers 8..35, 84 projections; strength 1.25 baked in).
 $lora = "/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4-oMLX-g64-LORRR-PEFT"
+$adapter = if ($NoLora) { "-u HY4_LORA" } else { "HY4_LORA=$lora" }
 # Run a bounded smoke under the SSH session leader instead of detaching a timeout under flock.
 if ($TimeoutSeconds) { $deadline = "timeout -k 5s $TimeoutSeconds " } else { $deadline = "" }
 if ($Vision) {
@@ -25,8 +29,8 @@ if ($Vision) {
     # The repo .venv has Pillow, NumPy, CPU torch, safetensors and the server deps.
     $visionPython = "$root/.venv/bin/python"
     $remote = @(
-        "cd $root && exec ${deadline}env PYTHON=$visionPython HY4_TIMEOUT=0",
-        "HY4_SAFE_CORES=12 HY4_KV=q8_0 HY4_BF16_PACK=0 HY4_RECLAIM=1 HY4_BASE_SLOTS=960,4300 HY4_CHUNK=1024 HY4_LORA=$lora",
+        "cd $RemoteRoot && exec ${deadline}env $adapter PYTHON=$visionPython HY4_TIMEOUT=0",
+        "HY4_SAFE_CORES=12 HY4_KV=q8_0 HY4_BF16_PACK=0 HY4_RECLAIM=1 HY4_BASE_SLOTS=960,4300 HY4_CHUNK=1024",
         "HY4_SERVER_STATS=1 bash bin/hy4-server --model $root/var/Hy4.1-GSQ-RCO --vision",
         "--max-ctx 204800 --profile code --host 127.0.0.1 --port $Port"
     ) -join " "
@@ -39,8 +43,8 @@ if ($Vision) {
     $verifyFusion = [int](-not $NoVerifyFusion)
     $requestTHP = [int]$UseHugePages.IsPresent
     $remote = @(
-        "cd $root && exec ${deadline}env PYTHON=$python HY4_TIMEOUT=0",
-        "HY4_SAFE_CORES=12 HY4_KV=q8_0 HY4_BF16_PACK=0 HY4_AGENT=1 HY4_LORA=$lora",
+        "cd $RemoteRoot && exec ${deadline}env $adapter PYTHON=$python HY4_TIMEOUT=0",
+        "HY4_SAFE_CORES=12 HY4_KV=q8_0 HY4_BF16_PACK=0 HY4_AGENT=1",
         "HY4_AGENT_OPT=$useFast HY4_AGENT_CONTINUE=$keepTail HY4_AGENT_VII_PACE=$paceVii HY4_AGENT_PIPE=$agentPipe",
         "HY4_AGENT_VERIFY=$verifyFusion HY4_AGENT_THP=$requestTHP HY4_SERVER_STATS=1",
         "bash bin/hy4-server --model $root/var/Hy4.1-GSQ-RCO --text-only",

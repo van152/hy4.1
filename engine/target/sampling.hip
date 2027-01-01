@@ -1,5 +1,6 @@
 #include "ops.hpp"
 #include "sampling.hpp"
+#include <cfloat>
 #include <hip/hip_runtime.h>
 
 namespace hy4::target {
@@ -9,11 +10,16 @@ namespace {
 // writer, including when it occurs both in history and in the draft.
 __global__ void penalize(float* logits, SampleBatch batch) {
     int row = blockIdx.x, end = batch.n+row;
+    float* scores = logits+row*vocab;
+    if (threadIdx.x == 0) {
+        scores[runtime::pad] = scores[sample_image_pad] = scores[sample_video_pad] = -FLT_MAX;
+    }
+    if (batch.config.repetition == 1 && batch.config.presence == 0) return;
     int i = end-1-int(threadIdx.x);
     if (i < 0) return;
     int id = batch.tokens[i];
     for (int j = i+1; j < end; ++j) if (batch.tokens[j] == id) return;
-    float& x = logits[row*vocab+id];
+    float& x = scores[id];
     float r = batch.config.repetition;
     x = (x > 0 ? x/r : x*r)-batch.config.presence;
 }
@@ -126,8 +132,7 @@ __global__ void nucleus(const GreedyKey* keys, const double* sums, SampleBatch b
 
 void sample_rows(float* logits, const SampleBatch& batch, void* scratch,
                  GreedyKey* partial, GreedyKey* picks, int k, Stream s) {
-    if (batch.config.repetition != 1 || batch.config.presence != 0)
-        penalize<<<k,repeat_window,0,s>>>(logits,batch);
+    penalize<<<k,repeat_window,0,s>>>(logits,batch);
     if (!batch.config.temperature) {
         greedy_reduce_rows(logits,partial,picks,k,s);
         return;

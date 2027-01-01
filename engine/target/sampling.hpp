@@ -28,6 +28,10 @@ struct Sampling {
 };
 
 constexpr int repeat_window = 96;
+// The target cannot append a text pad, image pad or video pad as a
+// generated token. Keep them out of the distribution even at top_p=1.
+constexpr int sample_image_pad = 120120, sample_video_pad = 120124;
+
 struct SampleBatch {
     Sampling config;
     int n;
@@ -50,12 +54,18 @@ struct SampleBatch {
 // generated history yet. Also used as the CPU reference in parity tests.
 inline int sample_first(const float* logits, const Sampling& s, double u) {
     int peak = best(logits);
-    if (!s.temperature) return peak;
+    auto reserved = [](int i) {
+        return i == runtime::pad || i == sample_image_pad || i == sample_video_pad;
+    };
+    if (!s.temperature && (!s.active() || !reserved(peak))) return peak;
     std::vector<int> order(runtime::vocab);
     std::iota(order.begin(),order.end(),0);
+    order.erase(std::remove_if(order.begin(),order.end(),reserved),order.end());
     std::sort(order.begin(),order.end(),[&](int a, int b) {
         return logits[a] == logits[b] ? a < b : logits[a] > logits[b];
     });
+    peak = order.front();
+    if (!s.temperature) return peak;
     std::vector<double> cdf;
     cdf.reserve(order.size());
     double total = 0;
