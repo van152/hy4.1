@@ -20,6 +20,7 @@ help:
 	  'make -C engine/target  Build the ROCm/HIP target (Linux only)'
 
 check: check-python check-shell
+	"$(PYTHON)" -B -m unittest engine.server.test_sampling
 
 check-python:
 	"$(PYTHON)" -B scripts/check_python.py
@@ -29,5 +30,4 @@ check-shell:
 	@echo 'Shell syntax OK'
 
 check-native:
-	$(MAKE) -C engine/core cpu-check
-	$(MAKE) -C engine/target cpu-check
+	$(MAKE) -C engine/target agent-check

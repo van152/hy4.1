@@ -18,17 +18,21 @@ class Requests(unittest.TestCase):
         return (parse(data, "local").sampling,
                 parse_messages(dict(data, thinking=dict(type="enabled", budget_tokens=4)), "local").sampling)
 
-    @patch.dict(os.environ, HY4_AGENT="1", HY4_DRAFT="auto", HY4_THINK_SAMPLING="1", HY4_THINK_RESERVE="1")
+    @patch.dict(os.environ, HY4_AGENT="1", HY4_DRAFT="auto", HY4_THINK_SAMPLING="1")
     def test_defaults_and_overrides(self):
-        chat, messages = self.both(seed=123)
-        self.assertEqual(chat, Sampling(.9, .95, 1.08, 0, 123, True))
-        self.assertEqual(messages, Sampling(.9, .95, 1.08, 0, 123))
-        self.assertEqual(chat.think_limit(4096), 2730)
-        self.assertEqual(chat.think_limit(511), 0)
-        self.assertEqual(chat.think_limit(8192), 6143)
-        self.assertEqual(messages.think_limit(8192), 0)
-        with patch.dict(os.environ, HY4_THINK_RESERVE="0"):
-            self.assertEqual(self.both(seed=123)[0], messages)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HY4_THINK_RESERVE", None)
+            chat, messages = self.both(seed=123)
+            self.assertEqual(chat, Sampling(.9, 1.0, 1.0, 0, 123, False))
+            self.assertEqual(messages, Sampling(.9, 1.0, 1.0, 0, 123))
+            self.assertEqual(chat.think_limit(8192), 0)
+        with patch.dict(os.environ, HY4_THINK_RESERVE="1"):
+            chat_r, messages_r = self.both(seed=123)
+            self.assertEqual(chat_r, Sampling(.9, 1.0, 1.0, 0, 123, True))
+            self.assertEqual(chat_r.think_limit(4096), 2730)
+            self.assertEqual(chat_r.think_limit(511), 0)
+            self.assertEqual(chat_r.think_limit(8192), 6143)
+            self.assertEqual(messages_r.think_limit(8192), 0)
         for s in self.both(temperature=0):
             self.assertFalse(s.active)
         for s in self.both(temperature=.42, top_p=.83, repetition_penalty=1.02,

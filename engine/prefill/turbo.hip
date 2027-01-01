@@ -758,8 +758,10 @@ void matrix_attention(MLA p, int queries, hipStream_t s, bool fuse) {
                        p.cache.capacity < 512+queries-1))
         throw std::invalid_argument("SWA replay shape");
     // SWA shares a single 576-key packed window across all 32 queries.
-    // Sparse attention still bounds per-query K/V scratch at 16 slices.
-    const int tile = p.heads == 64 && !p.ids && p.window == 512 ? 32 : 16;
+    // Sparse attention bounds per-query K/V scratch in the overlapping phase
+    // arena (<=34 MiB): 16 slices at <=1024 keys, 8 slices at 2048 keys.
+    const int tile = p.heads == 64 && !p.ids && p.window == 512 ? 32
+                   : (p.ids && p.window > 1024 ? 8 : 16);
     for (int start = 0; start < queries; start += tile) {
         int n = std::min(tile,queries-start);
         int valid = p.ids ? p.window : std::min(p.window,p.length)+n-1;

@@ -516,12 +516,13 @@ int main() {
 
     int tokens[] = {42,120030,13};
     DecodePolicy p;
-    p.tail = .42f;
+    assert(p.cold == 0 && p.tail == 0 && p.local == 0 && p.peer == 0 && p.unrestricted == hy4::routes);
+    p.reuse = .02f;
     p.committed(tokens,3);
-    assert(p.tail == .42f); // non-Agent policies never switch
+    assert(p.reuse == .02f); // non-Agent policies never switch
     p.agent = p.agent_heat = true;
     p.committed(tokens,1);
-    assert(p.agent_heat && p.tail == .42f); // marker beyond accepted span
+    assert(p.agent_heat && p.reuse == .02f); // marker beyond accepted span
     p.committed(tokens+1,2);
-    assert(!p.agent_heat && p.tail == .32f && p.unrestricted == 12 && p.reuse == 0);
+    assert(!p.agent_heat && p.reuse == 0 && p.cold == 0 && p.tail == 0 && p.unrestricted == hy4::routes);
 }

@@ -151,7 +151,7 @@ __global__ void fp6_mm(FP6Linear a, const Pair* __restrict__ x,
 // A tile needs 256 two-word operands plus 8 scales per input group.
 // The query and gate inputs occupy disjoint parts of the dead MLA arena.
 constexpr int query_groups = 1024/128, gate_groups = width/128;
-constexpr int gate_start = query_groups*520;
+[[maybe_unused]] constexpr int gate_start = query_groups*520;
 constexpr int parts_start = (query_groups+gate_groups)*520;
 
 __global__ void prepare_pair(VerifyPair p, int k) {
@@ -1172,7 +1172,7 @@ __global__ void lora_project_a(const float* __restrict__ a, const float* __restr
     __shared__ float buf[256];
     buf[threadIdx.x] = sum;
     __syncthreads();
-    for (int step = 128; step > 0; step >>= 1) {
+    for (unsigned step = 128; step > 0; step >>= 1) {
         if (threadIdx.x < step) buf[threadIdx.x] += buf[threadIdx.x + step];
         __syncthreads();
     }
@@ -1236,50 +1236,46 @@ __device__ __forceinline__ void q_planes(const uint8_t* bp, int lane, QPack (&w)
     unsigned ls = __builtin_amdgcn_perm(sc.y,sc.x,(off&16) ? 0x07050301 : 0x06040200);
     if constexpr (q3) ls >>= 4*h;
     unsigned hs = (high >> (8*(off/16))) >> (4*h);
-    __half2 steps[2], offsets[2];
+    float d_f = 0.f, dm_f = 0.f;
     if constexpr (!q3) {
-        // A half has unit spacing at 1024. Inserting a nibble and then
-        // subtracting 1024 produces exactly 0..15 in both lanes. Scale
-        // products of a finite half and a nibble fit exactly in FP32,
-        // so the packed multiply rounds at the same point as before.
-        auto d = qh_bits(q_ld16(bp+80)*0x10001u);
-        auto neg = qh_bits((q_ld16(bp+82)^0x8000u)*0x10001u);
-        #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            uint32_t s = __builtin_amdgcn_perm(0,ls,i ? 0x0c030c02u : 0x0c010c00u);
-            auto base = qh_bits(0x64006400u);
-            auto a = __hsub2(qh_bits(0x64006400u | (s & 0x000f000fu)),base);
-            auto b = __hsub2(qh_bits(0x64006400u | ((s>>4) & 0x000f000fu)),base);
-            steps[i] = __hmul2(a,d);
-            offsets[i] = __hmul2(b,neg);
-        }
+        d_f = __half2float(__ushort_as_half(q_ld16(bp+80)));
+        dm_f = __half2float(__ushort_as_half(q_ld16(bp+82)));
     }
     unsigned a[] = {q.x,q.y}, b[] = {hm.x >> (4*h),hm.y >> (4*h)};
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        __half2 scale, bias;
+        __half2 scale{};
+        unsigned lut_lo = 0, lut_hi = 0;
         if constexpr (q3) {
             int lo = (ls >> (8*j)) & 15, hi = (hs >> (16*(j&1)+2*(j>>1))) & 3;
             scale = __float2half2_rn(__half2float(__ushort_as_half(q_ld16(bp+108)))*(lo+16*hi-32));
         } else {
-            scale = j&1 ? __high2half2(steps[j/2]) : __low2half2(steps[j/2]);
-            bias = j&1 ? __high2half2(offsets[j/2]) : __low2half2(offsets[j/2]);
+            // Compute q*dl - ml in FP32 before rounding once to FP16 so
+            // near-equal cancellations do not lose mantissa bits.
+            unsigned sb = (ls >> (8*j)) & 255u;
+            float dl = d_f * float(sb & 15u);
+            float ml = dm_f * float(sb >> 4);
+            lut_lo = qh_u32(__floats2half2_rn(-ml, dl - ml));
+            lut_hi = qh_u32(__floats2half2_rn(2.f*dl - ml, 3.f*dl - ml));
         }
         #pragma unroll
         for (int k = 0; k < 2; ++k) {
             unsigned z = (a[k] >> (2*j)) & 0x03030303u;
-            if constexpr (q3) z |= ((b[k] >> j) & 0x01010101u) << 2;
-            // FP16 codes -4..3 have zero low bytes. V_PERM uses one byte
-            // per selector, indexing operand two first. Selector 12 emits zero.
-            unsigned lut = __builtin_amdgcn_perm(0x42403c00u,q3 ? 0xbcc0c2c4u : 0x42403c00u,z);
-            auto lo = qh_bits(__builtin_amdgcn_perm(lut,lut,0x010c000c));
-            auto hi = qh_bits(__builtin_amdgcn_perm(lut,lut,0x030c020c));
             if constexpr (q3) {
+                z |= ((b[k] >> j) & 0x01010101u) << 2;
+                // FP16 codes -4..3 have zero low bytes. V_PERM uses one byte
+                // per selector, indexing operand two first. Selector 12 emits zero.
+                unsigned lut = __builtin_amdgcn_perm(0x42403c00u,0xbcc0c2c4u,z);
+                auto lo = qh_bits(__builtin_amdgcn_perm(lut,lut,0x010c000c));
+                auto hi = qh_bits(__builtin_amdgcn_perm(lut,lut,0x030c020c));
                 w[j].v[2*k] = __hmul2(lo,scale);
                 w[j].v[2*k+1] = __hmul2(hi,scale);
             } else {
-                w[j].v[2*k] = __hfma2(lo,scale,bias);
-                w[j].v[2*k+1] = __hfma2(hi,scale,bias);
+                unsigned z2 = z << 1;
+                unsigned lo_sel = __builtin_amdgcn_perm(0u,z2,0x01010000u) | 0x01000100u;
+                unsigned hi_sel = __builtin_amdgcn_perm(0u,z2,0x03030202u) | 0x01000100u;
+                w[j].v[2*k] = qh_bits(__builtin_amdgcn_perm(lut_hi,lut_lo,lo_sel));
+                w[j].v[2*k+1] = qh_bits(__builtin_amdgcn_perm(lut_hi,lut_lo,hi_sel));
             }
         }
     }

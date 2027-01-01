@@ -397,42 +397,20 @@ std::vector<uint8_t> load_vocab(const string& model, WorkloadHints& hints, bool 
     return classes;
 }
 
-// Only regular A0 W4 generation opts into approximate routing. Controls,
-// custom maps, check modes and mixedbit retain their original contract.
-DecodePolicy routes_for(const string& workload, bool oak_text, bool narrow) {
-    if (workload == "agent") return {.38f,.42f,2.5f,.14f,.035f,true,false,9,.02f,true};
-    // Tune both prompt and verification routes for the resident text worker.
-    // In particular, too much local bias loses short code identifiers.
-    if (oak_text) {
-        // Long Q8 trades local panels for KV. Favor the remaining GPU0
-        // experts during verification without biasing bulk prefill.
-        if (workload == "code") {
-            // Keep more of the cold and resident tails for short identifiers.
-            if (!narrow) return {.28f,.32f,4,.12f,.035f,true};
-            return {.32f,.38f,4,.15f,.01f,true};
-        }
-        if (workload == "math") return {.30f,.34f,3,.13f,.035f,true,false,9,.02f};
-        if (workload == "zh") {
-            if (!narrow) return {.31f,.32f,5,.12f,.035f,true,true,10,.012f};
-            return {.27f,.30f,5,.15f,.01f,true,true,10,.012f};
-        }
-        if (workload == "en") {
-            if (!narrow) return {.34f,.38f,4,.14f,.05f,true,true,8,.02f};
-            return {.30f,.32f,4,.13f,.04f,true,true,10,.02f};
-        }
-    }
-    if (workload == "code") return {.35f,.42f,4,.15f,.045f,true};
-    if (workload == "math") return {.28f,.32f,4,.14f,.035f,true,false,10,.018f};
-    if (workload == "zh") return {.25f,.30f,5,.12f,.035f,true,true};
-    if (workload == "en") return {.30f,.32f,4,.12f,.035f,true,true,8};
+// Keep decode MoE routing exact (zero bias, zero pruning, all 16 slots
+// unrestricted) while enabling all lossless systems fast paths (mapped
+// router, matrix MLA, graphs, VII pacing, Engram lookahead).
+DecodePolicy routes_for(const string& workload) {
+    if (workload == "agent") return {0.f,0.f,2.5f,0.f,0.f,true,false,routes,0.f,true};
+    if (workload == "code" || workload == "math" || workload == "zh" || workload == "en")
+        return {0.f,0.f,4.f,0.f,0.f,true,false,routes,0.f,false};
     return {};
 }
 
-DecodePolicy policy_for(const string& workload, bool oak_text = false, bool narrow = false) {
-    auto policy = routes_for(workload,oak_text,narrow);
+DecodePolicy policy_for(const string& workload) {
+    auto policy = routes_for(workload);
     if (workload == "en") policy.draft_mode = runtime::DraftMode::en;
     if (workload == "zh") policy.draft_mode = runtime::DraftMode::zh;
-    policy.auto_prune = workload == "code" ? .25f : workload == "math" ? .15f : 0.f;
     return policy;
 }
 
@@ -662,7 +640,6 @@ int main(int argc, char** argv) try {
                                "agent.bin").string();
     }
     const char* backbone = std::getenv("HY4_BACKBONE");
-    if (!backbone && agent_fast) backbone = "fp6";
     if (backbone && string(backbone) != "off" && string(backbone) != "fp6")
         throw std::invalid_argument("HY4_BACKBONE: off | fp6");
     // Only the calibrated compact Agent profile opts in to FP6.
@@ -891,25 +868,15 @@ int main(int argc, char** argv) try {
                     // path by hardware and live length, not a template token.
                     const bool long_agent = agent_mode && oak_text && ids.size() >= 2048;
                     workload = long_agent ? "agent" : hints.classify(ids,words);
-                    opt.policy = policy_for(workload,oak_text,p.gpu_slots[0] < 1024);
+                    opt.policy = policy_for(workload);
                     opt.policy.agent_heat = agent_fast && long_agent;
                     opt.policy.pace_vii = pace_vii && long_agent;
                     opt.policy.agent_io = agent_io && long_agent;
                     opt.policy.agent_reuse = agent_reuse && long_agent;
                     if (long_agent) opt.draft_path = draft_path;
-                    // Let the VII carry more routes on expanded Z0 placements.
-                    // Keep the local bias on cached Agent follow-ups.
-                    const bool expanded = oak_text && cap == 4096 && p.z0_savings && p.fp6_savings &&
-                                          p.gpu_slots[0] >= 1024;
-                    if ((p.z0_savings && long_agent && !target.length()) ||
-                        (expanded && (workload == "zh" || workload == "math"))) {
-                        opt.policy.local = .12f;
-                        opt.policy.peer = .05f;
-                    }
                     // Agent on long DSA prefixes benefits from L65's wider proposals.
                     const bool prose = opt.policy.draft_mode != runtime::DraftMode::standard;
                     opt.wall_width = opt.span && oak_text && prose;
-                    if (expanded && prose) opt.policy.wide_warmup = 16;
                     // Graph captures are width-specific.
                     opt.policy.all_widths = oak_text && (agent_mode || opt.wall_width);
                 }

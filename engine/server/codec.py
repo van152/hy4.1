@@ -179,14 +179,14 @@ def sampling(data, *, chat_api):
 
     temp = number("temperature", .9 if preset else 0, 0, 2)
     require(temp == 0 or temp >= 1e-6, "Invalid temperature")
-    top_p = number("top_p", .95 if preset else 1, 1e-9, 1)
-    rep = number("repetition_penalty", 1.08 if preset else 1, .1, 2)
+    top_p = number("top_p", 1, 1e-9, 1)
+    rep = number("repetition_penalty", 1, .1, 2)
     presence = number("presence_penalty", 0, -2, 2)
     seed = data.get("seed")
     if seed is None:
         seed = secrets.randbits(64) if temp else 0
     require(type(seed) is int and -(1 << 63) <= seed < (1 << 64), "Invalid seed")
-    reserve = chat_api and preset and os.getenv("HY4_THINK_RESERVE", "1") == "1"
+    reserve = chat_api and preset and os.getenv("HY4_THINK_RESERVE", "0") == "1"
     return Sampling(temp, top_p, rep, presence, seed % (1 << 64), reserve)
 
 

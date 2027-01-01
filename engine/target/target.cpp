@@ -769,7 +769,7 @@ void Target::prefix_file(const char* path, const vector<int>& prompt, bool save)
         throw std::invalid_argument("prefix requires fresh A0 Q8 long text prefill");
     DeviceGuard guard;
     HY4_HIP(hipSetDevice(0));
-    std::unique_ptr<FILE,decltype(&std::fclose)> file(std::fopen(path,save ? "wbx" : "rb"),std::fclose);
+    std::unique_ptr<FILE,int(*)(FILE*)> file(std::fopen(path,save ? "wbx" : "rb"),&std::fclose);
     if (!file) throw std::runtime_error("cannot open prefix file");
     auto io = [&](void* p, size_t bytes) {
         if ((save ? std::fwrite(p,1,bytes,file.get()) : std::fread(p,1,bytes,file.get())) != bytes)

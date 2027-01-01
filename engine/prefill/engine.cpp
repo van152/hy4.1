@@ -32,7 +32,7 @@ bool use_turbo(Weights w, const Context& c, int first, int end, bool audit) {
 }
 int sparse_keys() {
     const char* arg = std::getenv("HY4_PP_DSA");
-    if (!arg) return 0; // choose by batch size
+    if (!arg) return 2048; // full DSA top-2048 by default
     if (!std::strcmp(arg,"2048")) return 2048;
     if (!std::strcmp(arg,"1024")) return 1024;
     if (!std::strcmp(arg,"512")) return 512;
@@ -120,10 +120,12 @@ struct Engine::Impl {
           memory(w,k,lo,hi,{},dispatch.scratch()), history(session.history) {
         w.packed_scratch = splits.p;
         // Standalone FFN uses packed FP8 inputs; lookahead instead needs
-        // a 16-query, 512-key K/V tile alongside half as many FFN rows.
+        // an 8-query x 2048-key (or 16-query x 1024-key) K/V tile alongside
+        // half as many FFN rows.
         constexpr int ffn_half = device_rows*(width+experts+2*dim);
         static_assert(8*MiB+2*ffn_half*sizeof(float) <= phase_floats*sizeof(float));
-        static_assert(16*512*(576+512)/2+ffn_half <= phase_floats);
+        static_assert(8*2048*(576+512)/2+ffn_half <= phase_floats);
+        static_assert(16*1024*(576+512)/2+ffn_half <= phase_floats);
         if (k > device_rows && (!turbo || mode == Policy::stream))
             throw std::invalid_argument("large chunks require turbo Q8 with CPU cold");
     }
@@ -316,7 +318,7 @@ struct Engine::Impl {
         split(r,tick,projections);
     }
 
-    void attention(const Run& r, int i, int row, bool wide_batch, LastRow* last) {
+    void attention(const Run& r, int i, int row, LastRow* last) {
         auto p = prefix(i);
         auto hc = hyper(r,p+"hc_attn_layer.hc_pre.hc_",false,row);
         rms(hc.mixed,w.bf(p+"input_layernorm.weight",width),width,width,r.k,r.s);
@@ -326,8 +328,7 @@ struct Engine::Impl {
             Run tile = r;
             tile.k = std::min(tile_rows_max,r.k-off);
             tile.pos += off;
-            int budget = sparse ? sparse : (wide_batch ? 512 : 2048);
-            attend(tile,i,off+tile.k == r.k ? last : nullptr,row+off,budget);
+            attend(tile,i,off+tile.k == r.k ? last : nullptr,row+off,sparse);
         }
         if (audit) {
             sync(r.s);
@@ -496,10 +497,10 @@ struct Engine::Impl {
             }
         }
         const char* pipe = std::getenv("HY4_PP_PIPE");
-        // Keep the reference MLA path (short tiles or large sparse budgets)
-        // out of the overlapping arena. Profiling fences serialize the stages.
+        // Sparse attention tiles <=34 MiB in the phase arena at 512/1024/2048 keys,
+        // fitting alongside the 26 MiB FFN half. Profiling fences serialize stages.
         const bool overlap = (!pipe || !std::strcmp(pipe,"1")) && turbo && !profile && !last &&
-                             (!sparse || sparse == 512) && k >= 2*device_rows-tile_rows/2;
+                             k >= 2*device_rows-tile_rows/2;
         Run a = r, b = r;
         a.k = std::min(k,device_rows);
         b.pos += a.k;
@@ -521,7 +522,7 @@ struct Engine::Impl {
                 if (!row) acquire();
                 memory.apply(tile,i,streams.p+row*4*width,false,row);
             }
-            attention(tile,i,row,true,nullptr);
+            attention(tile,i,row,nullptr);
             if (gate_ahead) {
                 float* router = shared_base(tile.k)+tile.k*width;
                 staged_hc = prepare_mlp(tile,i,row,router,router+tile.k*experts);
@@ -538,13 +539,13 @@ struct Engine::Impl {
                 ahead();
             }
             if (!overlap || !i) {
-                attention(r,i,0,k >= device_rows,last);
+                attention(r,i,0,last);
                 mlp(r,i,0,k >= device_rows,sweep,{},last != nullptr);
                 continue;
             }
             // A(i), B(i), A(i+1), ... in strictly causal order per layer.
             // Only the native equal-half path can issue Engram one half at a time.
-            if (!primed) attention(a,i,0,true,nullptr);
+            if (!primed) attention(a,i,0,nullptr);
             mlp(a,i,0,true,false,[&] { prepare_next(b,i,a.k); },false,primed ? staged_hc : HC{});
             // dispatch.run() fenced the second H2D on the owner stream. It is now
             // safe for the next host producer to reuse both halves.

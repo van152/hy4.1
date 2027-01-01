@@ -10,6 +10,7 @@ param(
     [switch]$NoVerifyFusion,
     [switch]$UseHugePages,
     [switch]$Vision,
+    [switch]$Lora,
     [switch]$NoLora,
     [ValidatePattern('\A(?:/[a-zA-Z0-9_.-]+)+\z')][string]$RemoteRoot
 )
@@ -17,10 +18,10 @@ $ErrorActionPreference = "Stop"
 $forward = "127.0.0.1:${Port}:127.0.0.1:${Port}"
 $root = "/run/media/oak/10C65D94C65D7B44/hy4flashinfar"
 if (-not $RemoteRoot) { $RemoteRoot = $root }
-$python = "/mnt/z/aiproject/hy4-infra/.ref/l81/src/.venv/bin/python"
-# LoRRR r3 refusal-removal LoRA (layers 8..35, 84 projections; strength 1.25 baked in).
+$python = "$root/.venv/bin/python"
+# Optional LoRRR r3 adapter (off by default: untested on high-reasoning and degrades thinking).
 $lora = "/mnt/z/llmmodel/hy4.1/Hy4.1-flash-INT4-oMLX-g64-LORRR-PEFT"
-$adapter = if ($NoLora) { "-u HY4_LORA" } else { "HY4_LORA=$lora" }
+$adapter = if ($Lora -and -not $NoLora) { "HY4_LORA=$lora" } else { "-u HY4_LORA" }
 # Run a bounded smoke under the SSH session leader instead of detaching a timeout under flock.
 if ($TimeoutSeconds) { $deadline = "timeout -k 5s $TimeoutSeconds " } else { $deadline = "" }
 if ($Vision) {

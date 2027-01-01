@@ -8,9 +8,10 @@
 
 > **历史基线：L80b。** `main` 是持续演进的研究代码，不是打包发布版。`SCOREBOARD.md`、`HANDOFF.md`、`docs/MORNING-QUICKSTART.md` 描述的是 L0–L28 阶段，属于历史资料，不代表当前运行时。
 
-## 采样与实战复盘（2027-01-01，L105）
+## 质量债清偿与采样复盘（2027-01-01，L105–L106）
 
-[为什么改了温度仍按贪心解码？](docs/agent/L105-sampling-postmortem.md) 记录了接口放宽后参数丢失的提交、无需 GPU 的复现方法，以及如何区分思考复读、工具重复调用和输出预算耗尽。下方 L101 / L102 是旧策略的固定回放，不是采样版实战结果。
+- [L106 · 偿还 L82–L102 有损加速质量债与 llama.cpp 对照](docs/agent/L106-quality-rebalance.md)：对照 `llama.cpp` 排除了引擎权重/模板疑云，并系统清偿了五项有损加速债——`Q2_K` GPU 精度误差降 4×、默认主干由 `fp6` 改回原生 `FP8`、prefill 默认恢复全量 `DSA=2048`（8-query 分片保住 `pipe=1`，6.2K 仅 +83 ms）、解码恢复 100% 精确路由（DFly2.1 接受率从 37% 恢复至 ~78%，解码 24–33 tok/s，仍比 `llama.cpp` 快 5–10×）、对齐官方 `0.9/1.0/1.0` 采样并默认关闭强制合思考与 LoRA。
+- [L105 · 为什么改了温度仍按贪心解码？](docs/agent/L105-sampling-postmortem.md) 记录了接口放宽后参数丢失的提交与无需 GPU 的复现方法。下方 L101 / L102 是旧激进路由（丢弃 ~63% 解码路由 + FP6 + DSA=512）的历史速度极限记录，不代表当前健康默认。
 
 ## 性能回放基线（2026-12-31，L101 / L102）
 
@@ -90,8 +91,8 @@ curl -sS http://127.0.0.1:8080/v1/chat/completions \
 明确关闭思考的请求返回 HTTP 400。DSH 的 Hy4 模型仅声明 `high: high`。
 温度 0 只选择贪心解码，不跳过思考；输出预算包含思考，需要为正文留足空间。
 
-**逐请求采样（Chat / Messages）。** `HY4_AGENT=1` 省略温度时默认
-`temperature=0.9, top_p=0.95, repetition_penalty=1.08`，各字段可单独覆盖。
+**逐请求采样（Chat / Messages）。** `HY4_AGENT=1` 省略温度时默认对齐官方 `generation_config.json`：
+`temperature=0.9, top_p=1.0, repetition_penalty=1.0`，各字段可单独覆盖。
 显式给出温度时，其余默认值恢复为 `top_p=1, repetition_penalty=1, presence_penalty=0`；
 因此只传 `temperature=0` 就能对照原始贪心路径。非 Agent 请求默认贪心。
 `HY4_THINK_SAMPLING=0` 仅关闭隐式预设；`HY4_DRAFT=check` 不允许采样。
@@ -105,15 +106,13 @@ curl -sS http://127.0.0.1:8080/v1/chat/completions \
 - `seed` 接受有符号或无符号 64 位整数。随机数按输出位置取用，拒绝的草稿不消耗后续随机数；
   不保证不同路由、浮点内核或前缀缓存下的 logits 一致。采样禁用近似接受和同义词救回，
   不改变路由策略，不伪造 EOS 或追加用户消息。诊断统计 `head_bytes` 仅计解码验证行。
-- **回答预留仅用于自动预设的 Chat。** 上下文裁剪后的输出上限 N ≥ 512 时，预留
-  `min(N//3, 2048)` 个正文/工具 token；若仍在思考，则在预留区前强制选择一次
-  `</think:opensource>`（计入 N），按正常 KV 路径继续生成。不会截取或重写已发布流；
-  不保证正文一定能在 N 内结束。用 `HY4_THINK_RESERVE=0` 或显式温度关闭该约束。
+- **回答预留默认关闭（`HY4_THINK_RESERVE=0`）。** 若显式设置 `HY4_THINK_RESERVE=1`，
+  在自动预设的 Chat 且 N ≥ 512 时预留 `min(N//3, 2048)` token 并在预留区前强制插入
+  `</think:opensource>`（注意强行截断思考可能将未完思维链泄入正文）。
   Messages 沿用客户端的 thinking budget，不套用预留。日志 `think_capped=1` 表示实际触发。
 
-Windows 在独立分支工作树上测试时可用
-`control/start_gguf_agent.ps1 -NoLora -RemoteRoot /home/oak/hy4dbg/spec-sampling`。
-权重仍取自主仓库。默认路径与 LoRA 保持原行为；启动前应先确认旧服务已退出、端口及锁空闲。
+Windows 启动器 `control/start_gguf_agent.ps1` 默认使用仓库 `.venv/bin/python` 且**不加载 LoRA**（需加载时显式传 `-Lora`）；
+在独立分支工作树测试时可配合 `-RemoteRoot <path>`。启动前请确认旧服务已退出、端口及锁空闲。
 
 直接 CLI 冒烟（旧的 9–10 核受限启动器，30 秒上限含装载）：
 
@@ -138,6 +137,9 @@ bin/hy4-engine --help
 |`HY4_GRAPH=0`|关闭文本快速路径的 HIP 图捕获。|
 |`HY4_TOPOLOGY=A0\|B25`|选择 GPU/CPU 专家放置；默认 A0。|
 |`HY4_KV=q8_0\|bf16\|fp32`|KV 缓存格式；服务默认 `q8_0`。|
+|`HY4_BACKBONE=off\|fp6`|L1–41 注意力主干权重格式；默认 `off`（原生 FP8），`fp6` 仅作显式 opt-in。|
+|`HY4_PP_DSA=2048\|1024\|512`|预填充稀疏注意力键数；默认 `2048`（全量）。|
+|`HY4_PP_COLD` / `HY4_PP_TAIL`|预填充专家尾剪枝上限；短提示/增量轮默认 `0/0`（精确），2K 批量块默认 `0.20/0.25`（`rare=0`）。|
 |`HY4_BASE_SLOTS=1210,5458`|限定两卡专家槽位；仅用于受控对照，装载后请核对实际槽数与常驻字节。|
 |`HY4_COLD_FORMAT=mixedbit`|可选的 CPU 冷缓存有损格式；还需 `HY4_COLD_CACHE` 指向已审计的 sidecar。|
 
@@ -154,7 +156,7 @@ bin/hy4-engine --help
 |`scripts/`|快速基准、Agent 基准与遥测上报。|
 |`control/`、`deploy/`|GPU 守卫、启动/恢复辅助脚本，以及默认禁用的 systemd 模板。|
 |`docs/`|[模型规格](docs/model_spec.md)与历史 [L28 运行手册](docs/MORNING-QUICKSTART.md)。|
-|[docs/agent/](docs/agent/README.md)|原生 GGUF Agent 实验记录、环境、回放与回归检查（L82–L102）。|
+|[docs/agent/](docs/agent/README.md)|原生 GGUF Agent 实验记录、环境、回放与质量重平衡（L82–L106）。|
 |[docs/research/](docs/research/README.md)|审计、研究笔记、Agent 复盘与逐请求计时。|
 |`SCOREBOARD.md`、`HANDOFF.md`、`GRAVEYARD.md`|历史成绩、交接说明与已知陷阱；请对照当前分支与硬件核实。|
 |`Makefile`、`scripts/check_python.py`|离线仓库检查；`make check` 不需要 GPU 或模型。|
@@ -162,8 +164,8 @@ bin/hy4-engine --help
 ## 仓库检查
 
 ```bash
-make check          # Python 与 shell 语法检查，不需要 GPU/模型
-make check-native   # 原生 CPU 装载/解码/KV/档位检查（需要 Linux 工具链）
+make check          # Python/shell 语法 + 采样单元测试，不需要 GPU/模型
+make check-native   # 原生 Agent/路由/冷专家/压缩放置 CPU 检查（需要 Linux 工具链）
 ```
 
 在 Windows/NTFS 检出上可执行位可能丢失；请用 `bash` 运行包装脚本，或执行 `chmod +x bin/hy4-engine bin/hy4-server scripts/*.sh`。如果 Git 只报告权限位变化，`git config core.filemode false` 适用于这类检出。

@@ -1,6 +1,6 @@
 # Hy4.1 原生 GGUF Agent 实验记录
 
-这里按实验编号收录 L82–L105。各文中的构建、运行命令均从**仓库根目录**执行。性能回放见 [L102 验证结论](L102-agent-closeout.md)，生成质量和真实工具调用见 [L105 采样复盘](L105-sampling-postmortem.md)。
+这里按实验编号收录 L82–L106。各文中的构建、运行命令均从**仓库根目录**执行。历史速度极限见 [L102 验证结论](L102-agent-closeout.md)，采样接口修复见 [L105 采样复盘](L105-sampling-postmortem.md)，**当前健康默认与质量债清偿见 [L106 质量重平衡](L106-quality-rebalance.md)**。
 
 ## 常用入口
 
@@ -48,9 +48,10 @@
 - [L103 · RTX 2060 远程视觉塔（E 节点）](L103-vision-rtx2060.md)：`--vision` 默认 `auto` 探测笔记本 2060，探测不到回退本地 CPU 塔；`--vision-url off` 强制本地。
 - [L104 · DSH 接入视觉 Hy4 与 2060 FP16 混合精度](L104-dsh-vision.md)：DSH 新增 `hy4-oak` 渠道（文本+图片）、移除千问；`start_gguf_agent.ps1 -Vision` 以 204800 容量启动视觉 worker；2060 默认 FP16 混合精度（2.04 GiB）。
 
-## L105 · 采样与真实工具调用
+## L105–L106 · 采样修复与质量债清偿
 
-- [为什么改了温度，Hy4 仍按贪心解码？](L105-sampling-postmortem.md) · [实测数据](../../control/ledger/spec-sampling.json)。
+- [L105 · 为什么改了温度，Hy4 仍按贪心解码？](L105-sampling-postmortem.md) · [实测数据](../../control/ledger/spec-sampling.json)。
+- [L106 · 偿还 L82–L102 有损加速质量债与 llama.cpp 对照](L106-quality-rebalance.md)：`Q2_K` FP32 查表修复（误差降 4×）、恢复默认 FP8 主干与 `DSA=2048`（8-query 分片保住 `pipe=1`）、解码恢复 100% 精确路由（DFly 接受率 37% → 78%）、对齐官方 `0.9/1.0/1.0` 采样并默认关闭强制合思考与 LoRA。
 
 ## 文件边界
 

@@ -139,46 +139,46 @@ struct Layer {
     float bias[experts];
     int slot[3][experts];
 
-    // A second cap on the remaining mass also reduces VII and local work.
-    // Never discard an individually protected route, even on an all-hot row.
-    static void trim(float* gains, float cap, float keep_gain) {
+    // Single-pass tail pruning matching prefill/dispatch.cpp: spend up to
+    // `cold` mass on host misses, then up to `max(cold, tail)` cumulative
+    // mass across remaining routes, rescaling surviving gains once. Never
+    // drop a route carrying >= keep_gain of the row's mass or the top route.
+    void prune_tail(const int* ids, float* gains, float cold, float tail, float keep_gain) const {
+        if (!(cold > 0.f) && !(tail > 0.f)) return;
         int order[routes];
         std::iota(order,order+routes,0);
         std::sort(order,order+routes,[&](int a,int b) {
             return gains[a] == gains[b] ? a < b : gains[a] < gains[b];
         });
-        float total = std::accumulate(gains,gains+routes,0.f), drop = 0;
-        if (!(total > 0)) return;
-        for (auto j : order) {
-            if (drop+gains[j] > cap*total || gains[j] >= keep_gain*total) break;
-            drop += gains[j];
-            gains[j] = 0;
-        }
-        for (int j = 0; j < routes; ++j) gains[j] *= total/(total-drop);
-    }
-
-    // choose() emits expert-ID order, not descending gain. Credit both GPUs
-    // first, then keep the strongest CPU routes until both limits hold.
-    void prune(const int* ids, float* gains, float budget, float keep_gain) const {
-        int cold[routes], count = 0;
-        float total = 0, kept = 0;
-        for (int j = 0; j < routes; ++j) {
-            total += gains[j];
-            if (slot[cpu][ids[j]] < 0) kept += gains[j];
-            else cold[count++] = j;
-        }
-        std::sort(cold,cold+count,[&](int a, int b) {
-            return gains[a] == gains[b] ? a < b : gains[a] > gains[b];
-        });
-        const float floor = total*(1.f-budget);
+        const float total = std::accumulate(gains,gains+routes,0.f);
+        if (!(total > 0.f)) return;
         const float protect = total*keep_gain;
-        int i = 0;
-        while (i < count && (kept == 0.f || kept < floor || gains[cold[i]] >= protect))
-            kept += gains[cold[i++]];
-        if (i == count) return;
-        while (i < count) gains[cold[i++]] = 0.f;
-        const float scale = total/kept;
-        for (int j = 0; j < routes; ++j) gains[j] *= scale;
+        const int strongest = order[routes-1];
+        float drop = 0.f;
+        if (cold > 0.f) {
+            const float limit = total*cold;
+            for (int j : order) {
+                if (j == strongest || gains[j] >= protect) break;
+                if (slot[cpu][ids[j]] < 0) continue;
+                if (drop+gains[j] > limit) break;
+                drop += gains[j];
+                gains[j] = 0.f;
+            }
+        }
+        if (tail > 0.f) {
+            const float limit = total*std::max(cold,tail);
+            for (int j : order) {
+                if (gains[j] == 0.f) continue;
+                if (j == strongest || gains[j] >= protect) break;
+                if (drop+gains[j] > limit) break;
+                drop += gains[j];
+                gains[j] = 0.f;
+            }
+        }
+        if (drop > 0.f) {
+            const float scale = total/(total-drop);
+            for (int j = 0; j < routes; ++j) gains[j] *= scale;
+        }
     }
 };
 
@@ -207,7 +207,7 @@ struct Routing::Impl {
     const bool explicit_rank = std::getenv("HY4_COLD_RANK") || std::getenv("HY4_SKETCH");
     const bool explicit_prune = std::getenv("HY4_COLD_PRUNE");
     const float budget = route_fraction("HY4_COLD_PRUNE",0.f,true);
-    const float keep_gain = route_fraction("HY4_COLD_KEEP_GAIN",1.f);
+    const float keep_gain = route_fraction("HY4_COLD_KEEP_GAIN",.10f);
     Layer map[layers];
     ColdDispatch cold[layers];
     vector<ExpertView> table;
@@ -434,22 +434,25 @@ struct Routing::Impl {
         if (fast && !explicit_prune) prune = scope->policy.cold;
         // Loader overrides already modified the device logits / downloaded bias.
         // Otherwise use the current profile without freezing Model::morph.
+        const float reuse = fast && !explicit_bias && !explicit_rank ? scope->policy.reuse : 0.f;
+        const bool apply_bias = fast && !explicit_bias &&
+                                (scope->policy.local != 0.f || scope->policy.peer != 0.f || reuse != 0.f);
         float adjusted[experts];
         auto bias = m.bias;
-        if (fast && !explicit_bias) {
+        if (apply_bias) {
             for (int i = 0; i < experts; ++i)
                 adjusted[i] = m.bias[i] + (m.slot[0][i] >= 0 ? scope->policy.local :
                                            m.slot[1][i] >= 0 ? scope->policy.peer : 0.f);
             bias = adjusted;
         }
-        const float reuse = fast && !explicit_bias && !explicit_rank ? scope->policy.reuse : 0.f;
+        const int keep = fast ? scope->policy.unrestricted : routes;
+        const int* resident_mask = fast && !explicit_rank && keep < routes ? m.slot[cpu] : nullptr;
         bool seen[experts]{};
         for (int b = 0; b < r.k; ++b) {
             select_routes(router+b*experts,bias,ids+b*routes,gains+b*routes,
-                          fast && !explicit_rank ? m.slot[cpu] : nullptr,fast,
-                          fast ? scope->policy.unrestricted : routes);
-            if (prune) m.prune(ids+b*routes,gains+b*routes,prune,keep_gain);
-            if (tail) m.trim(gains+b*routes,tail,keep_gain);
+                          resident_mask,fast,keep);
+            if (prune > 0.f || tail > 0.f)
+                m.prune_tail(ids+b*routes,gains+b*routes,prune,tail,keep_gain);
             if (reuse && b+1 < r.k) {
                 // No lookahead across the verifier: only earlier, surviving
                 // routes can have already paid for a panel in this tile.

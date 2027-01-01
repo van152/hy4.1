@@ -71,9 +71,9 @@ inline bool rescue(const runtime::HybridPlan& plan, const Round& r, int j,
 
 struct DecodePolicy {
     float cold = 0, tail = 0, row_ms = 4;
-    float local = .12f, peer = .035f;
+    float local = 0, peer = 0;
     bool fast = false, phrase = false;
-    int unrestricted = 12;
+    int unrestricted = routes;
     float reuse = 0;
     bool agent = false, all_widths = false;
     float auto_prune = 0;
@@ -83,13 +83,13 @@ struct DecodePolicy {
     bool pace_vii = false;
     bool agent_io = false, agent_reuse = false;
 
-    // A turn may end reasoning in the middle of a verified block. Adjust
-    // subsequent routing only, never on a rejected draft or the prompt.
+    // A turn may end reasoning in the middle of a verified block. Clear
+    // reasoning-phase state once </think> commits; never on a rejected
+    // draft or the prompt, and keep exact routing untouched.
     void committed(const int* ids, int n) {
         constexpr int end_think = 120030;
         if (!agent_heat || std::find(ids,ids+n,end_think) == ids+n) return;
-        local = .11f; peer = .05f; cold = .28f; tail = .32f;
-        unrestricted = 12; reuse = 0;
+        reuse = 0;
         agent_heat = false;
     }
 };

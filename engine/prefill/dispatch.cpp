@@ -232,11 +232,12 @@ struct Dispatch::Impl {
         cold::GatePolicy gate;
         float cold, tail, rare;
     };
-    Limits normal{cold::prefill_policy(),budget("HY4_PP_COLD",.30f),
-                  budget("HY4_PP_TAIL",.40f),budget("HY4_PP_RARE",0.f)};
-    // Large W4/Q8 prefill only. Leave the short-prompt route budget alone.
+    Limits normal{cold::prefill_policy(),budget("HY4_PP_COLD",0.f),
+                  budget("HY4_PP_TAIL",0.f),budget("HY4_PP_RARE",0.f)};
+    // Large W4/Q8 prefill: mild tail pruning with zero rare-route drop and
+    // >=10% route protection. Set HY4_PP_COLD=0 HY4_PP_TAIL=0 for exact.
     Limits bulk{std::getenv("HY4_PP_GATE") ? normal.gate : cold::GatePolicy{41,7},
-                budget("HY4_PP_COLD",.54f),budget("HY4_PP_TAIL",.60f),budget("HY4_PP_RARE",.16f)};
+                budget("HY4_PP_COLD",.20f),budget("HY4_PP_TAIL",.25f),budget("HY4_PP_RARE",0.f)};
     bool trace = std::getenv("HY4_PP_TRACE") || std::getenv("HY4_PP_PROFILE");
     static int resident_tile(bool turbo, Policy mode) {
 #ifdef HY4_TURBO_HIP

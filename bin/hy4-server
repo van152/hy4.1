@@ -49,9 +49,14 @@ HY4_AGENT_OPT=0 restores the previous native path; HY4_AGENT_CONTINUE=0
 keeps canonical bulk-tile history. --model overrides HY4_MODEL, then MODEL.
 HY4_SERVER_STATS=1 logs per-turn decode counters to stderr (no token IDs).
 Chat/Messages: temperature, top_p, repetition_penalty, presence_penalty, seed.
-HY4_AGENT=1 with no temperature defaults to 0.9/0.95/1.08.
+HY4_AGENT=1 with no temperature defaults to 0.9/1.0/1.0 (official generation_config.json).
 HY4_THINK_SAMPLING=0 disables the preset. Explicit temperature=0 alone is greedy.
-HY4_THINK_RESERVE=0 disables the automatic Chat answer reservation (N>=512).
+HY4_THINK_RESERVE=1 opts in to automatic Chat answer reservation (default 0).
+HY4_BACKBONE=off|fp6 selects native FP8 (default off) or opt-in FP6 attention weights.
+HY4_PP_DSA=2048|1024|512 sets prefill sparse attention keys (default 2048).
+Decode routing is exact by default (0 bias, 0 pruning, 16/16 unrestricted);
+short/incremental prefill (<1024 rows) is exact by default (0/0/0), and bulk prefill
+uses mild tail pruning (0.20/0.25, rare 0; set HY4_PP_COLD=0 HY4_PP_TAIL=0 for exact).
 selected_routes / active_routes: GPU0, VII, CPU after placement bias, before / after pruning.
 draft_hits / draft_rows: pure DFly acceptance excluding history splices and relaxed rounds.
 Profile changes via POST /v1/expert-profile require explicit opt-in.
