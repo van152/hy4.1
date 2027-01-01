@@ -13,7 +13,7 @@ pwsh -NoProfile -File ./control/start_gguf_agent.ps1
 DSH → 设置 → 模型 → 自定义模型 API：
 
 - Provider ID：`hy4-oak`；协议：OpenAI Chat Completions（不是 Responses）。
-- Base URL：`http://127.0.0.1:18941/v1`；如需填写密钥，用占位值 `local-only`，不要填写真实密钥。
+- Base URL：`http://127.0.0.1:18941/v1`；本地免密，只声明 `high`。参见 [DSH 配置示例](L104-dsh-vision.md)，文本服务使用 `input: [text]`。
 - 模型 ID：`hy4.1-flash-gsq-rco`；仅文本，含输出总窗口 204800，建议单次输出上限至少 4096，推理等级 high。工具定义使用 function + JSON Schema。
 - 单独验证：`Invoke-RestMethod http://127.0.0.1:18941/v1/models`。可为不同调用方指定不同的 `X-Hy-Session`，缺省同属 default；前缀还需逐 ID 匹配，并且推理等级、端点、profile epoch 一致。不要将它当做多租户隔离或认证。
 
@@ -21,7 +21,7 @@ DSH → 设置 → 模型 → 自定义模型 API：
 
 ## 路径与开关
 
-- 仅 A0、12 核、原生 GGUF、serve-text、Q8 KV、stack、code profile、容量 >131072、HY4_AGENT=1 且未另给 profile 文件时启用。实际思考任务还要求 prompt 至少 2048 个 token 且以开启思考标志结束。
+- 仅 A0、12 核、原生 GGUF、serve-text、Q8 KV、stack、code profile、容量 >131072、HY4_AGENT=1 且未另给 profile 文件时启用。所有请求均以思考开始；长 Agent 路径按完整提示长度（至少 2048 个 token）选择，不再检查末尾的模式标记。
 - 稠密骨干默认 FP6，专家保持原 GGUF 字节流；Z0 关闭。自动配置 2048 行预填充，矩阵投影从 K=2 开始，减少 128 MiB 规划余量，保留每卡 768 MiB 的 READY 硬检查。已提交的思考结束标志才会触发更保守的输出路由；未接受的草稿不触发。没有放松投机验收条件。
 - 只复用精确匹配的已确认 ID，按 4 行索引组回退，至少重算末行。小于等于 128 行的 Agent 末段由已有验证路径处理。设备端快照追踪最近一轮，主存另留一个 16.875 MiB 初始窗口，供长分支后回退，不保存全量 KV。取消请求回到 0。
 - 这是吞吐优化路径，不保证与每轮重新预填充的结果逐 token 相同。FP6、专家筛选、分块和 KV 续接都会影响生成。加 `-Canonical`（HY4_AGENT_CONTINUE=0）恢复整块历史；加 `-Baseline`（HY4_AGENT_OPT=0）恢复旧原生 Agent 路径。HY4_BACKBONE=off 可单独关闭 FP6。

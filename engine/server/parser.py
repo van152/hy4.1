@@ -59,7 +59,7 @@ class Parser:
                "value": (END_VALUE,), "between": (KEY, END_CALL), "closed": ()}
 
     def __init__(self, chat):
-        self.state = "reasoning_content" if chat.effort == "high" else "content"
+        self.state = "reasoning_content"
         self.schemas = chat.schemas
         self.stops = chat.stops
         self.stop_sequence = None

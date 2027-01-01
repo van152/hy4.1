@@ -80,15 +80,20 @@ HY4_SAFE_CORES=12 bin/hy4-server --model "$MODEL" --vision --max-ctx 32768 --for
 
 curl -sS http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"Hy4.1-flash-INT4","messages":[{"role":"user","content":"你好"}],"temperature":0,"max_tokens":8}'
+  -d '{"model":"Hy4.1-flash-INT4","messages":[{"role":"user","content":"你好"}],"reasoning_effort":"high","max_tokens":4096}'
 ```
 
 服务默认只监听回环地址，单序列，**没有鉴权**——不要对公网暴露。支持的路由包括 `/v1/chat/completions`、`/v1/messages`、`/v1/models`、`/health/live`、`/health/ready`。包装脚本默认超时 120 秒；`--forever` 供人工值守的服务关闭超时。
 
-**逐请求采样（Chat / Messages）。** `HY4_AGENT=1` 的思考请求省略温度时默认
+**仅保留高思考模式。** Chat 省略 `reasoning_effort` 或指定 `high`，Messages 省略 `thinking`
+或指定 `{"type":"enabled","budget_tokens":...}`（正整数且小于 `max_tokens`）。
+明确关闭思考的请求返回 HTTP 400。DSH 的 Hy4 模型仅声明 `high: high`。
+温度 0 只选择贪心解码，不跳过思考；输出预算包含思考，需要为正文留足空间。
+
+**逐请求采样（Chat / Messages）。** `HY4_AGENT=1` 省略温度时默认
 `temperature=0.6, top_p=0.95, repetition_penalty=1.08`，各字段可单独覆盖。
 显式给出温度时，其余默认值恢复为 `top_p=1, repetition_penalty=1, presence_penalty=0`；
-因此只传 `temperature=0` 就能对照原始贪心路径。不思考或非 Agent 请求默认贪心。
+因此只传 `temperature=0` 就能对照原始贪心路径。非 Agent 请求默认贪心。
 `HY4_THINK_SAMPLING=0` 仅关闭隐式预设；`HY4_DRAFT=check` 不允许采样。
 原生程序与 Python 服务需一起更新，旧 worker 不支持采样时会返回 400，不会静默忽略。
 

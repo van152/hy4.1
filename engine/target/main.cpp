@@ -887,20 +887,21 @@ int main(int argc, char** argv) try {
                 string workload = "control";
                 if (const char* input = std::getenv("HY4_PRE_NORM")) opt.pre_norm = string(input) == "1";
                 if (stack) {
-                    // DSA depends on the live prefix, not the reserved KV capacity.
-                    const bool thinking = agent_mode && oak_text && ids.size() >= 2048 && ids.back() == 120029;
-                    workload = thinking ? "agent" : hints.classify(ids,words);
+                    // All served turns start in reasoning. Choose the long Agent
+                    // path by hardware and live length, not a template token.
+                    const bool long_agent = agent_mode && oak_text && ids.size() >= 2048;
+                    workload = long_agent ? "agent" : hints.classify(ids,words);
                     opt.policy = policy_for(workload,oak_text,p.gpu_slots[0] < 1024);
-                    opt.policy.agent_heat = agent_fast && thinking;
-                    opt.policy.pace_vii = pace_vii && thinking;
-                    opt.policy.agent_io = agent_io && thinking;
-                    opt.policy.agent_reuse = agent_reuse && thinking;
-                    if (thinking) opt.draft_path = draft_path;
+                    opt.policy.agent_heat = agent_fast && long_agent;
+                    opt.policy.pace_vii = pace_vii && long_agent;
+                    opt.policy.agent_io = agent_io && long_agent;
+                    opt.policy.agent_reuse = agent_reuse && long_agent;
+                    if (long_agent) opt.draft_path = draft_path;
                     // Let the VII carry more routes on expanded Z0 placements.
                     // Keep the local bias on cached Agent follow-ups.
                     const bool expanded = oak_text && cap == 4096 && p.z0_savings && p.fp6_savings &&
                                           p.gpu_slots[0] >= 1024;
-                    if ((p.z0_savings && thinking && !target.length()) ||
+                    if ((p.z0_savings && long_agent && !target.length()) ||
                         (expanded && (workload == "zh" || workload == "math"))) {
                         opt.policy.local = .12f;
                         opt.policy.peer = .05f;
@@ -909,7 +910,7 @@ int main(int argc, char** argv) try {
                     const bool prose = opt.policy.draft_mode != runtime::DraftMode::standard;
                     opt.wall_width = opt.span && oak_text && prose;
                     if (expanded && prose) opt.policy.wide_warmup = 16;
-                    // Graph captures are width-specific, not thinking-specific.
+                    // Graph captures are width-specific.
                     opt.policy.all_widths = oak_text && (agent_mode || opt.wall_width);
                 }
                 opt.margin = margin;

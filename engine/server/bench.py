@@ -8,6 +8,7 @@ from time import perf_counter
 
 from .backend import PROFILES, Worker
 from .codec import EOS, HyCodec, parse
+from .parser import Parser
 from .sse_probe import MODEL, PROMPTS as SPEED_PROMPTS
 
 # Same Fib, LIS, quadratic and Rayleigh prompts; allow the answers to finish.
@@ -28,7 +29,7 @@ HARD = {
 
 
 async def turn(worker, codec, domain, limit):
-    chat = parse(dict(model=MODEL, max_tokens=limit, reasoning_effort="no_think",
+    chat = parse(dict(model=MODEL, max_tokens=limit, temperature=0,
                       messages=[dict(role="user", content=PROMPTS[domain])]), MODEL)
     prompt = codec.encode(chat)
     if len(prompt) + limit > worker.capacity:
@@ -46,13 +47,21 @@ async def turn(worker, codec, domain, limit):
     start = perf_counter()
     await worker.run(prompt, limit, False, consume)
     end = perf_counter()
-    text = b"".join(codec.piece(t) for t in output if t != EOS).decode(errors="replace")
-    if len(output) < 2 or not text.strip():
+    if len(output) < 2:
         raise RuntimeError("not enough output to measure")
+    parser = Parser(chat)
+    for token in output:
+        if token != EOS:
+            parser.feed(codec.piece(token))
+    _, finish, message = parser.finish("stop" if output[-1] == EOS else "length")
+    text = message["content"]
+    thinking_chars = len(message.get("reasoning_content", ""))
+    if not text.strip() and not (finish == "length" and thinking_chars):
+        raise RuntimeError("empty model output")
     label = {"code": "Fib", "math": "Math"}.get(domain, domain.upper())
     return dict(profile=worker.profile, case=label + str(limit),
                 input_tokens=len(prompt), output_tokens=len(output),
-                finish="stop" if output[-1] == EOS else "length", ttft_ms=round(1000*(first-start), 2),
+                finish=finish, thinking_chars=thinking_chars, ttft_ms=round(1000*(first-start), 2),
                 post_first_tok_s=round((len(output)-1)/(end-first), 2),
                 e2e_tok_s=round(len(output)/(end-start), 2), text=text)
 

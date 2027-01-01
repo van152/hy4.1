@@ -5,8 +5,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from .backend import Worker
-from .codec import EOS, Invalid, Sampling, parse
+from .codec import END_THINK, EOS, Invalid, Sampling, parse
 from .messages import parse_messages
+from .parser import Parser
 
 
 class Requests(unittest.TestCase):
@@ -33,9 +34,42 @@ class Requests(unittest.TestCase):
         for s in self.both(temperature=.42, top_p=.83, repetition_penalty=1.02,
                            presence_penalty=-.3, seed=-1):
             self.assertEqual(s, Sampling(.42, .83, 1.02, -.3, 2**64-1))
-        self.assertFalse(parse_messages(self.data, "local").sampling.active)
+        self.assertEqual(parse_messages(dict(self.data, seed=123), "local").sampling, messages)
         with patch.dict(os.environ, HY4_DRAFT="check"):
             self.assertFalse(parse(self.data, "local").sampling.active)
+
+    def test_only_high(self):
+        for adapter in (parse, parse_messages):
+            chat = adapter(dict(self.data, temperature=0), "local")
+            self.assertEqual(chat.effort, "high")
+            self.assertIsNone(chat.thinking_budget)
+            parser = Parser(chat)
+            self.assertEqual(parser.feed(b"plan"), [{"reasoning_content": "plan"}])
+            self.assertEqual(parser.feed(END_THINK.encode() + b"answer"), [{"content": "answer"}])
+            _, reason, message = parser.finish("stop")
+            self.assertEqual((reason, message["content"]), ("stop", "answer"))
+        for effort in ("low", "medium", "high", "xhigh", "max", "persistent"):
+            self.assertEqual(parse(dict(self.data, reasoning_effort=effort), "local").effort, "high")
+        # Omitting previous reasoning is not a switch for the current turn.
+        chat = parse(dict(self.data, chat_template_kwargs={"preserved_thinking": False}), "local")
+        self.assertFalse(chat.template["preserved_thinking"])
+        self.assertEqual(chat.effort, "high")
+        budgeted = parse_messages(dict(self.data, thinking=dict(type="enabled", budget_tokens=3)), "local")
+        self.assertEqual((budgeted.effort, budgeted.thinking_budget), ("high", 3))
+
+    def test_disabled_rejected(self):
+        for effort in ("no_think", "off", "none", "minimal"):
+            for fields in (dict(reasoning_effort=effort), dict(reasoning={"effort": effort}),
+                           dict(reasoning_effort="high", chat_template_kwargs={"reasoning_effort": effort})):
+                with self.subTest(fields=fields), self.assertRaises(Invalid):
+                    parse(dict(self.data, **fields), "local")
+        for fields in (dict(reasoning={"enabled": False}), dict(enable_thinking=False),
+                       dict(chat_template_kwargs={"enable_thinking": False}), dict(thinking={"type": "disabled"})):
+            with self.subTest(fields=fields), self.assertRaises(Invalid):
+                parse(dict(self.data, **fields), "local")
+        for thinking in (dict(type="disabled"), dict(type="enabled"), dict(type="enabled", budget_tokens=8)):
+            with self.subTest(thinking=thinking), self.assertRaises(Invalid):
+                parse_messages(dict(self.data, thinking=thinking), "local")
 
     def test_invalid(self):
         for key, value in (("temperature", True), ("temperature", float("nan")),

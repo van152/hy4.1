@@ -1,6 +1,6 @@
 """Single-sequence Hy4.1 Chat / Messages (one inline PNG/JPEG, 1 MiB JSON; 2 MiB for >128K text) on 127.0.0.1. On oak-direct use
 bin/hy4-server defaults to a guarded W4 code worker (use --vision for images). Reuse
-requires the same trusted X-Hy-Session header and reasoning_effort.
+requires the same trusted X-Hy-Session header, endpoint and profile epoch. Both APIs use high reasoning.
 With --profile NAME --allow-profile-morph, POST {"profile":"zh"} as JSON to /v1/expert-profile
 between requests to replace the resident profile (invalidates prefix reuse).
 """

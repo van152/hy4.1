@@ -49,7 +49,8 @@ def encode(root, corpus):
                 if isinstance(prompt, str):
                     ids = bpe(prompt)
                 else:
-                    # Explicit no-think chat turns, without a system prefix.
+                    # Fixed historical corpus: completed assistant turns have
+                    # no recorded reasoning. These are not generation prompts.
                     ids = []
                     for i, part in enumerate(prompt):
                         ids.extend([120000, *bpe(("user", "assistant")[i % 2]), 120001])

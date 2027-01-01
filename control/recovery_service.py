@@ -50,7 +50,7 @@ def requests(port, model):
     parts = [dict(type="image_url", image_url=dict(url=url)), dict(type="text", text="Color?")]
     for content in ("Say hello", parts):
         payload["messages"][0]["content"] = content
-        chat = call("/v1/chat/completions", dict(payload, reasoning_effort="no_think"))
+        chat = call("/v1/chat/completions", payload)
         require(chat["object"] == "chat.completion" and chat["choices"][0]["finish_reason"] in ("length", "stop")
                 and 0 < chat["usage"]["completion_tokens"] <= 2, "missing Chat terminal")
 
@@ -58,7 +58,7 @@ def requests(port, model):
 async def session(worker, index, reuse):
     prompt = [48, 25, 3477, 341, 269, 8778, 299, 12749]*10 + [2472+index]
     output = []
-    domain = (f"test{index}".encode(), "no_think")
+    domain = (f"test{index}".encode(), "high")
 
     async def consume(cached, ids):
         require(64 <= cached < len(prompt) if reuse else cached == 0, "bad prefix reuse")

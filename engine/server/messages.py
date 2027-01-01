@@ -100,23 +100,22 @@ def parse_messages(data, model, *, vision=True):
         functions.append(dict(type="function", function=fn))
     choice = data.get("tool_choice", {"type": "auto" if tools else "none"})
     fields(choice, "type")
-    thinking = data.get("thinking", {"type": "disabled"})
-    fields(thinking, "type budget_tokens")
-    mode = thinking.get("type")
-    budget = thinking.get("budget_tokens")
     limit = data.get("max_tokens")
     stops = data.get("stop_sequences", [])
     require(type(limit) is int and isinstance(stops, list), "Expected max_tokens and list stops")
-    require((mode == "disabled" and "budget_tokens" not in thinking) or
-            (mode == "enabled" and type(budget) is int and 0 < budget < limit),
-            "Invalid thinking mode or budget")
+    budget = None
+    if "thinking" in data:
+        thinking = data["thinking"]
+        fields(thinking, "type budget_tokens")
+        require(thinking.get("type") == "enabled", "Thinking is required; omit thinking or use enabled")
+        budget = thinking.get("budget_tokens")
+        require(type(budget) is int and 0 < budget < limit, "Invalid thinking budget")
     chat = parse(dict(model=data.get("model"), messages=messages, max_tokens=limit,
                       tools=functions, tool_choice=choice.get("type"), stop=stops,
                       temperature=data.get("temperature"), top_p=data.get("top_p"),
                       repetition_penalty=data.get("repetition_penalty"),
                       presence_penalty=data.get("presence_penalty"), seed=data.get("seed"),
-                      stream=data.get("stream", False),
-                      reasoning_effort="high" if budget else "no_think"), model, vision=vision, chat_api=False)
+                      stream=data.get("stream", False)), model, vision=vision, chat_api=False)
     chat.thinking_budget = budget
     return chat
 

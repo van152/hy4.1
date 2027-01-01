@@ -163,10 +163,10 @@ class Sampling:
         return self.temperature > 0 or self.repetition_penalty != 1 or self.presence_penalty != 0
 
 
-def sampling(data, effort, *, chat_api):
+def sampling(data, *, chat_api):
     # Preserve greedy benchmarks, explicit temperature=0 and diagnostic
-    # serial comparisons. Only the Agent thinking preset opts in by default.
-    preset = (effort == "high" and data.get("temperature") is None
+    # serial comparisons. Only Agent requests opt in by default.
+    preset = (data.get("temperature") is None
               and os.getenv("HY4_AGENT") == "1" and os.getenv("HY4_DRAFT") != "check"
               and os.getenv("HY4_THINK_SAMPLING", "1") == "1")
 
@@ -228,14 +228,6 @@ def validate_schema(schema):
         raise Invalid("Invalid tool schema") from exc
 
 
-def _normalize_effort(val):
-    if val is None or val in ("none", "off", "minimal", "no_think"):
-        return "no_think"
-    if val in ("low", "medium", "high", "xhigh", "max", "persistent"):
-        return "high"
-    raise Invalid(f"Unsupported reasoning_effort: {val}")
-
-
 def parse(data, model, *, vision=True, chat_api=True):
     require(isinstance(data, dict), "Expected a JSON object")
     req_model = data.get("model")
@@ -248,15 +240,24 @@ def parse(data, model, *, vision=True, chat_api=True):
     usage = opts.get("include_usage", False)
     require(type(stream) is bool and type(usage) is bool,
             "Invalid streaming options")
-    kwargs = dict(data.get("chat_template_kwargs") or {})
+    kwargs = data.get("chat_template_kwargs") or {}
     require(isinstance(kwargs, dict), "Invalid chat_template_kwargs")
-    raw_effort = data.get("reasoning_effort")
-    if raw_effort is None and isinstance(data.get("reasoning"), dict):
-        raw_effort = data["reasoning"].get("effort")
-    if raw_effort is None:
-        raw_effort = kwargs.get("reasoning_effort", "high")
-    effort = _normalize_effort(raw_effort)
-    kwargs.pop("reasoning_effort", None)
+    kwargs = dict(kwargs)
+    # The checkpoint has a single supported generation mode. Validate every
+    # spelling so a conflicting nested override cannot be silently ignored.
+    reasoning = data.get("reasoning")
+    if reasoning is None:
+        reasoning = {}
+    require(isinstance(reasoning, dict), "Invalid reasoning")
+    for value in (data.get("reasoning_effort"), reasoning.get("effort"), kwargs.pop("reasoning_effort", None)):
+        require(value in (None, "low", "medium", "high", "xhigh", "max", "persistent"),
+                "Thinking is required; use reasoning_effort=high or omit it")
+    require(kwargs.pop("enable_thinking", True) is True and data.get("enable_thinking", True) is True
+            and reasoning.get("enabled", True) is True, "Thinking is required")
+    if "thinking" in data:
+        thinking = data["thinking"]
+        require(thinking is True or (isinstance(thinking, dict) and thinking.get("type") == "enabled"),
+                "Thinking is required; use reasoning_effort=high or omit it")
     if "preserved_thinking" in kwargs:
         require(type(kwargs["preserved_thinking"]) is bool, "Invalid preserved_thinking")
     # The checkpoint otherwise drops earlier reasoning when tools are
@@ -303,10 +304,10 @@ def parse(data, model, *, vision=True, chat_api=True):
     if choice == "none":
         tools, schemas = [], {}
     images = []
-    template = dict(kwargs, reasoning_effort=effort, tools=tools,
+    template = dict(kwargs, reasoning_effort="high", tools=tools,
                     messages=messages(data.get("messages"), images, vision), add_generation_prompt=True)
     return Chat(template, schemas, limit, tuple(stops), stream, usage, images[0] if images else None,
-                sampling=sampling(data, effort, chat_api=chat_api))
+                sampling=sampling(data, chat_api=chat_api))
 
 
 def byte_alphabet():
@@ -347,8 +348,7 @@ class HyCodec:
             text = self.template.render(**chat.template)
         except (TemplateError, TypeError, ValueError) as exc:
             raise Invalid("Invalid chat template input") from exc
-        expected = THINK if chat.effort == "high" else THINK+END_THINK
-        require(text.endswith(expected), "Missing Hy generation prompt")
+        require(text.endswith(THINK), "Expected an open Hy thinking prompt")
         encoded = self.tokenizer.encode(text, add_special_tokens=False)
         ids = list(getattr(encoded, "ids", encoded))
         require(ids and all(0 <= t < 120832 and t not in (120002, 120124) for t in ids)

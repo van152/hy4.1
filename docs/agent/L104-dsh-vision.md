@@ -6,16 +6,14 @@
 
 ## DSH 渠道（`~/.dsh/profiles/desktop/cordis.patch.yml`）
 
-`llm-pi-ai.providers` 新增 `hy4-oak`，删除了 `qianwen-token-plan-personal`；
-`~/.dsh/.credentials.yaml` 的 `refs` 删除 `QIANWEN_TOKEN_PLAN_PERSONAL_KEY`，
-新增 `HY4_OAK_KEY: local-only`（服务无鉴权，只为满足 pi-ai 的 key 检查）。
-修改前备份为同目录 `*.bak-before-hy4-20270101-004437`。DSH 的 `dsh-hmr`
-监听 `cordis.patch.yml`，写入后热重组，无需重启（若下拉列表未刷新，重启 DSH）。
+下面是更新后的 `hy4-oak` 配置示例：回环服务无鉴权，不需要设置 API Key。
+仅在启用视觉 worker 时声明图片输入；纯文本服务使用 `input: [text]`。
 
 ```yaml
       hy4-oak:
         displayName: "Hy4.1 Flash (本地)"
-        apiKeyEnv: HY4_OAK_KEY
+        headers:
+          Authorization: "None"
         api: openai-completions
         baseURL: http://127.0.0.1:18941/v1
         compat:
@@ -31,19 +29,15 @@
             contextWindow: 204800
             maxTokens: 8192
             reasoningEfforts:
-              off: no_think
               high: high
 ```
 
-- 协议：OpenAI Chat Completions；`reasoningEffort` 为 `off` 时发送
-  `reasoning_effort: no_think`，为 `high` 时发送 `high`（服务端其余等级都归一到
-  high）。`thinkingFormat` 用 `openai` 而不是 `deepseek`，因为服务端只读
-  `reasoning_effort`，不识别 `thinking: {type: disabled}`。
+- 协议：OpenAI Chat Completions，`thinkingFormat: openai`，仅 `high`。
+  省略推理等级也会启用思考，显式关闭会返回 400。
 - 图片：声明 `input: [text, image]`。服务端只接受**每个请求一张**内联
   PNG/JPEG（`data:` URL、`detail=auto`）；同一会话中出现第二张图或历史里保留
   旧图时，引擎会返回 400。DSH 默认的 `maxRequestImageBytes` 上限（每图约 1 MiB
   原始字节）落在服务端 4 MiB JSON 预算内。
-- 凭据引用 `HY4_OAK_KEY` 写在 `.credentials.yaml` 的 `refs`，与其它本地渠道一致。
 
 ## 带视觉 Hy4 worker（主仓库）
 
@@ -105,7 +99,6 @@ bash bin/hy4-server --model var/Hy4.1-GSQ-RCO --vision \
   `finish_reason=tool_calls`、参数精确为 `{"path":"engine/server/parser.py"}`，
   usage `196/49/245`。
 - 96×64 PNG 图片请求：2.6 s 返回“红色、蓝色。”，经 2060 FP16 远程塔编码。
-- 文本 `no_think` 非流式：1.3 s 返回“2（在常规十进制算术下，1+1=2）。”。
 
 ## 已知边界
 

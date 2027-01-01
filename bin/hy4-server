@@ -26,7 +26,8 @@ Profiled W4 text: Q8_0 KV, device greedy, span DFly, SWA graphs (HY4_GRAPH=0 opt
 HY4_DRAFT=auto|always|off: causal bypass, no bypass, or same-residency serial.
 HY4_DRAFT=check with --text-only verifies every emitted ID against a fresh K1
 pass on the same load (no prefix reuse; not for benchmarking TTFT).
-HY4_AGENT=1 opts Q8 text thinking turns (>=2048 prompt tokens, any named profile)
+Chat and Messages always use high reasoning. Explicit opt-outs return HTTP 400.
+HY4_AGENT=1 opts Q8 text turns (>=2048 prompt tokens, any named profile)
 into matrix attention and a faster routed expert policy. Per-width graphs also
 apply to short fast-path text turns; HY4_GRAPH=0 disables graph capture.
 Native GGUF: --text-only --max-ctx 204800 --profile code with HY4_AGENT=1
@@ -48,7 +49,7 @@ HY4_AGENT_OPT=0 restores the previous native path; HY4_AGENT_CONTINUE=0
 keeps canonical bulk-tile history. --model overrides HY4_MODEL, then MODEL.
 HY4_SERVER_STATS=1 logs per-turn decode counters to stderr (no token IDs).
 Chat/Messages: temperature, top_p, repetition_penalty, presence_penalty, seed.
-HY4_AGENT=1 thinking with no temperature defaults to 0.6/0.95/1.08.
+HY4_AGENT=1 with no temperature defaults to 0.6/0.95/1.08.
 HY4_THINK_SAMPLING=0 disables the preset. Explicit temperature=0 alone is greedy.
 HY4_THINK_RESERVE=0 disables the automatic Chat answer reservation (N>=512).
 selected_routes / active_routes: GPU0, VII, CPU after placement bias, before / after pruning.
