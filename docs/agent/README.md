@@ -1,6 +1,6 @@
 # Hy4.1 原生 GGUF Agent 实验记录
 
-这里按实验编号收录 L82–L102。各文中的构建、运行命令均从**仓库根目录**执行。先看 [L102 验证结论](L102-agent-closeout.md)，再按需查阅具体实验。
+这里按实验编号收录 L82–L105。各文中的构建、运行命令均从**仓库根目录**执行。性能回放见 [L102 验证结论](L102-agent-closeout.md)，生成质量和真实工具调用见 [L105 采样复盘](L105-sampling-postmortem.md)。
 
 ## 常用入口
 
@@ -47,6 +47,10 @@
 
 - [L103 · RTX 2060 远程视觉塔（E 节点）](L103-vision-rtx2060.md)：`--vision` 默认 `auto` 探测笔记本 2060，探测不到回退本地 CPU 塔；`--vision-url off` 强制本地。
 - [L104 · DSH 接入视觉 Hy4 与 2060 FP16 混合精度](L104-dsh-vision.md)：DSH 新增 `hy4-oak` 渠道（文本+图片）、移除千问；`start_gguf_agent.ps1 -Vision` 以 204800 容量启动视觉 worker；2060 默认 FP16 混合精度（2.04 GiB）。
+
+## L105 · 采样与真实工具调用
+
+- [为什么改了温度，Hy4 仍按贪心解码？](L105-sampling-postmortem.md) · [实测数据](../../control/ledger/spec-sampling.json)。
 
 ## 文件边界
 
