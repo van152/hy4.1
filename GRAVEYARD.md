@@ -2,6 +2,16 @@
 
 Record disproven hypotheses and dead ends here with exact measurements so nobody repeats them.
 
+## 2027-01-01 — Separate lexical loops, tool loops and budget exhaustion
+
+On oak, exact nucleus sampling alone did not guarantee a final answer. The 200K
+GGUF Agent, high, no LoRA, seed 42, 36-token prompt ran to 4,096 tokens with
+no repeated 64-character thought substring and no visible answer. A separate
+DSH run with LoRA repeated successful file calls across eight completed steps
+without a runaway repeated thought substring. Neither supports blaming the
+quantizer or LoRA alone. Measure tool progress, visible output and finish reason
+alongside text repetition. See [sampling ledger](control/ledger/spec-sampling.json).
+
 ## L0 — Hy4.1-flash-INT4, 2026-12-25
 
 - Do not plan for 10 DSA / 32 SWA or individual expert keys. All 132 headers match the index: 12 compressed indexers, 30 wide SWA blocks and 41 fused expert sets (76,611,059,712 bytes including scales). Engram config 2/12/22/32 maps to keys 1/11/21/31.

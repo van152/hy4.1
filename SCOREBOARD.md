@@ -1,5 +1,10 @@
 # hy4-infra Scoreboard
 
+**2027-01-01 / fix/spec-sampling (oak, candidate only).** Real DSH headless, read-only
+G: exploration on 200K-capacity GSQ-RCO without LoRA: 3 and 7 requests, 12 successful
+tool calls, natural final stops, native weighted decode **83.45 / 69.71 tok/s**.
+These are two different tasks, not a speedup comparison. [Conditions and limits](control/ledger/spec-sampling.json).
+
 > **Current main: L80b** (`0735185`, merged in `96d11df`). Rows below are historical L0–L28 campaigns.
 > Self-reported L80 baseline (brief values, raw per-round logs still pending audit): 4K FP6+Z0
 > `1610/4150` peak **74.40 tok/s** (second round **64.33**); five scenarios ZH 52.87 / EN 54.45 /

@@ -1,0 +1,171 @@
+{
+  "date": "2027-01-01",
+  "host": "oak",
+  "base": "0f2ace6",
+  "conditions": "A0 12 cores 0-11, OMP_NUM_THREADS=12, gpu.lock, Q8 KV, text-only, code profile, high, HY4_AGENT=1. Decode rates exclude prefill and use native decoded / decode_us. Not end-to-end throughput.",
+  "short_ab": {
+    "prompt": "G:\\ 如何做到 2060 开核的 分析分析",
+    "capacity": 4096,
+    "prompt_tokens": 36,
+    "max_tokens": 1536,
+    "lora": false,
+    "build": "sampling candidate before reserved-ID and answer-budget changes",
+    "rows": [
+      {
+        "model": "INT4",
+        "temperature": 0,
+        "top_p": 1,
+        "repetition_penalty": 1,
+        "seed": null,
+        "decoded": 1535,
+        "accepted": 616,
+        "verify_rows": 1924,
+        "head_bytes_per_row": 8,
+        "decode_tok_s": 32.68,
+        "thought_chars": 4286,
+        "max_occurrences_64_chars": 1,
+        "visible_chars": 0,
+        "finish": "length"
+      },
+      {
+        "model": "INT4",
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "repetition_penalty": 1.08,
+        "seed": 42,
+        "decoded": 1535,
+        "accepted": 627,
+        "verify_rows": 2007,
+        "head_bytes_per_row": 16,
+        "decode_tok_s": 32.39,
+        "thought_chars": 2608,
+        "max_occurrences_64_chars": 1,
+        "visible_chars": 0,
+        "finish": "length"
+      },
+      {
+        "model": "GSQ-RCO Q3_K_S",
+        "temperature": 0,
+        "top_p": 1,
+        "repetition_penalty": 1,
+        "seed": null,
+        "decoded": 1535,
+        "accepted": 631,
+        "verify_rows": 2008,
+        "head_bytes_per_row": 8,
+        "decode_tok_s": 31.7,
+        "thought_chars": 2399,
+        "max_occurrences_64_chars": 1,
+        "visible_chars": 0,
+        "finish": "length"
+      },
+      {
+        "model": "GSQ-RCO Q3_K_S",
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "repetition_penalty": 1.08,
+        "seed": 42,
+        "decoded": 1535,
+        "accepted": 561,
+        "verify_rows": 1953,
+        "head_bytes_per_row": 16,
+        "decode_tok_s": 30.07,
+        "thought_chars": 2330,
+        "max_occurrences_64_chars": 1,
+        "visible_chars": 62,
+        "finish": "length"
+      }
+    ],
+    "limitations": "One run per cell. No exact repeated 64-char substring in these samples; all hit the length limit. Different resident slots. Cannot infer quantization causality."
+  },
+  "dsh": {
+    "build": "c379b5b",
+    "runner": "DSH Desktop 0.4.0-rc.2 headless, read-only, OpenAI Chat streaming, real tools",
+    "capacity": 204800,
+    "model": "GSQ-RCO Q3_K_S, FP6 backbone",
+    "sampling": [
+      0.6,
+      0.95,
+      1.08
+    ],
+    "lora_on": "Guided task stopped manually after 8 completed steps repeating successful file queries. Not a controlled LoRA attribution.",
+    "lora_off": [
+      {
+        "task": "G: directory + manifest, bounded tools",
+        "calls": 3,
+        "output": 2715,
+        "decoded": 2712,
+        "us": 32498640,
+        "max_head_bytes_per_row": 16,
+        "tok_s": 83.45,
+        "tools": 3,
+        "final_prompt": 7250,
+        "final_cached": 7092,
+        "finish": "stop"
+      },
+      {
+        "task": "G: open-ended inspection, file names not supplied",
+        "calls": 7,
+        "output": 1841,
+        "decoded": 1834,
+        "us": 26309362,
+        "max_head_bytes_per_row": 16,
+        "tok_s": 69.71,
+        "tools": 9,
+        "final_prompt": 40004,
+        "final_cached": 39988,
+        "finish": "stop"
+      }
+    ]
+  },
+  "answer_reserve": {
+    "test": "Same short_ab prompt, high, seed 42, temperature omitted, 204800 capacity, no LoRA, 4096 max_tokens",
+    "before": {
+      "build": "c379b5b",
+      "visible_chars": 0,
+      "thought_chars": 12703,
+      "finish": "length"
+    },
+    "after": {
+      "build": "7e696a6",
+      "visible_chars": 2509,
+      "thought_chars": 9034,
+      "think_limit": 2730,
+      "think_capped": 1,
+      "finish": "length"
+    },
+    "note": "Single samples; final output still truncated. Same seed does not guarantee identical logits."
+  },
+  "final_dsh": {
+    "build": "7e696a6",
+    "task": "Repeat guided read-only G: inspection, high, no LoRA, 200K",
+    "calls": 3,
+    "output": 1142,
+    "decoded": 1139,
+    "us": 12957547,
+    "max_head_bytes_per_row": 16,
+    "tok_s": 87.9,
+    "tools": 2,
+    "final_prompt": 6429,
+    "final_cached": 6268,
+    "finish": "stop",
+    "think_capped": [
+      0,
+      0,
+      0
+    ],
+    "wall_server_s": 24.07,
+    "tools_verified": [
+      "glob(*)",
+      "read(nvuu-stick.json,1..8)"
+    ]
+  },
+  "checks": [
+    "make check (45 Python files + shell syntax)",
+    "make -C engine/target -j9 agent-check",
+    "python -B -m unittest -v engine.server.test_sampling",
+    "check_sampling (gfx1201 + gfx906; CPU reference, nonfinite suffix, reserved IDs)",
+    "PowerShell mocked argv: 5 variants",
+    "Chat + Messages: invalid top_p=1.5 gives 400 then both return 7 for 3+4"
+  ]
+}
