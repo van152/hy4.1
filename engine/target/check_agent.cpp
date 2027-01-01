@@ -485,6 +485,14 @@ static void check_sampled_prefix() {
         for (int i = 0; i < 128; ++i)
             assert(out.tokens[i] == (opt.sampling.draw(i) < .5 ? 11 : 12));
     }
+    for (int limit : {1, 3, 14, 95, 96, 97}) {
+        Fixture f{0,8};
+        opt.think_limit = limit;
+        auto out = drive(f,{120029},128,draft,opt);
+        assert(out.think_capped && f.length() == 128 && out.tokens.size() == 128);
+        for (int i = 0; i < 128; ++i)
+            assert(out.tokens[i] == (i == limit ? 120030 : opt.sampling.draw(i) < .5 ? 11 : 12));
+    }
 }
 
 int main() {

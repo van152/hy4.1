@@ -973,6 +973,8 @@ int main(int argc, char** argv) try {
                               << R"(,"top_p":)" << opt.sampling.top_p
                               << R"(,"repetition_penalty":)" << opt.sampling.repetition
                               << R"(,"presence_penalty":)" << opt.sampling.presence
+                              << R"(,"think_limit":)" << opt.think_limit
+                              << R"(,"think_capped":)" << int(result.think_capped)
                               << R"(,"head_bytes":)" << head_bytes
                               << R"(,"serial_checked":)" << (check_worker ? result.tokens.size() : 0)
                               << R"(,"rounds":)" << result.rounds.size() << R"(,"verify_rows":)" << rows

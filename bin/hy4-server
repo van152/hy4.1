@@ -50,6 +50,7 @@ HY4_SERVER_STATS=1 logs per-turn decode counters to stderr (no token IDs).
 Chat/Messages: temperature, top_p, repetition_penalty, presence_penalty, seed.
 HY4_AGENT=1 thinking with no temperature defaults to 0.6/0.95/1.08.
 HY4_THINK_SAMPLING=0 disables the preset. Explicit temperature=0 alone is greedy.
+HY4_THINK_RESERVE=0 disables the automatic Chat answer reservation (N>=512).
 selected_routes / active_routes: GPU0, VII, CPU after placement bias, before / after pruning.
 draft_hits / draft_rows: pure DFly acceptance excluding history splices and relaxed rounds.
 Profile changes via POST /v1/expert-profile require explicit opt-in.

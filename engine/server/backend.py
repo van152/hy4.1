@@ -147,7 +147,7 @@ class Worker:
         prefix = ()
         if sampling and sampling.active:
             prefix = ("sample", sampling.temperature, sampling.top_p, sampling.repetition_penalty,
-                      sampling.presence_penalty, sampling.seed)
+                      sampling.presence_penalty, sampling.seed, sampling.think_limit(limit))
         if isinstance(prompt, ImagePrompt):
             if reuse or not self.vision:
                 raise RuntimeError("Image protocol mismatch")

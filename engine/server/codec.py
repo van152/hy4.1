@@ -149,13 +149,21 @@ class Sampling:
     repetition_penalty: float = 1
     presence_penalty: float = 0
     seed: int = 0
+    reserve_answer: bool = False
+
+    def think_limit(self, limit):
+        # Applies after the context clamp. One slot for the closing tag,
+        # the rest of the reservation for actual model output.
+        if self.reserve_answer and limit >= 512:
+            return limit - min(limit//3, 2048) - 1
+        return 0
 
     @property
     def active(self):
         return self.temperature > 0 or self.repetition_penalty != 1 or self.presence_penalty != 0
 
 
-def sampling(data, effort):
+def sampling(data, effort, *, chat_api):
     # Preserve greedy benchmarks, explicit temperature=0 and diagnostic
     # serial comparisons. Only the Agent thinking preset opts in by default.
     preset = (effort == "high" and data.get("temperature") is None
@@ -178,7 +186,8 @@ def sampling(data, effort):
     if seed is None:
         seed = secrets.randbits(64) if temp else 0
     require(type(seed) is int and -(1 << 63) <= seed < (1 << 64), "Invalid seed")
-    return Sampling(temp, top_p, rep, presence, seed % (1 << 64))
+    reserve = chat_api and preset and os.getenv("HY4_THINK_RESERVE", "1") == "1"
+    return Sampling(temp, top_p, rep, presence, seed % (1 << 64), reserve)
 
 
 @dataclass
@@ -227,7 +236,7 @@ def _normalize_effort(val):
     raise Invalid(f"Unsupported reasoning_effort: {val}")
 
 
-def parse(data, model, *, vision=True):
+def parse(data, model, *, vision=True, chat_api=True):
     require(isinstance(data, dict), "Expected a JSON object")
     req_model = data.get("model")
     require(isinstance(req_model, str) and req_model.lower() in (model.lower(), "hy4.1-flash-int4", "hy4-flash"),
@@ -297,7 +306,7 @@ def parse(data, model, *, vision=True):
     template = dict(kwargs, reasoning_effort=effort, tools=tools,
                     messages=messages(data.get("messages"), images, vision), add_generation_prompt=True)
     return Chat(template, schemas, limit, tuple(stops), stream, usage, images[0] if images else None,
-                sampling=sampling(data, effort))
+                sampling=sampling(data, effort, chat_api=chat_api))
 
 
 def byte_alphabet():

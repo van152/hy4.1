@@ -95,7 +95,16 @@ curl -sS http://127.0.0.1:8080/v1/chat/completions \
   两种惩罚均可与温度 0 组合。Messages 的惩罚与 `seed` 是本地扩展。
 - `seed` 接受有符号或无符号 64 位整数。随机数按输出位置取用，拒绝的草稿不消耗后续随机数；
   不保证不同路由、浮点内核或前缀缓存下的 logits 一致。采样禁用近似接受和同义词救回，
-  不改变路由策略，不伪造结束符或追加用户消息。诊断统计 `head_bytes` 仅计解码验证行。
+  不改变路由策略，不伪造 EOS 或追加用户消息。诊断统计 `head_bytes` 仅计解码验证行。
+- **回答预留仅用于自动预设的 Chat。** 上下文裁剪后的输出上限 N ≥ 512 时，预留
+  `min(N//3, 2048)` 个正文/工具 token；若仍在思考，则在预留区前强制选择一次
+  `</think:opensource>`（计入 N），按正常 KV 路径继续生成。不会截取或重写已发布流；
+  不保证正文一定能在 N 内结束。用 `HY4_THINK_RESERVE=0` 或显式温度关闭该约束。
+  Messages 沿用客户端的 thinking budget，不套用预留。日志 `think_capped=1` 表示实际触发。
+
+Windows 在独立分支工作树上测试时可用
+`control/start_gguf_agent.ps1 -NoLora -RemoteRoot /home/oak/hy4dbg/spec-sampling`。
+权重仍取自主仓库。默认路径与 LoRA 保持原行为；启动前应先确认旧服务已退出、端口及锁空闲。
 
 直接 CLI 冒烟（旧的 9–10 核受限启动器，30 秒上限含装载）：
 

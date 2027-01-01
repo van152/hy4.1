@@ -67,8 +67,9 @@ void serve(Backend& target, int capacity, Generate generate, std::istream& in, s
         if (line.rfind("sample ",0) == 0) {
             auto& s = options.sampling;
             req.ignore(7);
-            if (reference || !(req >> s.temperature >> s.top_p >> s.repetition >> s.presence >> s.seed)
-                    || !s.valid())
+            if (reference || !(req >> s.temperature >> s.top_p >> s.repetition >> s.presence
+                                   >> s.seed >> options.think_limit)
+                    || !s.valid() || options.think_limit < 0)
                 throw std::invalid_argument("bad worker sampling request");
             req >> std::ws;
         }
@@ -80,7 +81,7 @@ void serve(Backend& target, int capacity, Generate generate, std::istream& in, s
                 throw std::invalid_argument("invalid image request");
             req >> image.start >> image.height >> image.width >> count;
         } else req >> count >> reuse;
-        if (!req || count < 1 || count >= capacity ||
+        if (!req || count < 1 || count >= capacity || options.think_limit >= count ||
             (reuse != 0 && reuse != 1)) throw std::invalid_argument("worker request");
         std::vector<int> prompt;
         while (req >> id) {

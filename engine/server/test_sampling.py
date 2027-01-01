@@ -17,10 +17,17 @@ class Requests(unittest.TestCase):
         return (parse(data, "local").sampling,
                 parse_messages(dict(data, thinking=dict(type="enabled", budget_tokens=4)), "local").sampling)
 
-    @patch.dict(os.environ, HY4_AGENT="1", HY4_DRAFT="auto", HY4_THINK_SAMPLING="1")
+    @patch.dict(os.environ, HY4_AGENT="1", HY4_DRAFT="auto", HY4_THINK_SAMPLING="1", HY4_THINK_RESERVE="1")
     def test_defaults_and_overrides(self):
-        for s in self.both(seed=123):
-            self.assertEqual(s, Sampling(.6, .95, 1.08, 0, 123))
+        chat, messages = self.both(seed=123)
+        self.assertEqual(chat, Sampling(.6, .95, 1.08, 0, 123, True))
+        self.assertEqual(messages, Sampling(.6, .95, 1.08, 0, 123))
+        self.assertEqual(chat.think_limit(4096), 2730)
+        self.assertEqual(chat.think_limit(511), 0)
+        self.assertEqual(chat.think_limit(8192), 6143)
+        self.assertEqual(messages.think_limit(8192), 0)
+        with patch.dict(os.environ, HY4_THINK_RESERVE="0"):
+            self.assertEqual(self.both(seed=123)[0], messages)
         for s in self.both(temperature=0):
             self.assertFalse(s.active)
         for s in self.both(temperature=.42, top_p=.83, repetition_penalty=1.02,
@@ -60,4 +67,4 @@ class Wire(unittest.IsolatedAsyncioTestCase):
         for s in (Sampling(.6, .95, 1.08, .3, 42), Sampling()):
             replies = iter(["begin 0", f"block {EOS}", "done 2"])
             await worker.run([1, 2], 8, False, consume, s)
-        self.assertEqual(sent, ["sample 0.6 0.95 1.08 0.3 42 8 0 1 2", "go", "8 0 1 2", "go"])
+        self.assertEqual(sent, ["sample 0.6 0.95 1.08 0.3 42 0 8 0 1 2", "go", "8 0 1 2", "go"])

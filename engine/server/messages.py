@@ -116,7 +116,7 @@ def parse_messages(data, model, *, vision=True):
                       repetition_penalty=data.get("repetition_penalty"),
                       presence_penalty=data.get("presence_penalty"), seed=data.get("seed"),
                       stream=data.get("stream", False),
-                      reasoning_effort="high" if budget else "no_think"), model, vision=vision)
+                      reasoning_effort="high" if budget else "no_think"), model, vision=vision, chat_api=False)
     chat.thinking_budget = budget
     return chat
 

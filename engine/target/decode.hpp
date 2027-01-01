@@ -132,6 +132,7 @@ struct Generation {
     size_t gathered = 0, reused = 0;
     double prompt_io_wait_us = 0;
     bool cancelled = false;
+    bool think_capped = false;
 };
 
 std::vector<runtime::Piece> word_classes(const std::string& model);
@@ -140,6 +141,7 @@ using Draft = std::function<runtime::Proposal(int,const runtime::TargetPrefix&,d
 struct Options {
     DecodePolicy policy;
     Sampling sampling;
+    int think_limit = 0;
     runtime::DraftPath draft_path = runtime::DraftPath::direct;
     bool adaptive = true, pre_norm = false, audit = false, cascade = false, leaf_swap = false;
     // Called only after a complete append and rewind. Empty span = prefill
@@ -319,6 +321,9 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
     result.panel_bytes = target.cold_panel_bytes();
     auto& output = result.tokens;
     const auto& sampling = opt.sampling;
+    if (opt.think_limit && (!sampling.active() || opt.think_limit < 0 || opt.think_limit >= count ||
+                            prompt.back() != 120029))
+        throw std::invalid_argument("invalid reasoning budget");
     if (!sampling.valid() || (sampling.active() && (opt.audit || opt.trace_appends)))
         throw std::invalid_argument("invalid sampling or incompatible greedy audit");
     output.reserve(count);
@@ -541,6 +546,20 @@ Generation drive(Backend& target, const std::vector<int>& prompt, int count,
         // Proposals exclude EOS. The last emitted token (correction or
         // bonus) is the next pending anchor, not a cached input this round.
         r.committed = 1+plan.accepted(r.predictions.data());
+        // Budget is an explicit constraint on the *live* target path.
+        // Never edit an already-published block, or let a rejected suffix
+        // close reasoning. The closing token is the next pending anchor.
+        if (opt.think_limit) {
+            constexpr int close = 120030;
+            int j = opt.think_limit-int(output.size());
+            if (j >= 0 && j < r.committed && r.predictions[j] != eos &&
+                std::find(output.begin(),output.end(),close) == output.end() &&
+                std::find(r.predictions.begin(),r.predictions.begin()+j+1,close) == r.predictions.begin()+j+1) {
+                r.predictions[j] = close;
+                r.committed = j+1;
+                result.think_capped = true;
+            }
+        }
         if (phrase && rescue(plan,r,r.committed-1,scores,opt.words,opt.groups)) {
             r.rescued = true;
             r.relaxed = 1;
