@@ -2,6 +2,8 @@
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://mitnc.fyi/zh/)
 
+> **已归档（Archived · 2027-01-01）**：本项目已停止开发与维护。最终健康基线（L106，含全量质量债清偿、全套 CPU/GPU 回归测试通过及与 `llama.cpp` 对照复盘）已锁定在 `archive-2027-01-01` 标签。在 AMD RDNA4（如 RX 9070 XT）上部署 Hy4.1-flash 及大型 MoE 模型，建议直接使用支持 `expert_tiered` 动态热专家换入与 KV-loan 的 [Radiance Omni](https://github.com/rkcth/radiance-omni)。
+
 面向**异构双 AMD 工作站**的 **Hy4.1-flash** 单序列推理引擎：RX 9070 XT（`gfx1201`）+ Radeon VII（`gfx906`），冷 MoE 专家驻留 CPU 内存，Engram 查表由 NVMe 支撑。对外提供 OpenAI Chat Completions 与 Anthropic Messages API，支持 SSE 流式、工具调用与内联图片。
 
 > **原生 GGUF Agent（L82–L102，当前主线）。** 先读 [实验索引](docs/agent/README.md)、[模型准备](docs/agent/L82-native-gguf.md)、[DSH 环境](docs/agent/L83-agent.md) 与 [L102 验收记录](docs/agent/L102-agent-closeout.md)。原生路径直接读取原始 GGUF 专家块（Q2_K / Q3_K / IQ4_XS / Q4_K），不转成 W4。
