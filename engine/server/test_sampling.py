@@ -21,8 +21,8 @@ class Requests(unittest.TestCase):
     @patch.dict(os.environ, HY4_AGENT="1", HY4_DRAFT="auto", HY4_THINK_SAMPLING="1", HY4_THINK_RESERVE="1")
     def test_defaults_and_overrides(self):
         chat, messages = self.both(seed=123)
-        self.assertEqual(chat, Sampling(.6, .95, 1.08, 0, 123, True))
-        self.assertEqual(messages, Sampling(.6, .95, 1.08, 0, 123))
+        self.assertEqual(chat, Sampling(.9, .95, 1.08, 0, 123, True))
+        self.assertEqual(messages, Sampling(.9, .95, 1.08, 0, 123))
         self.assertEqual(chat.think_limit(4096), 2730)
         self.assertEqual(chat.think_limit(511), 0)
         self.assertEqual(chat.think_limit(8192), 6143)

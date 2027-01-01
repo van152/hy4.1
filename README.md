@@ -91,7 +91,7 @@ curl -sS http://127.0.0.1:8080/v1/chat/completions \
 温度 0 只选择贪心解码，不跳过思考；输出预算包含思考，需要为正文留足空间。
 
 **逐请求采样（Chat / Messages）。** `HY4_AGENT=1` 省略温度时默认
-`temperature=0.6, top_p=0.95, repetition_penalty=1.08`，各字段可单独覆盖。
+`temperature=0.9, top_p=0.95, repetition_penalty=1.08`，各字段可单独覆盖。
 显式给出温度时，其余默认值恢复为 `top_p=1, repetition_penalty=1, presence_penalty=0`；
 因此只传 `temperature=0` 就能对照原始贪心路径。非 Agent 请求默认贪心。
 `HY4_THINK_SAMPLING=0` 仅关闭隐式预设；`HY4_DRAFT=check` 不允许采样。

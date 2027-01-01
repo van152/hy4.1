@@ -177,7 +177,7 @@ def sampling(data, *, chat_api):
         require(type(x) in (float, int) and lo <= x <= hi, f"Invalid {name}")
         return float(x)
 
-    temp = number("temperature", .6 if preset else 0, 0, 2)
+    temp = number("temperature", .9 if preset else 0, 0, 2)
     require(temp == 0 or temp >= 1e-6, "Invalid temperature")
     top_p = number("top_p", .95 if preset else 1, 1e-9, 1)
     rep = number("repetition_penalty", 1.08 if preset else 1, .1, 2)
